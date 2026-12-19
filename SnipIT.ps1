@@ -2,7 +2,7 @@
 <#
     SnipIT — professional snipping tool for Windows 11
     Pure PowerShell 7.5+ on .NET 9. No admin. No external dependencies.
-    Last updated: 2026-12-19 15:26 UTC
+    Last updated: 2026-12-19 15:31 UTC
 
     Capture modes:
       Smart    Hover-highlight a window or drag a region, with a magnifier loupe
@@ -27,16 +27,30 @@
 #>
 param([switch]$CoreOnly)
 
-# WPF needs a single-threaded apartment. A launch without -Sta starts the script
-# again with it before doing anything else, since all of it would be thrown away.
-if (-not $CoreOnly -and $IsWindows -and
-    [System.Threading.Thread]::CurrentThread.GetApartmentState() -ne 'STA') {
-    $entryPath = Get-Variable -Name SnipEntryPath -Scope Script -ValueOnly -ErrorAction Ignore
-    if (-not $entryPath) { $entryPath = $PSCommandPath }
-    # Quoted: Start-Process joins the arguments with spaces as they are.
-    Start-Process -FilePath ([Environment]::ProcessPath) -WindowStyle Hidden -ArgumentList @(
-        '-Sta', '-NoProfile', '-WindowStyle', 'Hidden', '-File', "`"$entryPath`"")
-    return
+# WPF needs a single-threaded apartment, and the callbacks the script makes with
+# GetNewClosure() find its functions only at global scope, which a launch with -File
+# or a global dot-source gives it but `& .\SnipIT.ps1` does not. Either way the script
+# starts again as `pwsh -Sta -File` before doing anything else, since all of it would
+# be thrown away. SNIPIT_RELAUNCHED lets the new process know it is the restart, so
+# a wrong scope reading can never make it loop.
+if (-not $CoreOnly -and $IsWindows) {
+    $snipRestart = [System.Threading.Thread]::CurrentThread.GetApartmentState() -ne 'STA'
+    if (-not $snipRestart -and $PSCommandPath -and -not $env:SNIPIT_RELAUNCHED -and -not $env:SNIPIT_TEST_MODE) {
+        $snipScopeProbe = 1
+        $snipRestart = -not (Get-Variable -Name snipScopeProbe -Scope Global -ErrorAction Ignore)
+        Remove-Variable -Name snipScopeProbe
+    }
+    if ($snipRestart) {
+        $entryPath = Get-Variable -Name SnipEntryPath -Scope Script -ValueOnly -ErrorAction Ignore
+        if (-not $entryPath) { $entryPath = $PSCommandPath }
+        $env:SNIPIT_RELAUNCHED = '1'
+        try {
+            # Quoted: Start-Process joins the arguments with spaces as they are.
+            Start-Process -FilePath ([Environment]::ProcessPath) -WindowStyle Hidden -ArgumentList @(
+                '-Sta', '-NoProfile', '-WindowStyle', 'Hidden', '-File', "`"$entryPath`"")
+        } finally { Remove-Item Env:SNIPIT_RELAUNCHED }
+        return
+    }
 }
 
 #region Native code (C#) =======================================================

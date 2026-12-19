@@ -42,7 +42,7 @@
 ## Get started
 
 1. Download `SnipIT.ps1` from the [latest release](https://github.com/RandomCodeSpace/snipIT/releases/latest).
-2. Keep the file wherever you like and run it once with `pwsh -File SnipIT.ps1` (afterwards the Desktop shortcut it creates does the same). snipIT runs from that location and is never copied; if you move the file, run it once from its new home and the shortcuts follow. Your settings, logs and icon live in `%LOCALAPPDATA%\SnipIT`.
+2. Keep the file wherever you like and run it once, for example with `pwsh -File SnipIT.ps1` or `.\SnipIT.ps1` from a PowerShell 7 prompt (afterwards the Desktop shortcut it creates does the same). snipIT runs from that location and is never copied; if you move the file, run it once from its new home and the shortcuts follow. Your settings, logs and icon live in `%LOCALAPPDATA%\SnipIT`.
 3. Press **Ctrl+Alt+Shift+Q** to capture.
 
 snipIT quietly adds itself to the system tray and to sign-in startup so it's always a shortcut-press away. You can change the capture shortcut any time from the tray icon's **Settings**.

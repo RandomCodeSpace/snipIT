@@ -4233,6 +4233,95 @@ It 'rejects unknown intent types with the contract message' {
     ShouldBe $message "Unknown presentation intent 'LaunchMissiles'."
 }
 
+# The launch guard at the top of SnipIT.ps1 runs before any function exists, so it is
+# tested as text: the real block is cut out of the script, put in a temp script with
+# Start-Process replaced by a stub and a marker line after it, and run in console-only
+# child processes (never SnipIT.ps1 itself) under each way of starting a script.
+if ($IsWindows) {
+    Describe 'Launch guard (relaunch when script functions would not be global)'
+    $guardSource = Get-Content -LiteralPath $scriptUnderTest -Raw
+    $guardStart = $guardSource.IndexOf('# WPF needs a single-threaded apartment')
+    $guardEnd = $guardSource.IndexOf('#region Native code (C#)')
+    ShouldBeTrue ($guardStart -ge 0 -and $guardEnd -gt $guardStart)
+    $guardText = $guardSource.Substring($guardStart, $guardEnd - $guardStart)
+    $guardDir = Join-Path ([IO.Path]::GetTempPath()) ("snipit-guard-" + [guid]::NewGuid().ToString('N'))
+    $null = New-Item -ItemType Directory -Path $guardDir
+    $guardScript = Join-Path $guardDir 'guard test.ps1'
+    $guardPwsh = [Environment]::ProcessPath
+    try {
+        # Stub: records the call and the loop-guard variable it is made under. The
+        # depth variable stops the loop test if the guard ever failed to stop it.
+        $stub = @'
+param([switch]$CoreOnly)
+function Start-Process {
+    param($FilePath, $WindowStyle, $ArgumentList)
+    "RELAUNCH var=$env:SNIPIT_RELAUNCHED args=$($ArgumentList -join ' ')"
+    if ($env:SNIPIT_TEST_CHAIN) {
+        $env:SNIPIT_TEST_DEPTH = [int]$env:SNIPIT_TEST_DEPTH + 1
+        if ([int]$env:SNIPIT_TEST_DEPTH -gt 3) { throw 'relaunch loop' }
+        & $FilePath -NoProfile -Command "& '$PSCommandPath'"
+    }
+}
+
+'@
+        Set-Content -LiteralPath $guardScript -Value ($stub + $guardText + "`n'RAN after=[$env:SNIPIT_RELAUNCHED]'`n")
+        $runGuard = {
+            param([string[]]$HostArgs, [hashtable]$Env = @{})
+            $saved = @{}
+            foreach ($name in 'SNIPIT_RELAUNCHED', 'SNIPIT_TEST_MODE', 'SNIPIT_TEST_CHAIN', 'SNIPIT_TEST_DEPTH') {
+                $saved[$name] = [Environment]::GetEnvironmentVariable($name)
+                [Environment]::SetEnvironmentVariable($name, $Env[$name])
+            }
+            try { (& $guardPwsh -NoProfile @HostArgs 2>&1 | Out-String) }
+            finally { foreach ($name in $saved.Keys) { [Environment]::SetEnvironmentVariable($name, $saved[$name]) } }
+        }
+        $q = "'$guardScript'"
+        $forms = @(
+            @{ Name = '-File';                       Args = @('-File', $guardScript);                    Relaunch = $false }
+            @{ Name = 'dot-sourced at global scope'; Args = @('-Command', ". $q");                       Relaunch = $false }
+            @{ Name = '& script (own scope)';        Args = @('-Command', "& $q");                       Relaunch = $true }
+            @{ Name = 'called from a function';      Args = @('-Command', "function Start-Up { & $q }; Start-Up"); Relaunch = $true }
+            @{ Name = 'dot-sourced inside a function'; Args = @('-Command', "function Start-Up { . $q }; Start-Up"); Relaunch = $true }
+            @{ Name = '-File with -Mta (apartment)'; Args = @('-Mta', '-File', $guardScript);            Relaunch = $true }
+            @{ Name = '-File with -CoreOnly and -Mta'; Args = @('-Mta', '-File', $guardScript, '-CoreOnly'); Relaunch = $false }
+            @{ Name = '& script with -CoreOnly';     Args = @('-Command', "& $q -CoreOnly");             Relaunch = $false }
+        )
+        foreach ($form in $forms) {
+            It "relaunch=$($form.Relaunch) for $($form.Name)" {
+                $out = & $runGuard $form.Args
+                if ($form.Relaunch) {
+                    ShouldBeFalse ($out -match 'RAN')
+                    ShouldBeTrue ($out -match 'RELAUNCH var=1 args=-Sta -NoProfile -WindowStyle Hidden -File "[^"]*guard test\.ps1"')
+                } else {
+                    ShouldBeTrue ($out -match 'RAN after=\[\]')
+                    ShouldBeFalse ($out -match 'RELAUNCH')
+                }
+            }
+        }
+        It 'does not relaunch from & when SNIPIT_TEST_MODE is set' {
+            ShouldBeFalse ((& $runGuard @('-Command', "& $q") @{ SNIPIT_TEST_MODE = '1' }) -match 'RELAUNCH')
+        }
+        It 'does not relaunch from & when the process is already the relaunch' {
+            ShouldBeFalse ((& $runGuard @('-Command', "& $q") @{ SNIPIT_RELAUNCHED = '1' }) -match 'RELAUNCH')
+        }
+        It 'clears the loop-guard variable in the parent once the relaunch is started' {
+            ShouldBeTrue ((& $runGuard @('-Command', "& $q; `"after=[`$env:SNIPIT_RELAUNCHED]`"")) -match 'after=\[\]\s*$')
+        }
+        It 'relaunches once, never in a loop, when the restart itself runs with the wrong scope' {
+            # The stub starts the "child" as & again, the very case that triggered the relaunch.
+            $out = & $runGuard @('-Command', "& $q") @{ SNIPIT_TEST_CHAIN = '1' }
+            ShouldBe ([regex]::Matches($out, 'RELAUNCH').Count) 1
+            ShouldBeFalse ($out -match 'relaunch loop')
+        }
+        It 'does not relaunch when there is no script path on disk' {
+            $text = [scriptblock]::Create($stub + $guardText + "'RAN'")
+            $out = (& $guardPwsh -NoProfile -Command "& { $text }" 2>&1 | Out-String)
+            ShouldBeTrue ($out -match 'RAN')
+            ShouldBeFalse ($out -match 'RELAUNCH')
+        }
+    } finally { Remove-Item -LiteralPath $guardDir -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
 Write-Host ""
 $total = $script:Pass + $script:Fail
 $color = if ($script:Fail -eq 0) { 'Green' } else { 'Red' }
