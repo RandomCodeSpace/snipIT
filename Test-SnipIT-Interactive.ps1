@@ -559,6 +559,42 @@ Describe 'Fluent theme foundation' {
             } finally { $window.Close() }
         }
     }
+    It 'gives every themed window the SnipIT mark as its icon, decoded once' {
+        $savedIcon = $script:SnipWindowIconSource
+        $savedPng32 = $script:SnipLogoPng32
+        $savedPng256 = $script:SnipLogoPng256
+        $windows = [System.Collections.Generic.List[System.Windows.Window]]::new()
+        try {
+            $script:SnipWindowIconSource = $null
+            foreach ($highContrast in @($false, $true)) {
+                $window = [System.Windows.Window]::new()
+                $windows.Add($window)
+                [void](Initialize-SnipWindowTheme -Window $window -HighContrast $highContrast)
+                Should-BeTrue ($window.Icon -is [System.Windows.Media.Imaging.BitmapSource])
+                Should-BeTrue $window.Icon.IsFrozen
+                Should-BeTrue ($window.Icon.PixelWidth -ge 16)
+            }
+            # One shared image, not a decode per window.
+            Should-BeTrue ([object]::ReferenceEquals($windows[0].Icon, $windows[1].Icon))
+
+            # A logo that will not decode leaves the default icon, does not
+            # throw, and is not retried for the next window.
+            $script:SnipWindowIconSource = $null
+            $script:SnipLogoPng32 = 'bm90IGEgcG5n'
+            $script:SnipLogoPng256 = 'bm90IGEgcG5n'
+            $broken = [System.Windows.Window]::new()
+            $windows.Add($broken)
+            [void](Initialize-SnipWindowTheme -Window $broken)
+            Should-Be $broken.Icon $null
+            Should-Be $script:SnipWindowIconSource $false
+            Should-Be (Get-SnipWindowIconSource) $null
+        } finally {
+            $script:SnipWindowIconSource = $savedIcon
+            $script:SnipLogoPng32 = $savedPng32
+            $script:SnipLogoPng256 = $savedPng256
+            foreach ($window in $windows) { $window.Close() }
+        }
+    }
     It 'puts menus on the panel and keeps feedback and selection colours readable' {
         $window = & $script:NewStockFluentWindow 'Dark'
         try {
@@ -1171,6 +1207,9 @@ Describe 'Fluent theme foundation' {
         # GetNewClosure() captures locals only - a $script: read inside a closure
         # resolves against the closure's own dynamic module - so bind it here.
         $assertTheme = $script:AssertSnipTheme
+        # Each one shows the SnipIT mark, not pwsh.exe's icon, in its caption.
+        $iconSource = Get-SnipWindowIconSource
+        Should-BeFalse ($null -eq $iconSource)
         $root = Join-Path ([IO.Path]::GetTempPath()) ('snipit-theme-' + [guid]::NewGuid())
         $settingsContext = [pscustomobject]@{
             Settings = Get-SnipDefaultSettings -PicturesDir $root
@@ -1185,6 +1224,7 @@ Describe 'Fluent theme foundation' {
         Show-SettingsWindow -Context $settingsContext -TestAction {
             param($kit)
             Should-Be $kit.Window.Title 'SnipIT Settings'
+            Should-BeTrue ([object]::ReferenceEquals($kit.Window.Icon, $iconSource))
             Should-BeFalse ($kit.Window.WindowStyle -eq [System.Windows.WindowStyle]::None)
             Should-BeFalse $kit.Window.AllowsTransparency
             & $assertTheme $kit.Window 'Dark'
@@ -1199,6 +1239,7 @@ Describe 'Fluent theme foundation' {
         }) -TestAction {
             param($kit)
             Should-Be $kit.Window.Title 'About SnipIT'
+            Should-BeTrue ([object]::ReferenceEquals($kit.Window.Icon, $iconSource))
             Should-BeFalse ($kit.Window.WindowStyle -eq [System.Windows.WindowStyle]::None)
             Should-BeFalse $kit.Window.AllowsTransparency
             & $assertTheme $kit.Window 'Dark'
@@ -1217,6 +1258,7 @@ Describe 'Fluent theme foundation' {
         }) -TestAction {
             param($kit)
             Should-Be $kit.Window.Title 'SnipIT capture widget'
+            Should-BeTrue ([object]::ReferenceEquals($kit.Window.Icon, $iconSource))
             Should-Be $kit.Window.WindowStyle ([System.Windows.WindowStyle]::ToolWindow)
             Should-BeFalse $kit.Window.AllowsTransparency
             & $assertTheme $kit.Window 'Dark'
@@ -3225,6 +3267,61 @@ Describe 'Per-monitor Smart overlay set' {
         # The strip is chrome with ink text, by token.
         Should-Be $observed.Strip.Color.ToString() $observed.Chrome.Color.ToString()
         Should-Be $observed.TextInk.Color.ToString() $observed.Ink.Color.ToString()
+    }
+
+    It 'keeps the loupe coordinates clear of the swatch and the caption inside the loupe' {
+        $fixture = New-SnipOverlayTestFixture
+        $layouts = [System.Collections.Generic.List[object]]::new()
+        $result = Show-SmartOverlay -Services $fixture.Services -TestAction {
+            param($kit)
+            $primary = @($kit.Overlays | Where-Object {
+                $_.Layout.Id -eq 'primary-100'
+            })[0]
+            $fixture.State.CursorX = 900
+            $fixture.State.CursorY = 600
+            & $kit.QueuePointer $primary
+            & $kit.RenderTick
+            $readout = $primary.Window.FindName('LoupeReadout')
+            $boundsOf = {
+                param($element)
+                $element.TransformToAncestor($readout).TransformBounds(
+                    [System.Windows.Rect]::new(0, 0, $element.ActualWidth, $element.ActualHeight))
+            }
+            # A typical readout, then the widest the brief names, then wider.
+            foreach ($case in @(@('900, 600', '#FFFFFF'), @('-3440, 1440', '#FFFFFF'),
+                    @('-3440, -1440', '#DDDDDD'))) {
+                $primary.LoupeText.Text = $case[0]
+                $primary.LoupeHexText.Text = $case[1]
+                $primary.LoupeSwatch.Visibility = 'Visible'
+                $primary.Window.UpdateLayout()
+                $text = & $boundsOf $primary.LoupeText
+                $swatch = & $boundsOf $primary.LoupeSwatch
+                $hex = & $boundsOf $primary.LoupeHexText
+                $layouts.Add([pscustomobject]@{
+                    Case = $case -join ' / '
+                    CoordsGap = $swatch.Left - $text.Right
+                    HexGap = $hex.Left - $swatch.Right
+                    Left = $text.Left; Right = $hex.Right; Width = $readout.ActualWidth
+                })
+            }
+            & $kit.Cancel
+        }.GetNewClosure()
+
+        Assert-SnipOverlayCancelled -Result $result
+        Should-Be $layouts.Count 3
+        foreach ($layout in $layouts) {
+            # Never run together, and never tighter than swatch-to-hex.
+            if ($layout.CoordsGap -lt ($layout.HexGap - 0.01)) {
+                throw "Loupe '$($layout.Case)': coordinates gap $($layout.CoordsGap) < hex gap $($layout.HexGap)"
+            }
+            Should-BeGreaterThan $layout.HexGap 4.5
+            # The whole caption stays on the strip.
+            Should-BeTrue ($layout.Left -ge 0)
+            Should-BeTrue ($layout.Right -le $layout.Width)
+        }
+        # At its natural size the gap is a full 6 DIP.
+        Should-BeTrue ($layouts[0].CoordsGap -ge 6)
+        Should-Be $layouts[0].HexGap 6 -Tol 0.01
     }
 
     It 'samples single pixels from any snapshot pixel format' {
@@ -8675,6 +8772,44 @@ $null = Show-PreviewWindow -Bitmap $bmp -TestAction {
             }
         }
 
+        It 'inks the chosen segment in primary text and the others in secondary' {
+            # The settings window's PNG/JPEG/BMP switch is the reference: the
+            # chosen option reads in SnipInkBrush, the rest in SnipInk2Brush.
+            $ink = $kit.Win.TryFindResource('SnipInkBrush').Color.ToString()
+            $ink2 = $kit.Win.TryFindResource('SnipInk2Brush').Color.ToString()
+            Should-BeFalse ($ink -eq $ink2)
+            try {
+                # Twice round, so the tool segments are checked after a
+                # re-parent as well as on first show.
+                foreach ($tool in @('RectangleEllipse','ArrowLine','BlurPixelate','Crop',
+                        'Select','RectangleEllipse','BlurPixelate','Crop')) {
+                    if ($tool -eq 'Select') { & $kit.SetStudioTool 'Select'; continue }
+                    & $kit.SetStudioTool $tool
+                    # Loaded is queued, not raised inline; let it run.
+                    [System.Windows.Threading.Dispatcher]::CurrentDispatcher.Invoke(
+                        [Action]{}, [System.Windows.Threading.DispatcherPriority]::Background)
+                    $items = if ($tool -eq 'Crop') {
+                        $kit.Context.PropertyControls.Aspect.MenuItems
+                    } else { $kit.SplitControls[$tool].MenuItems }
+                    Should-BeTrue ($items.Count -ge 2)
+                    Should-Be (@($items.Values | Where-Object IsChecked).Count) 1
+                    foreach ($entry in $items.GetEnumerator()) {
+                        $expected = if ($entry.Value.IsChecked) { $ink } else { $ink2 }
+                        # Every TextBlock in the content -- glyph and label.
+                        foreach ($part in @($entry.Value.Content.Children)) {
+                            Should-Be $part.Foreground.Color.ToString() $expected
+                        }
+                        # Automation names survive the rebinding.
+                        Should-BeFalse ([string]::IsNullOrEmpty(
+                            [System.Windows.Automation.AutomationProperties]::GetName(
+                                $entry.Value)))
+                    }
+                }
+            } finally {
+                & $kit.SetStudioTool 'Select'
+            }
+        }
+
         It 'draws text at the inspector size, weight and background plate' {
             $textState = $kit.Context.ToolProperties.Text
             $saved = [pscustomobject]@{
@@ -8847,6 +8982,9 @@ $null = Show-PreviewWindow -Bitmap $bmp -TestAction {
             Should-Be $kit.Win.ResizeMode ([System.Windows.ResizeMode]::CanResize)
             Should-BeFalse $kit.Win.AllowsTransparency
             Should-Be ([System.Windows.Shell.WindowChrome]::GetWindowChrome($kit.Win)) $null
+            # The caption and taskbar carry the SnipIT mark, not pwsh.exe's icon.
+            Should-BeTrue ([object]::ReferenceEquals($kit.Win.Icon, (Get-SnipWindowIconSource)))
+            Should-BeFalse ($null -eq $kit.Win.Icon)
             Should-Be (($kit.ImageHost.Children | ForEach-Object Name) -join ',') `
                 'PreviewImage,AnnotationLayer,InteractionLayer,SelectionLayer,HighlightLayer'
         }

@@ -33,6 +33,9 @@ Each release MUST list any non-trivial security fixes under a dedicated **Securi
 - Editor rail: icons are no longer clipped, and the active tool is highlighted however you chose it (click, key or Esc). Undo, Redo, Duplicate and Delete enable and disable as your edits and selection change.
 - The **…** menu no longer slides off the window, and Esc with it open closes only the menu.
 - Contrast: step badge numbers pick black or white to suit their colour, secondary, error and success text in Settings and About are readable on the dark panels, and the Smart capture outline and magnifier centre stand out against any screenshot.
+- The editor, Settings, About and widget windows show the snipIT logo in their title bar, taskbar button and Alt+Tab entry instead of the PowerShell icon.
+- The editor inspector's Rectangle/Ellipse, Arrow/Line and Blur/Pixelate switches show the chosen option in bright text and the others in secondary text, like the Save format switch in Settings.
+- The magnifier caption leaves a clear gap between the coordinates and the colour swatch, and long readouts shrink to fit inside the magnifier instead of overlapping.
 
 ---
 

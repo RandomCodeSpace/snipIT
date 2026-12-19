@@ -4510,23 +4510,37 @@ $script:SnipEmbeddedXaml = [ordered]@{
                        Stroke="{DynamicResource SnipAccentBrush}"
                        HorizontalAlignment="Left" VerticalAlignment="Top"/>
           </Grid>
+          <!-- Coordinates left, swatch and hex right, never closer than the
+               6 DIP gap column. MinWidth is the strip less its 6 DIP margins,
+               so a short readout spreads to both edges; a long one (-3440, 1440
+               beside a wide hex) is scaled down by the Viewbox to fit instead of
+               overlapping or running past the clip. -->
           <Grid x:Name="LoupeReadout" Grid.Row="1"
                 Background="{DynamicResource SnipChromeBrush}">
-            <TextBlock x:Name="LoupeText" Margin="8,0,0,0" FontSize="11"
-                       FontWeight="SemiBold" Typography.NumeralAlignment="Tabular"
-                       HorizontalAlignment="Left" VerticalAlignment="Center"
-                       Foreground="{DynamicResource SnipInkBrush}"/>
-            <StackPanel Orientation="Horizontal" Margin="0,0,8,0"
-                        HorizontalAlignment="Right" VerticalAlignment="Center">
-              <Border x:Name="LoupeSwatch" Width="10" Height="10" CornerRadius="2"
-                      Margin="0,0,5,0" BorderThickness="1"
-                      BorderBrush="{DynamicResource SnipInk3Brush}"
-                      VerticalAlignment="Center"/>
-              <TextBlock x:Name="LoupeHexText" FontSize="11" FontWeight="SemiBold"
-                         Typography.NumeralAlignment="Tabular"
-                         VerticalAlignment="Center"
-                         Foreground="{DynamicResource SnipInkBrush}"/>
-            </StackPanel>
+            <Viewbox Margin="6,0,6,0" Stretch="Uniform" StretchDirection="DownOnly"
+                     HorizontalAlignment="Left" VerticalAlignment="Center">
+              <Grid MinWidth="108">
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="Auto"/>
+                  <ColumnDefinition Width="*" MinWidth="6"/>
+                  <ColumnDefinition Width="Auto"/>
+                  <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <TextBlock x:Name="LoupeText" FontSize="11"
+                           FontWeight="SemiBold" Typography.NumeralAlignment="Tabular"
+                           HorizontalAlignment="Left" VerticalAlignment="Center"
+                           Foreground="{DynamicResource SnipInkBrush}"/>
+                <Border x:Name="LoupeSwatch" Grid.Column="2" Width="10" Height="10"
+                        CornerRadius="2" Margin="0,0,6,0" BorderThickness="1"
+                        BorderBrush="{DynamicResource SnipInk3Brush}"
+                        VerticalAlignment="Center"/>
+                <TextBlock x:Name="LoupeHexText" Grid.Column="3" FontSize="11"
+                           FontWeight="SemiBold"
+                           Typography.NumeralAlignment="Tabular"
+                           VerticalAlignment="Center"
+                           Foreground="{DynamicResource SnipInkBrush}"/>
+              </Grid>
+            </Viewbox>
           </Grid>
         </Grid>
       </Border>
@@ -7574,6 +7588,45 @@ function Set-SnipWindowChrome {
     $applied
 }
 
+# The SnipIT mark as a WPF window icon: decoded once from the embedded PNG
+# (the 32 px artwork drawn for small sizes, else the master), frozen so any
+# thread's window can share it, and cached. A failed decode is cached too, so
+# a broken logo costs one diagnostic line rather than a retry per window, and
+# the window simply keeps its default icon.
+$script:SnipWindowIconSource = $null
+
+function Get-SnipWindowIconSource {
+    [CmdletBinding()]
+    param()
+
+    if ($null -ne $script:SnipWindowIconSource) {
+        if ($script:SnipWindowIconSource -is [System.Windows.Media.ImageSource]) {
+            return $script:SnipWindowIconSource
+        }
+        return $null
+    }
+    $script:SnipWindowIconSource = $false
+    try {
+        $iconBytes = Get-SnipLogoPngBytes -Variant Small
+        if ($null -eq $iconBytes) { $iconBytes = Get-SnipLogoPngBytes -Variant Master }
+        if ($null -eq $iconBytes) { return $null }
+        $iconStream = [System.IO.MemoryStream]::new([byte[]]$iconBytes)
+        try {
+            $iconImage = [System.Windows.Media.Imaging.BitmapImage]::new()
+            $iconImage.BeginInit()
+            $iconImage.StreamSource = $iconStream
+            $iconImage.CacheOption = [System.Windows.Media.Imaging.BitmapCacheOption]::OnLoad
+            $iconImage.EndInit()
+            $iconImage.Freeze()
+        } finally { $iconStream.Dispose() }
+        $script:SnipWindowIconSource = $iconImage
+        return $iconImage
+    } catch {
+        Write-SnipDiag -Message 'Window icon could not be decoded; keeping the default icon' -ErrorRecord $_
+        return $null
+    }
+}
+
 # Applies the Darkroom theme to one window and returns the mode used.
 #
 # This is the whole theme layer. SnipIT owns no styles and no control
@@ -7617,6 +7670,12 @@ function Initialize-SnipWindowTheme {
     # their ink is light, and the passes below move every surface onto the
     # Darkroom tokens; the Windows app theme is never consulted.
     $Mode = 'Dark'
+
+    # Every SnipIT window comes through here, so this is where it gets the
+    # SnipIT mark for its caption, taskbar button and Alt+Tab entry instead of
+    # the host's pwsh.exe icon.
+    $windowIcon = Get-SnipWindowIconSource
+    if ($null -ne $windowIcon -and $null -eq $Window.Icon) { $Window.Icon = $windowIcon }
 
     $themeModeType = 'System.Windows.ThemeMode' -as [type]
     if ($null -ne $themeModeType) {
@@ -11252,6 +11311,7 @@ function New-SnipSegmentedControl {
     $grid = [System.Windows.Controls.Primitives.UniformGrid]::new()
     if ($Columns -gt 0) { $grid.Columns = $Columns } else { $grid.Rows = 1 }
     $items = [ordered]@{}
+    $connectForeground = ${function:Connect-SnipTemplateForeground}
     foreach ($option in $Options) {
         $toggle = [System.Windows.Controls.Primitives.ToggleButton]::new()
         if (-not [string]::IsNullOrEmpty($NamePrefix)) {
@@ -11271,6 +11331,14 @@ function New-SnipSegmentedControl {
         } else { [string]$option }
         [System.Windows.Automation.AutomationProperties]::SetName($toggle, [string]$option)
         Connect-SnipTemplateForeground -Control $toggle
+        # The tool subtype switches are built before the window exists and
+        # re-parented on every tool change; a binding first resolved off-tree
+        # stays broken (PathError, black ink), so bind again each time the
+        # toggle joins a live tree and its template presenter is reachable.
+        $toggle.Add_Loaded(({
+            param($sender, $eventArgs)
+            & $connectForeground -Control $sender
+        }.GetNewClosure()))
         $grid.Children.Add($toggle) | Out-Null
         $items[[string]$option] = $toggle
     }
