@@ -7453,19 +7453,24 @@ function Register-SnipDispatcherCrashHandler {
 }
 
 function Convert-BitmapToBitmapSource {
+    # One copy: WPF reads the locked GDI+ pixels straight into a frozen Bgra32
+    # source. Going through GetHbitmap and CreateBitmapSourceFromHBitmap made
+    # two more full copies, and the InteropBitmap it returned was never freed.
+    # Unlike GetHbitmap, translucent pixels keep their own colour instead of
+    # being blended with light grey; opaque pixels are identical.
     param([System.Drawing.Bitmap]$Bitmap)
-    # DeleteObject lives on the main [Native] class defined at startup — no per-call JIT.
-    $hbmp = [IntPtr]::Zero
+    $rect = [System.Drawing.Rectangle]::new(0, 0, $Bitmap.Width, $Bitmap.Height)
+    $data = $Bitmap.LockBits($rect, [System.Drawing.Imaging.ImageLockMode]::ReadOnly,
+        [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
     try {
-        $hbmp = $Bitmap.GetHbitmap()
-        $src = [System.Windows.Interop.Imaging]::CreateBitmapSourceFromHBitmap(
-            $hbmp, [IntPtr]::Zero,
-            [System.Windows.Int32Rect]::Empty,
-            [System.Windows.Media.Imaging.BitmapSizeOptions]::FromEmptyOptions())
+        $src = [System.Windows.Media.Imaging.BitmapSource]::Create(
+            $data.Width, $data.Height, 96.0, 96.0,
+            [System.Windows.Media.PixelFormats]::Bgra32, $null,
+            $data.Scan0, $data.Stride * $data.Height, $data.Stride)
         $src.Freeze()
         return $src
     } finally {
-        if ($hbmp -ne [IntPtr]::Zero) { [Native]::DeleteObject($hbmp) | Out-Null }
+        $Bitmap.UnlockBits($data)
     }
 }
 

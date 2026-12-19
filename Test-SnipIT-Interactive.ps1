@@ -2188,6 +2188,31 @@ Describe 'Screen bitmap construction ownership' {
         Should-Be $bitmap.DisposeCount 0
         $bitmap.Dispose()
     }
+
+    It 'converts a real desktop grab to a frozen Bgra32 source with identical pixels' {
+        $bounds = (Get-SnipDisplayTopology -SkipNameLookup).VirtualPhysicalBounds
+        $bitmap = New-ScreenBitmap -X $bounds.X -Y $bounds.Y -Width $bounds.Width -Height $bounds.Height
+        try {
+            $source = Convert-BitmapToBitmapSource $bitmap
+            Should-BeTrue $source.IsFrozen
+            Should-Be $source.Format ([System.Windows.Media.PixelFormats]::Bgra32)
+            Should-Be $source.PixelWidth $bitmap.Width
+            Should-Be $source.PixelHeight $bitmap.Height
+            Should-Be $source.DpiX 96
+            $stride = $bitmap.Width * 4
+            $converted = [byte[]]::new($stride * $bitmap.Height)
+            $source.CopyPixels($converted, $stride, 0)
+            $data = $bitmap.LockBits([System.Drawing.Rectangle]::new(0, 0, $bitmap.Width, $bitmap.Height),
+                [System.Drawing.Imaging.ImageLockMode]::ReadOnly,
+                [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+            try {
+                Should-Be $data.Stride $stride
+                $original = [byte[]]::new($converted.Length)
+                [Runtime.InteropServices.Marshal]::Copy($data.Scan0, $original, 0, $original.Length)
+            } finally { $bitmap.UnlockBits($data) }
+            Should-BeTrue ([System.Linq.Enumerable]::SequenceEqual($original, $converted))
+        } finally { $bitmap.Dispose() }
+    }
 }
 
 Describe 'Smart overlay snapshot ownership' {
