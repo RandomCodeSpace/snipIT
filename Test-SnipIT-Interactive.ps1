@@ -235,11 +235,11 @@ function Should-BeGreaterThan { param($Actual, $Min)
 }
 
 # SnipIT owns no styles. Initialize-SnipWindowTheme applies the stock WPF Fluent
-# ThemeMode, publishes the Darkroom tokens as Snip<Token>Brush/Color on the
-# window, and rewrites two families of values in Fluent's own dictionaries: the
-# surfaces go onto the opaque Darkroom tokens and the accents go to the fixed
-# cyan. Every control, template and metric is still Microsoft's. The helpers
-# below live at file scope so the nested TestAction closures can capture them.
+# ThemeMode and merges one shared Darkroom dictionary after Fluent's: the
+# Darkroom tokens as Snip<Token>Brush/Color, Fluent's surfaces on the opaque
+# tokens and its accents on the fixed cyan. Every control, template and metric
+# is still Microsoft's. The helpers below live at file scope so the nested
+# TestAction closures can capture them.
 
 # SnipIT's accent, as the palette derives it. Spelled out here rather than read
 # from Get-SnipAccentPalette so a change of palette has to be a deliberate change
@@ -319,45 +319,41 @@ $script:AssertSnipTheme = {
     }
 }
 
-# Every Color / SolidColorBrush / gradient stop reachable from a window that
-# still equals a member of the Windows accent family. After the swap this must
-# be empty: a leftover is a Fluent key the value-driven walk did not reach.
+# Every key a window's dictionaries carry whose effective value -- what a
+# control resolving the key gets -- is a Color, SolidColorBrush or gradient
+# stop still equal to a member of the Windows accent family. Must be empty: a
+# leftover is a Fluent key the Darkroom tables do not cover.
 $script:GetSystemAccentLeftovers = {
     param($Window)
     $family = @{}
-    foreach ($entry in (Get-SnipSystemAccentFamily).GetEnumerator()) {
-        $family[(Get-SnipColorChannels -Color $entry.Value).Rgb] = $entry.Key
+    foreach ($property in 'AccentColorDark3', 'AccentColorDark2', 'AccentColorDark1',
+            'AccentColor', 'AccentColorLight1', 'AccentColorLight2', 'AccentColorLight3') {
+        $color = [System.Windows.SystemColors]::$property
+        $family['#{0:X2}{1:X2}{2:X2}' -f $color.R, $color.G, $color.B] = $property
     }
-    if ($family.Count -eq 0) { return @() }
     $leftovers = [System.Collections.ArrayList]::new()
-    $visited = [System.Collections.Generic.HashSet[int]]::new()
+    $keys = [System.Collections.Generic.HashSet[object]]::new()
     $pending = [System.Collections.Generic.Queue[System.Windows.ResourceDictionary]]::new()
     $pending.Enqueue($Window.Resources)
-    $application = [System.Windows.Application]::Current
-    if ($null -ne $application -and $null -ne $application.Resources) {
-        $pending.Enqueue($application.Resources)
-    }
     while ($pending.Count -gt 0) {
         $dictionary = $pending.Dequeue()
-        if ($null -eq $dictionary) { continue }
-        $identity = [System.Runtime.CompilerServices.RuntimeHelpers]::GetHashCode($dictionary)
-        if (-not $visited.Add($identity)) { continue }
         foreach ($merged in @($dictionary.MergedDictionaries)) { $pending.Enqueue($merged) }
-        foreach ($key in @($dictionary.Keys)) {
-            $value = $null
-            try { $value = $dictionary[$key] } catch { continue }
-            $colors = if ($value -is [System.Windows.Media.Color]) {
-                @($value)
-            } elseif ($value -is [System.Windows.Media.SolidColorBrush]) {
-                @($value.Color)
-            } elseif ($value -is [System.Windows.Media.GradientBrush]) {
-                @($value.GradientStops | ForEach-Object { $_.Color })
-            } else { @() }
-            foreach ($color in $colors) {
-                $rgb = '#{0:X2}{1:X2}{2:X2}' -f $color.R, $color.G, $color.B
-                if ($family.ContainsKey($rgb)) {
-                    [void]$leftovers.Add("$key = $color ($($family[$rgb]))")
-                }
+        foreach ($key in @($dictionary.Keys)) { [void]$keys.Add($key) }
+    }
+    foreach ($key in $keys) {
+        $value = $null
+        try { $value = $Window.TryFindResource($key) } catch { continue }
+        $colors = if ($value -is [System.Windows.Media.Color]) {
+            @($value)
+        } elseif ($value -is [System.Windows.Media.SolidColorBrush]) {
+            @($value.Color)
+        } elseif ($value -is [System.Windows.Media.GradientBrush]) {
+            @($value.GradientStops | ForEach-Object { $_.Color })
+        } else { @() }
+        foreach ($color in $colors) {
+            $rgb = '#{0:X2}{1:X2}{2:X2}' -f $color.R, $color.G, $color.B
+            if ($family.ContainsKey($rgb)) {
+                [void]$leftovers.Add("$key = $color ($($family[$rgb]))")
             }
         }
     }
@@ -642,38 +638,75 @@ Describe 'Fluent theme foundation' {
             $window.Dispatcher.Invoke([Action] {},
                 [System.Windows.Threading.DispatcherPriority]::Loaded)
             & $assertCyan
-            # A second pass over the live window finds nothing left to do.
-            Should-Be (Set-SnipTextSelectionBrush -Window $window) 0
         } finally { $window.Close() }
     }
-    It 'edits Fluent in place and adds only the Darkroom tokens to Window.Resources' {
-        # The retired implementation wrote a whole parallel palette into every
-        # merged dictionary. Both passes now rewrite the values of keys Fluent
-        # already owns; the only entries added to the window's own dictionary
-        # are the Snip<Token>Brush / Snip<Token>Color pairs.
+    It 'backfills a cyan selection only for a text style that sets none' {
+        # .NET 9's Fluent styles have no SelectionBrush setter, .NET 10's do.
+        # Pin both shapes with stand-in styles rather than the host's runtime.
         $window = [System.Windows.Window]::new()
-        $window.ShowActivated = $false; $window.ShowInTaskbar = $false
-        $window.WindowStartupLocation = 'Manual'
-        $window.Left = -10000; $window.Top = -10000
         try {
-            [void](Initialize-SnipWindowTheme -Window $window)
-            foreach ($key in @('AccentFillColorDefaultBrush','AccentButtonBackground',
-                    'ProgressBarForeground','SliderTrackValueFill',
-                    'ToggleButtonBackgroundChecked','SystemAccentColor')) {
-                Should-BeFalse ($window.Resources.Keys -contains $key)
-            }
-            $tokenCount = @((Get-SnipDarkroomPalette).psobject.Properties).Count
-            Should-Be $window.Resources.Count (2 * $tokenCount)
-            foreach ($key in @($window.Resources.Keys)) {
-                Should-BeTrue ([string]$key -match '^Snip[A-Za-z0-9]+(Brush|Color)$')
-            }
-            # The surface pass still refuses to touch anything accent-named; the
-            # cyan is the accent pass's job and only its job.
-            $body = (Get-Command Set-SnipDarkroomSurfaces -CommandType Function).
-                ScriptBlock.ToString()
-            Should-BeTrue ($body -match "\-like '\*Accent\*'")
-            & $script:AssertSnipTheme $window 'Dark'
+            $bare = [System.Windows.Style]::new([System.Windows.Controls.TextBox])
+            $bare.Setters.Add([System.Windows.Setter]::new(
+                [System.Windows.Controls.Control]::PaddingProperty, [System.Windows.Thickness]::new(4)))
+            $window.Resources[[System.Windows.Controls.TextBox]] = $bare
+            $withSetter = [System.Windows.Style]::new([System.Windows.Controls.PasswordBox])
+            $withSetter.Setters.Add([System.Windows.Setter]::new(
+                [System.Windows.Controls.PasswordBox]::SelectionBrushProperty,
+                [System.Windows.Media.Brushes]::Red))
+            $window.Resources[[System.Windows.Controls.PasswordBox]] =
+                [System.Windows.Style]::new([System.Windows.Controls.PasswordBox], $withSetter)
+            # A plain window still resolves the system theme's styles; pin the
+            # third type too so only the TextBox lacks a setter.
+            $rich = [System.Windows.Style]::new([System.Windows.Controls.RichTextBox])
+            $rich.Setters.Add([System.Windows.Setter]::new(
+                [System.Windows.Controls.Primitives.TextBoxBase]::SelectionBrushProperty,
+                [System.Windows.Media.Brushes]::Red))
+            $window.Resources[[System.Windows.Controls.RichTextBox]] = $rich
+            $dictionary = [System.Windows.ResourceDictionary]::new()
+            Should-Be (Add-SnipTextSelectionStyles -Dictionary $dictionary -Window $window) 1
+            $wrapped = $dictionary[[System.Windows.Controls.TextBox]]
+            Should-BeTrue ([object]::ReferenceEquals($wrapped.BasedOn, $bare))
+            Should-BeTrue $wrapped.IsSealed
+            $setter = @($wrapped.Setters)[0]
+            Should-Be $setter.Property ([System.Windows.Controls.Primitives.TextBoxBase]::SelectionBrushProperty)
+            Should-Be $setter.Value.ResourceKey 'TextControlSelectionHighlightColor'
+            Should-BeFalse $dictionary.Contains([System.Windows.Controls.PasswordBox])
         } finally { $window.Close() }
+    }
+    It 'merges one shared Darkroom dictionary after Fluent and writes into neither' {
+        # The retired implementation rewrote ~500 keys inside Fluent's own
+        # dictionaries on every window, twice. Now every window merges the same
+        # frozen dictionary after Fluent's and nothing else is written.
+        $windows = @(
+            (& $script:NewStockFluentWindow 'Dark'), (& $script:NewStockFluentWindow 'Dark'))
+        try {
+            foreach ($window in $windows) {
+                [void](Initialize-SnipWindowTheme -Window $window)
+                Should-Be $window.Resources.Count 0
+                Should-Be $window.Resources.MergedDictionaries.Count 2
+            }
+            # Theming the same window twice merges nothing new.
+            [void](Initialize-SnipWindowTheme -Window $windows[0])
+            Should-Be $windows[0].Resources.MergedDictionaries.Count 2
+            $shared = $windows[0].Resources.MergedDictionaries[1]
+            Should-BeTrue ([object]::ReferenceEquals($shared,
+                $windows[1].Resources.MergedDictionaries[1]))
+            Should-BeTrue ([object]::ReferenceEquals($shared, (Get-SnipThemeDictionary -Window $windows[0])))
+            foreach ($key in @($shared.Keys)) {
+                $value = $shared[$key]
+                if ($value -is [System.Windows.Freezable]) {
+                    if (-not $value.IsFrozen) { throw "theme value '$key' is not frozen" }
+                }
+            }
+            # Fluent's own entry still holds the Windows accent: it was shadowed,
+            # not rewritten.
+            $fluent = $windows[0].Resources.MergedDictionaries[0]
+            $stock = $fluent['AccentFillColorDefaultBrush']
+            if ([System.Windows.SystemColors]::AccentColorLight2.ToString() -ne $script:SnipAccent) {
+                Should-BeFalse ($stock.Color.ToString() -eq $script:SnipAccent)
+            }
+            & $script:AssertSnipTheme $windows[0] 'Dark'
+        } finally { foreach ($window in $windows) { $window.Close() } }
     }
     It 'repaints every accent cyan' {
         foreach ($mode in @('Dark')) {
@@ -749,8 +782,8 @@ Describe 'Fluent theme foundation' {
                     throw "system accent survived the swap in ${mode}: $(($before |
                         Select-Object -First 6) -join ' ')"
                 }
-                # Show() rebuilds the Fluent dictionaries and restores the purple;
-                # the Loaded pass is what puts the cyan back.
+                # Show() rebuilds the Fluent dictionary, which holds the purple;
+                # the Darkroom dictionary merged after it must still win.
                 $window.Show(); $window.UpdateLayout()
                 $window.Dispatcher.Invoke([Action] {},
                     [System.Windows.Threading.DispatcherPriority]::Loaded)
@@ -762,24 +795,6 @@ Describe 'Fluent theme foundation' {
                 & $script:AssertSnipTheme $window $mode
             } finally { $window.Close() }
         }
-    }
-    It 'replaces frozen brushes rather than mutating them' {
-        # A Fluent brush handed out to a live control is frozen and shared;
-        # mutating one would throw, so every swap has to be a new instance.
-        $window = [System.Windows.Window]::new()
-        $window.ShowActivated = $false; $window.ShowInTaskbar = $false
-        $window.WindowStartupLocation = 'Manual'
-        $window.Left = -10000; $window.Top = -10000
-        try {
-            [void](Initialize-SnipWindowTheme -Window $window)
-            $accent = $window.TryFindResource('AccentFillColorDefaultBrush')
-            Should-BeTrue $accent.IsFrozen
-            # Running the pass again finds cyan, not purple, and changes nothing.
-            $again = Set-SnipAccentColors -Window $window
-            Should-Be $again 0
-            Should-Be $window.TryFindResource(
-                'AccentFillColorDefaultBrush').Color.ToString() $script:SnipAccent
-        } finally { $window.Close() }
     }
     It 'renders a real accent button and a checked toggle in cyan' {
         foreach ($mode in @('Dark')) {
@@ -820,46 +835,6 @@ Describe 'Fluent theme foundation' {
                 Should-BeTrue (& $script:ContainsAccentFamilyPixel $check)
             } finally { $window.Close() }
         }
-    }
-    It 'derives the accent family from the system rather than a hardcoded list' {
-        # The swap recognises accent colours by value, so it needs the same
-        # family Fluent built from -- read through the seam so the suite can pin
-        # one, and empty on a host that cannot answer.
-        $family = Get-SnipSystemAccentFamily -Reader {
-            param([string]$Property)
-            switch ($Property) {
-                'AccentColor' { '#FF102030' }
-                'AccentColorLight2' { '#FF405060' }
-                default { $null }
-            }
-        }
-        Should-Be $family.Count 2
-        Should-Be $family['Base'] '#FF102030'
-        Should-Be $family['Light2'] '#FF405060'
-        Should-Be (Get-SnipSystemAccentFamily -Reader { throw 'no accent' }).Count 0
-        # The live one is whole: seven rungs, every one a real colour.
-        $live = Get-SnipSystemAccentFamily
-        Should-Be $live.Count 7
-        foreach ($entry in $live.GetEnumerator()) {
-            Should-BeTrue ($entry.Value -match '^#[0-9A-F]{8}$')
-        }
-    }
-    It 'stands the accent pass down when there is no family to replace' {
-        $window = [System.Windows.Window]::new()
-        $window.ShowActivated = $false; $window.ShowInTaskbar = $false
-        $window.WindowStartupLocation = 'Manual'
-        $window.Left = -10000; $window.Top = -10000
-        try {
-            $themeModeType = 'System.Windows.ThemeMode' -as [type]
-            if ($null -ne $themeModeType) {
-                $window.GetType().GetProperty('ThemeMode').SetValue(
-                    $window, [Activator]::CreateInstance($themeModeType, @('Dark')))
-            }
-            $stock = $window.TryFindResource('AccentFillColorDefaultBrush')
-            Should-Be (Set-SnipAccentColors -Window $window -SystemAccent ([ordered]@{})) 0
-            Should-Be $window.TryFindResource(
-                'AccentFillColorDefaultBrush').Color.ToString() $stock.Color.ToString()
-        } finally { $window.Close() }
     }
     It 'grounds the window on the Darkroom chrome, or the panel for dialogs' {
         # ThemeMode leaves Background transparent for a DWM backdrop, and the
@@ -903,9 +878,9 @@ Describe 'Fluent theme foundation' {
         }
     }
     It 'survives the dictionary rebuild that Show() performs' {
-        # Show() reinstalls the Fluent dictionaries, which is why the surface
-        # pass runs again on Loaded (PR #45 / #54 hit the same rebuild). The
-        # Snip* keys live in the window's own dictionary and survive it.
+        # Show() reinstalls the Fluent dictionary (PR #45 / #54 hit the same
+        # rebuild). It replaces that one entry in place, so the Darkroom
+        # dictionary merged after it keeps winning with no second pass.
         foreach ($pair in ,@('Dark','#FF1E1F23')) {
             $mode, $expected = $pair
             $window = [System.Windows.Window]::new()

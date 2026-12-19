@@ -2064,7 +2064,7 @@ function Get-SnipColorChannels {
 # the screen lossily, ClearType may be off and WPF may render in software:
 #
 #   - Every surface is opaque. Fluent's translucent white washes are resolved
-#     to the opaque token they read as (Get-SnipDarkroomSurfaceColor), and
+#     to the opaque token they read as ($script:SnipFluentBrushTokens), and
 #     AccentDim is the cyan-over-chrome mix precomputed, not an alpha brush.
 #   - Line is #4A4C55, not the mock's #3A3B42: a hairline at 1.2:1 dissolves
 #     under compression, this one holds 1.9:1 on chrome and 1.8:1 on panel.
@@ -2083,7 +2083,7 @@ function Get-SnipColorChannels {
 #   inactive controls). Mark is 4.51 on chrome as a swatch, never text.
 #
 # Each token is published to WPF as Snip<Token>Brush and Snip<Token>Color (see
-# Register-SnipDarkroomResources), and the stock Fluent keys are rewritten onto
+# Register-SnipDarkroomResources), and the stock Fluent keys are repainted with
 # the same values, so a surface can name either and get the same colour.
 $script:SnipDarkroomTokens = [ordered]@{
     Mat = '#16171A'         # the canvas mat behind the capture
@@ -2134,122 +2134,293 @@ function Get-SnipDarkroomResourceKey {
     "Snip$Token$Kind"
 }
 
-# The level Fluent Dark grounds its translucent washes on (#202020). A wash is
-# weighed by what it composites to over this ground, which is the colour the
-# Fluent designers saw, and that weight picks the Darkroom token.
-$script:SnipFluentGroundLevel = 32
-
-# Fluent keys whose role a value alone cannot tell, pinned to a token by name.
-# Each pattern also matches its ...Brush twin. First match wins.
-$script:SnipDarkroomKeyRules = @(
-    # The window ground in every mode Fluent builds, light included.
-    [pscustomobject]@{ Pattern = 'ApplicationBackground(Color(Dark|Light)?)?'; Token = 'Chrome' }
-    [pscustomobject]@{ Pattern = 'WindowBackground'; Token = 'Chrome' }
-    [pscustomobject]@{ Pattern = '(ToolBar|ToolBarTray|ToolBarHorizontal|ToolBarVertical|StatusBar)Background'; Token = 'Chrome' }
-    # Focus is the app talking: a cyan ring over a dark keyline.
-    [pscustomobject]@{ Pattern = 'FocusStrokeColorOuter'; Token = 'Accent' }
-    [pscustomobject]@{ Pattern = 'FocusStrokeColorInner'; Token = 'Mat' }
-    # Feedback text and the text selection.
-    [pscustomobject]@{ Pattern = 'SystemFillColorCritical'; Token = 'Error' }
-    [pscustomobject]@{ Pattern = 'SystemFillColorSuccess'; Token = 'Success' }
-    [pscustomobject]@{ Pattern = 'TextControlSelectionHighlightColor'; Token = 'Accent' }
-    # A checked toggle (the active rail tool, Pin) is the dim cyan plate with
-    # cyan ink, not a solid accent block.
-    [pscustomobject]@{ Pattern = 'ToggleButtonBackgroundChecked(PointerOver|Pressed)?'; Token = 'AccentDim' }
-    [pscustomobject]@{ Pattern = 'ToggleButtonForegroundChecked(PointerOver|Pressed)?'; Token = 'Accent' }
-    # Glyphs drawn on a solid accent fill take the on-accent ink.
-    [pscustomobject]@{ Pattern = 'ToggleSwitchKnobFillOn(PointerOver|Pressed)?'; Token = 'OnAccent' }
-    [pscustomobject]@{ Pattern = 'CheckBoxCheckGlyphForeground(PointerOver|Pressed)?'; Token = 'OnAccent' }
-    [pscustomobject]@{ Pattern = 'RadioButtonCheckGlyphFill(PointerOver|Pressed)?'; Token = 'OnAccent' }
-)
-
-# Ladders from a Fluent weight (the 0..255 grey a colour composites to over the
-# Fluent ground) to a Darkroom token, by role. Each rung is an exclusive upper
-# bound. Fills walk the full surface ladder; strokes never fall below Line, so
-# no border vanishes; text never falls below Disabled. The bounds sit between
-# the weights Fluent actually ships: a #0D white wash (card) weighs 43.4, #0F
-# (control at rest) 45.1, #15 (control hover) 50.4, #2C2C2C (menus) 44.
-$script:SnipDarkroomLadders = @{
-    Fill = @(
-        @(26, 'Mat'), @(36, 'Chrome'), @(44.5, 'Panel'), @(49, 'Raised'),
-        @(60, 'Hover'), @(95, 'Line'), @(125, 'Disabled'), @(175, 'Ink3'),
-        @(225, 'Ink2'), @(256, 'Ink'))
-    Stroke = @(
-        @(95, 'Line'), @(125, 'Disabled'), @(175, 'Ink3'), @(225, 'Ink2'), @(256, 'Ink'))
-    Text = @(
-        @(125, 'Disabled'), @(175, 'Ink3'), @(225, 'Ink2'), @(256, 'Ink'))
+# What the Darkroom makes of Microsoft's Fluent Dark dictionary: every Fluent
+# key SnipIT repaints, grouped by the Darkroom token it takes. Nothing else in
+# Fluent changes, and SnipIT still owns no styles or templates of its own.
+#
+#   - Surfaces, bars, cards, borders and text take the opaque token they read
+#     as over the Fluent ground (#202020): the 6 % white wash of a control at
+#     rest is Raised, the 8 % hover wash Hover, a stroke Line, and primary,
+#     secondary, tertiary and disabled text Ink, Ink2, Ink3 and Disabled. No
+#     translucent wash is left for Citrix to encode over whatever is behind it.
+#   - Every accent takes the fixed cyan family (Get-SnipAccentPalette) one rung
+#     per Fluent variant. Fluent Dark fills with the Windows accent's Light2
+#     tint, so Light2 lands on the cyan base and the rest of the family keeps
+#     its place around it. The Windows accent is never read, so SnipIT looks
+#     the same whatever colour the taskbar is.
+#   - A checked toggle is the dim cyan plate with cyan ink, focus is a cyan
+#     ring over a mat keyline, and ink drawn on an accent fill is the on-accent
+#     teal. 'Token@AA' keeps Fluent's alpha AA over the token.
+#   - Hues with a meaning of their own (caution yellow, status backgrounds),
+#     fully transparent keys and the near-black smoke and shadow washes stay
+#     exactly as Fluent ships them.
+#
+# Brush keys, Color keys and gradient brushes are listed apart because the type
+# of each key is Fluent's, not ours. A gradient is a copy of Fluent's own brush
+# with its stops repainted in order; '-' keeps Fluent's stop.
+#
+# Get-SnipThemeDictionary turns the tables into one frozen dictionary per
+# process, and Initialize-SnipWindowTheme merges it after Fluent's, so it wins
+# every lookup without writing a single key into Fluent.
+$script:SnipFluentBrushTokens = [ordered]@{
+    Mat = '
+        ControlOnImageFillColorTertiaryBrush FocusStrokeColorInnerBrush
+        SolidBackgroundFillColorBaseAltBrush'
+    Chrome = '
+        ApplicationBackgroundBrush ApplicationBackgroundColorDarkBrush
+        ApplicationBackgroundColorLightBrush CalendarViewBackground ContentDialogBackground
+        ControlFillColorInputActiveBrush ControlOnImageFillColorDefaultBrush
+        ControlOnImageFillColorDisabledBrush ControlOnImageFillColorSecondaryBrush
+        DatePickerBackgroundFocused LoadingScreenBackground MessageBoxBackground
+        NavigationWindowBackground SolidBackgroundFillColorBaseBrush
+        SolidBackgroundFillColorSecondaryBrush TextControlBackgroundFocused WindowBackground'
+    Panel = '
+        ButtonBackgroundDisabled ButtonBackgroundPressed CardBackground CardBackgroundDisabled
+        CardBackgroundFillColorDefaultBrush CardBackgroundFillColorSecondaryBrush
+        CardBackgroundPressed CardFooterBackground
+        CheckBoxCheckBackgroundFillUncheckedPointerOver ComboBoxBackgroundDisabled
+        ComboBoxBackgroundPressed ComboBoxDropDownBackground
+        ComboBoxDropDownBackgroundPointerPressed ContentDialogTopOverlay ContextMenuBackground
+        ControlAltFillColorTertiaryBrush ControlFillColorDisabledBrush
+        ControlFillColorTertiaryBrush DataGridHeaderBackground DataGridHeaderBackgroundPressed
+        DataGridHeaderBackgroundSelected DatePickerPopupBackground ExpanderContentBackground
+        ExpanderHeaderBackground FlyoutBackground FrameMenuItemBackgroundSelected
+        GridsplitterBackgroundPointerOver GridViewColumnHeaderBackgroundPressed
+        HyperlinkButtonBackgroundPressed InfoBarInformationalSeverityBackgroundBrush
+        LayerFillColorAltBrush LayerFillColorDefaultBrush LayerOnAcrylicFillColorDefaultBrush
+        LayerOnMicaBaseAltFillColorDefaultBrush LayerOnMicaBaseAltFillColorTertiaryBrush
+        ListBoxBackground ListBoxItemUnselectedBackgroundPointerOverThemeBrush
+        MenuBarItemBackgroundMousePointer MenuBarItemBackgroundPointerOver
+        MenuBarItemBackgroundSelected MessageBoxTopOverlay NavigationViewContentBackground
+        NavigationViewItemBackgroundPressed RadioButtonOuterEllipseFillPointerOver
+        RepeatButtonBackgroundDisabled RepeatButtonBackgroundPressed
+        ScrollBarTrackFillPointerOver SnackBarBackground
+        SolidBackgroundFillColorQuarternaryBrush SolidBackgroundFillColorTertiaryBrush
+        StatusBarItemBackgroundDisabled SubtleFillColorTertiaryBrush
+        SystemFillColorAttentionBackgroundBrush SystemFillColorNeutralBackgroundBrush
+        TabViewItemHeaderBackgroundSelected TextControlBackgroundDisabled
+        TextControlButtonBackgroundPressed TimePickerButtonBackground
+        TimePickerButtonBackgroundDisabled TimePickerButtonBackgroundPressed
+        ToggleButtonBackgroundDisabled ToggleButtonBackgroundPressed
+        ToggleSwitchFillOffPointerOver ToolTipBackground ToolTipBackgroundBrush'
+    Raised = '
+        ButtonBackground CalendarViewItemBackgroundPointerOver
+        CheckBoxCheckBackgroundFillUncheckedPressed ComboBoxBackground
+        ComboBoxDropDownBackgroundPointerOver ComboBoxFocusedDropDownBackgroundPointerPressed
+        ComboBoxItemBackgroundSelected ControlAltFillColorQuarternaryBrush
+        ControlFillColorDefaultBrush DataGridHeaderBackgroundPointerOver DatePickerBackground
+        GridsplitterBackgroundPressed GridViewColumnHeaderBackgroundPointerOver
+        HyperlinkButtonBackgroundPointerOver LayerOnMicaBaseAltFillColorSecondaryBrush
+        ListViewItemBackgroundPointerOver NavigationViewItemBackgroundPointerOver
+        NavigationViewItemBackgroundSelected NavigationViewItemBackgroundSelectedLeftFluent
+        RadioButtonOuterEllipseFillPressed RepeatButtonBackground
+        SubtleFillColorSecondaryBrush SystemFillColorSolidAttentionBackgroundBrush
+        SystemFillColorSolidNeutralBackgroundBrush TextControlBackground
+        TextControlButtonBackgroundPointerOver ToggleButtonBackground
+        TreeViewItemBackgroundPointerOver TreeViewItemBackgroundSelected'
+    Hover = '
+        ButtonBackgroundPointerOver CardBackgroundPointerOver ComboBoxBackgroundPointerOver
+        ControlFillColorSecondaryBrush DatePickerBackgroundPointerOver
+        GridViewColumnHeaderGripperThumbFill RepeatButtonBackgroundPointerOver
+        TextControlBackgroundPointerOver TimePickerButtonBackgroundPointerOver
+        ToggleButtonBackgroundPointerOver'
+    Line = '
+        ButtonBorderBrushDisabled ButtonBorderBrushPressed CalendarViewBorderBrush
+        CardBorderBrush CardBorderBrushDisabled CardBorderBrushPressed
+        CardStrokeColorDefaultBrush CardStrokeColorDefaultSolidBrush
+        CheckBoxCheckBackgroundStrokeUncheckedDisabled
+        CheckBoxCheckBackgroundStrokeUncheckedPressed ComboBoxBorderBrushDisabled
+        ComboBoxBorderBrushPressed ComboBoxDropDownBorderBrush ContentDialogBorderBrush
+        ContentDialogSeparatorBorderBrush ContextMenuBorderBrush
+        ControlSolidFillColorDefaultBrush ControlStrokeColorDefaultBrush
+        ControlStrokeColorForStrongFillWhenOnImageBrush ControlStrokeColorSecondaryBrush
+        ControlStrongFillColorDisabledBrush ControlStrongStrokeColorDisabledBrush
+        DataGridHeaderBorderBrush DataGridHeaderBorderBrushDisabled
+        DataGridHeaderBorderBrushPointerOver DataGridHeaderBorderBrushPressed
+        DataGridHeaderBorderBrushSelected DataGridHeaderSeparatorBrush
+        DividerStrokeColorDefaultBrush ExpanderHeaderBorderBrush
+        ExpanderHeaderBorderPointerOverBrush ExpanderHeaderDisabledBorderBrush
+        FlyoutBorderBrush InfoBarBorderBrush MenuBarItemBorderBrush
+        MessageBoxSeparatorBorderBrush NavigationViewContentGridBorderBrush
+        NavigationViewItemSeparatorForeground ProgressBarBorderBrush
+        RadioButtonOuterEllipseCheckedFillDisabled
+        RadioButtonOuterEllipseCheckedStrokeDisabled RadioButtonOuterEllipseStrokeDisabled
+        RadioButtonOuterEllipseStrokePressed RepeatButtonBorderBrushDisabled
+        RepeatButtonBorderBrushPressed SeparatorBorderBrush SliderOuterThumbBackground
+        SnackBarBorderBrush SurfaceStrokeColorDefaultBrush SurfaceStrokeColorFlyoutBrush
+        SurfaceStrokeColorInverseBrush TabViewBorderBrush TabViewSelectedItemBorderBrush
+        TextControlBorderBrushDisabled ThumbBackgroundDisabled
+        TimePickerButtonBorderBrushDisabled TimePickerButtonBorderBrushPressed
+        ToggleButtonBackgroundCheckedDisabled ToggleButtonBorderBrushDisabled
+        ToggleButtonBorderBrushPressed ToggleSwitchFillOnDisabled
+        ToggleSwitchStrokeOffDisabled ToggleSwitchStrokeOnDisabled ToolTipBorderBrush'
+    Ink = '
+        BreadcrumbBarCurrentNormalForegroundBrush BreadcrumbBarNormalForegroundBrush
+        ButtonForeground ButtonForegroundPointerOver CalendarViewForeground CardForeground
+        CardForegroundPointerOver CheckBoxForegroundUnchecked ComboBoxDropDownForeground
+        ComboBoxForeground ComboBoxForegroundFocused ComboBoxForegroundFocusedPressed
+        ComboBoxForegroundPointerOver ComboBoxForegroundPressed ComboBoxItemForeground
+        ComboBoxItemForegroundSelected ContentDialogForeground ContextMenuForeground
+        DataGridColumnHeaderForeground DatePickerForeground DatePickerTextBoxCaretBrush
+        DatePickerTextBoxForeground ExpanderHeaderForeground FrameForeground
+        GroupBoxHeaderForeground InfoBarTitleForeground LabelForeground ListBoxItemForeground
+        ListBoxItemSelectedForegroundThemeBrush ListViewItemForeground LoadingScreenForeground
+        MenuBarForeground MessageBoxForeground NavigationViewItemForeground
+        NavigationViewItemForegroundLeftFluent NavigationViewItemForegroundPointerOver
+        NavigationViewItemForegroundPointerOverLeftFluent NavigationWindowForeground
+        PageForeground RadioButtonForeground RepeatButtonForeground SnackBarForeground
+        TabViewForeground TabViewItemForegroundSelected TextControlForeground
+        TextControlForegroundFocused TextControlForegroundPointerOver
+        TextFillColorDarkInverseBrush TextFillColorLightPrimaryBrush TextFillColorPrimaryBrush
+        TimePickerButtonForegroundPointerOver ToggleButtonForeground
+        ToggleSwitchContentForeground ToolTipForeground ToolTipForegroundBrush
+        TreeViewItemForeground WindowForeground'
+    Ink2 = '
+        BreadcrumbBarHoverForegroundBrush ButtonForegroundPressed CalendarViewButtonForeground
+        CalendarViewNavigationButtonForeground CardForegroundPressed
+        ComboBoxDropDownGlyphForeground ComboBoxDropDownGlyphForegroundFocused
+        ComboBoxDropDownGlyphForegroundFocusedPressed ComboBoxEditableDropDownGlyphForeground
+        ControlStrongFillColorLightBrush GridViewColumnHeaderForeground
+        NavigationViewItemForegroundPressed RepeatButtonForegroundPressed
+        TextControlButtonForeground TextControlButtonForegroundPointerOver
+        TextControlPlaceholderForeground TextFillColorLightSecondaryBrush
+        TextFillColorSecondaryBrush TimePickerButtonForegroundDefault
+        TimePickerButtonForegroundPressed ToggleButtonForegroundPressed
+        ToggleSwitchKnobFillOff ToggleSwitchKnobFillOffPointerOver
+        ToggleSwitchKnobFillOffPressed'
+    Ink3 = '
+        CheckBoxCheckBackgroundStrokeUnchecked
+        CheckBoxCheckBackgroundStrokeUncheckedPointerOver ControlStrongFillColorDefaultBrush
+        ControlStrongStrokeColorDefaultBrush DataGridColumnFloatingHeaderBorderBrush
+        DataGridHeaderDropSeparatorBackground GridsplitterForeground
+        KeyboardFocusBorderColorBrush ProgressBarBackground RadioButtonOuterEllipseStroke
+        RadioButtonOuterEllipseStrokePointerOver ResizeGripForeground
+        ScrollBarButtonArrowForeground ScrollBarThumbFill SliderTickBarFill SliderTrackFill
+        SliderTrackFillPointerOver SystemFillColorNeutralBrush
+        SystemFillColorSolidNeutralBrush TextControlButtonForegroundPressed
+        TextFillColorLightTertiaryBrush TextFillColorTertiaryBrush ThumbBackground
+        ToggleButtonForegroundCheckedDisabled ToggleSwitchKnobFillOnDisabled
+        ToggleSwitchStrokeOff ToggleSwitchStrokeOffPointerOver'
+    Disabled = '
+        ButtonForegroundDisabled CardForegroundDisabled CheckBoxCheckGlyphForegroundDisabled
+        CheckBoxForegroundUncheckedDisabled ComboBoxDropDownGlyphForegroundDisabled
+        ComboBoxForegroundDisabled DataGridHeaderForegroundDisabled
+        ExpanderHeaderDisabledForeground FrameMenuItemForegroundDisabled
+        HyperlinkButtonForegroundDisabled HyperlinkForegroundDisabled
+        RadioButtonForegroundDisabled RepeatButtonForegroundDisabled
+        StatusBarItemForegroundDisabled TextControlForegroundDisabled
+        TextFillColorDisabledBrush TextFillColorLightDisabledBrush
+        TimePickerButtonForegroundDisabled ToggleButtonForegroundDisabled
+        ToggleSwitchContentForegroundDisabled ToggleSwitchKnobFillOffDisabled'
+    Accent = '
+        AccentButtonBackground AccentButtonBackgroundPointerOver AccentButtonBackgroundPressed
+        AccentFillColorDefaultBrush AccentFillColorSecondaryBrush AccentFillColorTertiaryBrush
+        AccentTextFillColorTertiaryBrush CalendarViewSelectedBackground
+        CalendarViewSelectedBorderBrush CalendarViewTodayBackground
+        CheckBoxCheckBackgroundFillChecked CheckBoxCheckBackgroundFillCheckedPointerOver
+        CheckBoxCheckBackgroundFillCheckedPressed CheckBoxCheckBackgroundFillIndeterminate
+        CheckBoxCheckBackgroundFillIndeterminatePointerOver
+        CheckBoxCheckBackgroundFillIndeterminatePressed CheckBoxCheckBackgroundStrokeChecked
+        CheckBoxCheckBackgroundStrokeCheckedPointerOver
+        CheckBoxCheckBackgroundStrokeCheckedPressed CheckBoxCheckBackgroundStrokeIndeterminate
+        CheckBoxCheckBackgroundStrokeIndeterminatePointerOver
+        CheckBoxCheckBackgroundStrokeIndeterminatePressed ComboBoxBorderBrushFocused
+        ComboBoxItemPillFillBrush DatePickerBorderBrushFocused DatePickerFocusedBorderBrush
+        FocusStrokeColorOuterBrush HyperlinkButtonForegroundPressed ListViewItemPillFillBrush
+        NavigationViewSelectionIndicatorForeground ProgressBarForeground
+        ProgressRingForegroundThemeBrush RadioButtonCheckOuterEllipseCheckedFillPointerOver
+        RadioButtonCheckOuterEllipseCheckedFillPressed
+        RadioButtonCheckOuterEllipseCheckedStrokePressed RadioButtonOuterEllipseCheckedFill
+        RadioButtonOuterEllipseCheckedStroke RadioButtonOuterEllipseCheckedStrokePointerOver
+        RatingControlSelectedForeground SliderThumbBackground SliderThumbBackgroundPointerOver
+        TextControlFocusedBorderBrush TextControlSelectionHighlightColor
+        ToggleButtonForegroundChecked ToggleButtonForegroundCheckedPressed ToggleSwitchFillOn
+        ToggleSwitchFillOnPointerOver ToggleSwitchStrokeOn ToggleSwitchStrokeOnPointerOver
+        TreeViewItemSelectionIndicatorForeground'
+    OnAccent = '
+        AccentButtonForeground AccentButtonForegroundPointerOver CheckBoxCheckGlyphForeground
+        CheckBoxCheckGlyphForegroundPressed RadioButtonCheckGlyphFill
+        TextOnAccentFillColorPrimaryBrush TextOnAccentFillColorSelectedTextBrush
+        ToggleSwitchKnobFillOn ToggleSwitchKnobFillOnPointerOver ToggleSwitchKnobFillOnPressed'
+    AccentDim = '
+        ToggleButtonBackgroundChecked ToggleButtonBackgroundCheckedPointerOver
+        ToggleButtonBackgroundCheckedPressed'
+    AccentDark2 = '
+        AccentFillColorSelectedTextBackgroundBrush InfoBarInformationalSeverityIconBackground
+        ListBoxItemBackgroundSelectedPressedThemeBrush
+        ListBoxItemSelectedBackgroundPointerOverThemeBrush
+        ListBoxItemSelectedBackgroundPressedThemeBrush ListBoxItemSelectedBackgroundThemeBrush
+        SystemFillColorAttentionBrush'
+    AccentLight1 = '
+        AccentTextFillColorPrimaryBrush AccentTextFillColorSecondaryBrush
+        DataGridRowSelectedBackgroundThemeBrush HyperlinkButtonForeground
+        HyperlinkButtonForegroundPointerOver HyperlinkForeground
+        HyperlinkForegroundPointerOver ThumbRateForeground'
+    'OnAccent@80' = 'AccentButtonForegroundPressed TextOnAccentFillColorSecondaryBrush'
+    'OnAccent@87' = 'AccentButtonForegroundDisabled TextOnAccentFillColorDisabledBrush'
 }
 
-# Decides what one Fluent theme colour becomes in Darkroom, as '#AARRGGBB', or
-# $null to leave it exactly as Fluent wrote it.
-#
-#   - A key holding 'Accent' is the accent pass's business, never this one's.
-#   - A key in the rules table above takes its token by name.
-#   - Otherwise only Fluent's neutrals move (R = G = B); anything with a hue --
-#     the accent family, caution yellow, status backgrounds -- is left alone.
-#     The neutral's role comes from its key name (fill, stroke or text), its
-#     weight from compositing it over the Fluent ground, and the ladder for the
-#     role turns the weight into a token. The result is always opaque.
-#   - Fully transparent keys stay transparent, and a translucent or pure
-#     near-black (smoke, shadows, ink for light surfaces) is left alone unless
-#     it is a stroke, which becomes Line.
-#
-# -Color takes anything exposing byte A/R/G/B (a WPF Color) or a '#RRGGBB' /
-# '#AARRGGBB' string, so the mapping is testable on a machine with no WPF.
-function Get-SnipDarkroomSurfaceColor {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory, Position = 0)] [AllowEmptyString()] [string]$Key,
-        [Parameter(Mandatory, Position = 1)] $Color,
-        $Palette = (Get-SnipDarkroomPalette)
-    )
+$script:SnipFluentColorTokens = [ordered]@{
+    Mat = 'ControlOnImageFillColorTertiary FocusStrokeColorInner SolidBackgroundFillColorBaseAlt'
+    Chrome = '
+        ApplicationBackgroundColor ApplicationBackgroundColorDark
+        ApplicationBackgroundColorLight ControlFillColorInputActive
+        ControlOnImageFillColorDefault ControlOnImageFillColorDisabled
+        ControlOnImageFillColorSecondary SolidBackgroundFillColorBase
+        SolidBackgroundFillColorSecondary'
+    Panel = '
+        AcrylicBackgroundFillColorDefault CardBackgroundFillColorDefault
+        CardBackgroundFillColorSecondary ControlAltFillColorTertiary ControlFillColorDisabled
+        ControlFillColorTertiary LayerFillColorAlt LayerFillColorDefault
+        LayerOnAcrylicFillColorDefault LayerOnMicaBaseAltFillColorDefault
+        LayerOnMicaBaseAltFillColorTertiary SolidBackgroundFillColorQuarternary
+        SolidBackgroundFillColorTertiary SubtleFillColorTertiary SystemChromeMediumLowColor
+        SystemFillColorAttentionBackground SystemFillColorNeutralBackground'
+    Raised = '
+        ControlAltFillColorQuarternary ControlFillColorDefault
+        LayerOnMicaBaseAltFillColorSecondary SubtleFillColorSecondary
+        SystemFillColorSolidAttentionBackground SystemFillColorSolidNeutralBackground'
+    Hover = 'ControlFillColorSecondary'
+    Line = '
+        CardStrokeColorDefault CardStrokeColorDefaultSolid ControlSolidFillColorDefault
+        ControlStrokeColorDefault ControlStrokeColorForStrongFillWhenOnImage
+        ControlStrokeColorSecondary ControlStrongFillColorDisabled
+        ControlStrongStrokeColorDisabled DividerStrokeColorDefault SurfaceStrokeColorDefault
+        SurfaceStrokeColorFlyout SurfaceStrokeColorInverse'
+    Ink = '
+        ControlLightColor TextFillColorDarkInverse TextFillColorLightPrimary
+        TextFillColorPrimary'
+    Ink2 = 'ControlStrongFillColorLight TextFillColorLightSecondary TextFillColorSecondary'
+    Ink3 = '
+        ControlStrongFillColorDefault ControlStrongStrokeColorDefault DisabledForegroundColor
+        KeyboardFocusBorderColor SystemFillColorNeutral SystemFillColorSolidNeutral
+        TextFillColorLightTertiary TextFillColorTertiary'
+    Disabled = 'GlyphColor TextFillColorDisabled TextFillColorLightDisabled'
+    Accent = 'FocusStrokeColorOuter SystemAccentColorLight2'
+    OnAccent = 'TextOnAccentFillColorPrimary TextOnAccentFillColorSelectedText'
+    AccentDark3 = '
+        SystemAccentColorDark1 SystemAccentColorDark2 SystemAccentColorDark3
+        SystemAccentColorSecondary SystemAccentColorTertiary'
+    AccentDark2 = 'SystemAccentColor SystemAccentColorPrimary'
+    AccentDark1 = 'SystemAccentColorLight1'
+    AccentLight1 = 'SystemAccentColorLight3'
+    'OnAccent@80' = 'TextOnAccentFillColorSecondary'
+    'OnAccent@87' = 'TextOnAccentFillColorDisabled'
+}
 
-    if ($Key -like '*Accent*') { return $null }
-    $channels = Get-SnipColorChannels -Color $Color
-
-    $token = $null
-    foreach ($rule in $script:SnipDarkroomKeyRules) {
-        if ($Key -match "^(?:$($rule.Pattern))(?:Brush)?$") {
-            $token = $rule.Token
-            break
-        }
-    }
-
-    if ($null -eq $token) {
-        if ($channels.A -eq 0) { return $null }
-        if ($channels.R -ne $channels.G -or $channels.G -ne $channels.B) { return $null }
-
-        $role = if ($Key -match 'Background') {
-            'Fill'
-        } elseif ($Key -match 'Stroke|Border|Divider|Separator') {
-            'Stroke'
-        } elseif ($Key -match 'Foreground|TextFill|Glyph|Placeholder|Caret') {
-            'Text'
-        } else { 'Fill' }
-
-        $ground = [int]$script:SnipFluentGroundLevel
-        $level = [int]$channels.R
-        $opacity = $channels.A / 255.0
-        # Near-black washes (smoke, shadows, ink meant for light surfaces) sit
-        # well below the ground; dark translucent surfaces such as the focused
-        # text box (#B31E1E1E) sit just under it and still map.
-        $nearBlack = $level -lt ($ground / 2) -and ($channels.A -lt 255 -or $level -eq 0)
-        if ($nearBlack -and $role -ne 'Stroke') { return $null }
-
-        $weight = $opacity * $level + (1.0 - $opacity) * $ground
-        foreach ($rung in $script:SnipDarkroomLadders[$role]) {
-            if ($weight -lt [double]$rung[0]) {
-                $token = [string]$rung[1]
-                break
-            }
-        }
-    }
-    if ($null -eq $token) { return $null }
-
-    $target = Get-SnipColorChannels -Color $Palette.$token
-    $replacement = '#{0:X2}{1:X2}{2:X2}{3:X2}' -f $target.A, $target.R, $target.G, $target.B
-    if ($replacement -eq $channels.Hex) { return $null }
-    $replacement
+$script:SnipFluentGradientTokens = [ordered]@{
+    ButtonBorderBrush = 'Line Line'
+    ButtonBorderBrushPointerOver = 'Line Line'
+    CircleElevationBorderBrush = 'Line Line'
+    ComboBoxBorderBrush = 'Line Line'
+    ComboBoxBorderBrushPointerOver = 'Line Line'
+    ControlElevationBorderBrush = 'Line Line'
+    MenuPopupBrush = 'Ink - Ink'
+    TextControlBorderBrush = 'Ink3 Line'
+    TextControlBorderBrushFocused = 'Accent -'
+    TextControlBorderBrushPointerOver = 'Ink3 Line'
+    TextControlElevationBorderBrush = 'Ink3 Line'
+    TextControlElevationBorderFocusedBrush = 'Accent -'
 }
 
 # The annotation swatches, in the order the editor offers them. Coral is the
@@ -2327,19 +2498,6 @@ function Get-SnipTrayMenuPalette {
     }
 }
 
-# The accent family, darkest to lightest. Windows derives six tints either side
-# of the base and every Fluent accent key is one of these seven; keeping them in
-# ladder order is what lets the swap below move a whole family by index.
-$script:SnipAccentVariantOrder = @(
-    'Dark3', 'Dark2', 'Dark1', 'Base', 'Light1', 'Light2', 'Light3')
-
-# The Fluent keys that paint ink *on* an accent fill rather than the fill itself.
-# Their value is not an accent colour -- it is the black or white Windows picked
-# to read against the accent -- so they are matched by name, not by value.
-$script:SnipOnAccentInkKeyPrefixes = @(
-    'TextOnAccentFillColor'
-    'AccentButtonForeground')
-
 # Mixes a colour toward white or black by -Amount, which is how the Windows
 # accent tints are derived: Light1/2/3 are the base mixed with white at
 # 20 / 40 / 60 %, and Dark1/2/3 the same mix with black. Alpha rides along
@@ -2396,103 +2554,6 @@ function Get-SnipAccentPalette {
     }
     $palette['OnAccent'] = Get-SnipColorChannels -Color $OnAccent
     [pscustomobject]$palette
-}
-
-# Builds the lookup that turns one accent family into another.
-#
-# -Source is the family being replaced: variant name -> colour, normally the
-# Windows accent and its six tints. Every colour Fluent baked into its accent
-# keys is one of those seven values, so recognising them by value finds every
-# accent use in the theme without a hand-maintained list of resource keys.
-#
-# -Anchor names the source variant the theme is currently using as its primary
-# accent fill: stock Fluent picks Dark1 in Light mode and Light2 in Dark mode so
-# that its own ink reads against it. The ladder is shifted so that variant lands
-# on the cyan base, and the rest of the family keeps its relative position and
-# clamps at the ends. That is what makes the Copy & close button the same cyan
-# whichever Windows accent is set, while the tints around it stay ordered the way
-# Fluent expects -- a straight variant-for-variant swap would instead hand the
-# primary button a pale or a dark tint depending on which variant Fluent fills with.
-function Get-SnipAccentMap {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory)] $Source,
-        $Palette = (Get-SnipAccentPalette),
-        [string]$Anchor = 'Base'
-    )
-
-    $order = $script:SnipAccentVariantOrder
-    $baseIndex = [array]::IndexOf($order, 'Base')
-    $anchorIndex = [array]::IndexOf($order, $Anchor)
-    if ($anchorIndex -lt 0) { $anchorIndex = $baseIndex }
-    $shift = $baseIndex - $anchorIndex
-
-    $variants = [ordered]@{}
-    $colors = [ordered]@{}
-    foreach ($name in $order) {
-        $value = $null
-        if ($Source -is [System.Collections.IDictionary]) {
-            if ($Source.Contains($name)) { $value = $Source[$name] }
-        } elseif ($null -ne $Source -and $null -ne $Source.psobject.Properties[$name]) {
-            $value = $Source.$name
-        }
-        if ($null -eq $value) { continue }
-        $index = [array]::IndexOf($order, $name) + $shift
-        if ($index -lt 0) {
-            $index = 0
-        } elseif ($index -ge $order.Count) {
-            $index = $order.Count - 1
-        }
-        $target = $Palette.($order[$index])
-        $variants[$name] = $target
-        $from = (Get-SnipColorChannels -Color $value).Rgb
-        if (-not $colors.Contains($from)) { $colors[$from] = $target }
-    }
-    # The ink rides in the same table so a caller needs one object, not two.
-    $variants['OnAccent'] = $Palette.OnAccent
-
-    [pscustomobject]@{
-        Anchor = $order[$anchorIndex]
-        Shift = $shift
-        Variants = $variants
-        Colors = $colors
-    }
-}
-
-# Decides what one themed colour becomes under an accent swap, and returns
-# $null when it becomes nothing -- which is the answer for every neutral in the
-# dictionary, so a caller can walk thousands of keys and touch only the accent.
-#
-# Alpha always survives: Fluent tints many accent keys down to a wash, and
-# replacing the colour without keeping the transparency would turn a hover
-# highlight into a solid block.
-function Get-SnipAccentReplacement {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory, Position = 0)] [AllowEmptyString()] [string]$Key,
-        [Parameter(Mandatory, Position = 1)] $Color,
-        [Parameter(Mandatory)] $Map
-    )
-
-    $channels = Get-SnipColorChannels -Color $Color
-    $target = $null
-    foreach ($prefix in $script:SnipOnAccentInkKeyPrefixes) {
-        if ($Key.StartsWith($prefix, [StringComparison]::Ordinal)) {
-            $target = $Map.Variants['OnAccent']
-            break
-        }
-    }
-    if ($null -eq $target) {
-        $table = $Map.Colors
-        if ($table -is [System.Collections.IDictionary] -and $table.Contains($channels.Rgb)) {
-            $target = $table[$channels.Rgb]
-        }
-    }
-    if ($null -eq $target) { return $null }
-
-    $replacement = '#{0:X2}{1:X2}{2:X2}{3:X2}' -f $channels.A, $target.R, $target.G, $target.B
-    if ($replacement -eq $channels.Hex) { return $null }
-    $replacement
 }
 
 function Get-SnipDefaultSettings {
@@ -6862,115 +6923,6 @@ function Enable-SnipWinFormsColorMode {
     }
 }
 
-# Per-process memo of Get-SnipDarkroomSurfaceColor answers, keyed
-# '<resource key>|#AARRGGBB' and holding the replacement Color or $null. Every
-# window walks the same ~650 Fluent keys twice (at theme time and again after
-# Show() rebuilds the dictionaries) and the answer for a key and a value never
-# changes, so only the first walk in a process pays for the decisions.
-$script:SnipDarkroomSurfaceMemo =
-    [System.Collections.Generic.Dictionary[string, object]]::new()
-
-# Rewrites every Fluent key that paints a surface, a bar, a card, a border or
-# text -- i.e. everything but an accent -- onto the Darkroom token it reads as
-# (Get-SnipDarkroomSurfaceColor decides), in whichever merged dictionary owns
-# it, across the window's resources and the application's.
-#
-# Discovery is by value and role, not by a list of keys: Fluent ships ~650
-# colour keys, most of them control-specific copies (ButtonBackground,
-# ComboBoxForeground, ToggleSwitchStrokeOff...) of a dozen neutral values, and
-# resolving the value catches all of them, including whatever a future Fluent
-# release adds. Every replacement is opaque, so no translucent wash is left to
-# composite over a surface Citrix then has to encode.
-#
-# No key holding 'Accent' is read or written; the accent keys are
-# Set-SnipAccentColors' business, and it runs after this pass.
-function Set-SnipDarkroomSurfaces {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory)]
-        [System.Windows.Window]$Window
-    )
-
-    $palette = Get-SnipDarkroomPalette
-    $memo = $script:SnipDarkroomSurfaceMemo
-    $resolve = {
-        param([string]$Name, [System.Windows.Media.Color]$Source)
-        $memoKey = $Name + '|' + $Source.ToString()
-        $answer = $null
-        if (-not $memo.TryGetValue($memoKey, [ref]$answer)) {
-            $hex = Get-SnipDarkroomSurfaceColor $Name $Source -Palette $palette
-            $answer = if ($null -eq $hex) { $null } else {
-                $channels = Get-SnipColorChannels -Color $hex
-                [System.Windows.Media.Color]::FromArgb(
-                    [byte]$channels.A, [byte]$channels.R, [byte]$channels.G, [byte]$channels.B)
-            }
-            $memo[$memoKey] = $answer
-        }
-        $answer
-    }
-
-    $visited = [System.Collections.Generic.HashSet[int]]::new()
-    $pending = [System.Collections.Generic.Queue[System.Windows.ResourceDictionary]]::new()
-    $pending.Enqueue($Window.Resources)
-    $application = [System.Windows.Application]::Current
-    if ($null -ne $application -and $null -ne $application.Resources) {
-        $pending.Enqueue($application.Resources)
-    }
-
-    $changed = 0
-    while ($pending.Count -gt 0) {
-        $dictionary = $pending.Dequeue()
-        if ($null -eq $dictionary) { continue }
-        # Fluent merges the same dictionary instance into several parents;
-        # reference identity, not Equals, is what stops the walk looping.
-        $identity = [System.Runtime.CompilerServices.RuntimeHelpers]::GetHashCode($dictionary)
-        if (-not $visited.Add($identity)) { continue }
-        foreach ($merged in @($dictionary.MergedDictionaries)) { $pending.Enqueue($merged) }
-
-        foreach ($key in @($dictionary.Keys)) {
-            $name = [string]$key
-            if ($name -like '*Accent*' -or $name.StartsWith('Snip', [StringComparison]::Ordinal)) {
-                continue
-            }
-            $current = $null
-            try { $current = $dictionary[$key] } catch { continue }
-            try {
-                if ($current -is [System.Windows.Media.Color]) {
-                    $target = & $resolve $name $current
-                    if ($null -eq $target) { continue }
-                    $dictionary[$key] = $target
-                    $changed++
-                } elseif ($current -is [System.Windows.Media.SolidColorBrush]) {
-                    $target = & $resolve $name $current.Color
-                    if ($null -eq $target) { continue }
-                    $brush = [System.Windows.Media.SolidColorBrush]::new($target)
-                    $brush.Freeze()
-                    $dictionary[$key] = $brush
-                    $changed++
-                } elseif ($current -is [System.Windows.Media.GradientBrush]) {
-                    # The elevation borders under buttons and text boxes are
-                    # two-stop gradients; each stop resolves on its own.
-                    $stops = @($current.GradientStops)
-                    $targets = @($stops | ForEach-Object { & $resolve $name $_.Color })
-                    if (-not ($targets | Where-Object { $null -ne $_ })) { continue }
-                    $rebuilt = $current.Clone()
-                    for ($index = 0; $index -lt $stops.Count; $index++) {
-                        if ($null -eq $targets[$index]) { continue }
-                        $rebuilt.GradientStops[$index].Color = $targets[$index]
-                    }
-                    $rebuilt.Freeze()
-                    $dictionary[$key] = $rebuilt
-                    $changed++
-                }
-            } catch {
-                Write-SnipDiag -Message "Darkroom surface rewrite failed for '$name'" -ErrorRecord $_
-            }
-        }
-    }
-
-    $changed
-}
-
 # High Contrast stand-ins for the Darkroom tokens: the system colour each role
 # means, so a surface that names a Snip* key still follows the user's High
 # Contrast palette. Mark and Highlight are the user's own marks and keep their
@@ -6991,9 +6943,8 @@ $script:SnipDarkroomHighContrastColors = @{
 #   Background="{DynamicResource SnipPanelBrush}"
 #   $element.SetResourceReference($property, 'SnipInk2Brush')
 #
-# The entries are written straight into the dictionary handed in, never into a
-# merged one, so the Fluent rebuild Show() performs on its theme dictionaries
-# leaves them in place. Returns the number of tokens published.
+# -Resources is the shared theme dictionary (Get-SnipThemeDictionary), or in
+# High Contrast the window's own. Returns the number of tokens published.
 function Register-SnipDarkroomResources {
     [CmdletBinding()]
     param(
@@ -7022,434 +6973,133 @@ function Register-SnipDarkroomResources {
     $count
 }
 
-# Reports the Windows accent family -- variant name -> '#AARRGGBB' -- as the
-# stock Fluent dictionaries were built from it. This is the set of colours the
-# cyan swap has to find, so it is read from the same place Fluent read it rather
-# than from the dictionary, whose SystemAccentColor* entries are unresolved
-# dynamic references until something asks a control for them.
-#
-# The read goes through -Reader so the suite can pin a synthetic family, and a
-# reader that cannot answer yields an empty family, which makes the swap a no-op
-# instead of an error on a host with no accent to speak of.
-function Get-SnipSystemAccentFamily {
-    [CmdletBinding()]
-    param(
-        [scriptblock]$Reader = {
-            param([string]$Property)
-            [System.Windows.SystemColors]::$Property
-        }
-    )
-
-    $family = [ordered]@{}
-    foreach ($name in $script:SnipAccentVariantOrder) {
-        $property = if ($name -eq 'Base') { 'AccentColor' } else { "AccentColor$name" }
-        try {
-            $value = & $Reader $property
-            if ($null -eq $value) { continue }
-            $family[$name] = (Get-SnipColorChannels -Color $value).Hex
-        } catch {
-            Write-SnipDiag -Message "system accent read failed for '$property'" -ErrorRecord $_
-        }
-    }
-    $family
-}
-
-# Repaints every accent the Fluent dictionaries carry in SnipIT's cyan.
-#
-# Discovery is by value, not by key name. Fluent bakes the Windows accent and
-# its six tints into ~70 keys per theme -- AccentFillColor*, AccentButton*,
-# ToggleButtonBackgroundChecked*, CheckBoxCheckBackgroundFill*, SliderThumb*,
-# ProgressBar/Ring, ToggleSwitchFillOn*, RadioButton*, Hyperlink*, ComboBox and
-# TextControl focus borders, ListBox/ListView/TreeView/DataGrid selection,
-# CalendarView, SystemFillColorAttention, TextControlSelectionHighlightColor --
-# and only about half of them are spelled with 'Accent' in the name. Matching
-# the colour instead of the name catches all of them, including whatever a
-# future Fluent release adds, and touches nothing else: a key is rewritten only
-# when its value is a member of the accent family.
-#
-# Three shapes are handled. A Color or SolidColorBrush is swapped outright. A
-# GradientBrush is rebuilt when any of its stops is an accent colour, which is
-# what carries the ComboBox / TextBox focus underline. And the SystemAccentColor*
-# seeds are written by name, because their entries hold dynamic references to
-# the Windows values rather than colours -- left alone, anything resolving a seed
-# at runtime would still come back in the Windows hue.
-#
-# Frozen brushes are immutable, so every replacement is a new frozen brush
-# assigned over the entry, never a mutation of the one already there.
-function Set-SnipAccentColors {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory)]
-        [System.Windows.Window]$Window,
-        $Palette = (Get-SnipAccentPalette),
-        $SystemAccent = (Get-SnipSystemAccentFamily)
-    )
-
-    if ($null -eq $SystemAccent -or $SystemAccent.Count -eq 0) { return 0 }
-
-    # Which family member the theme currently spends as its primary fill decides
-    # how the ladder is shifted; see Get-SnipAccentMap. Read it off the live
-    # window so the answer is the mode's, not a mode name this function guesses.
-    $anchor = $null
-    $primary = $Window.TryFindResource('AccentFillColorDefaultBrush')
-    if ($primary -is [System.Windows.Media.SolidColorBrush]) {
-        $primaryRgb = (Get-SnipColorChannels -Color $primary.Color).Rgb
-        foreach ($entry in $SystemAccent.GetEnumerator()) {
-            if ((Get-SnipColorChannels -Color $entry.Value).Rgb -eq $primaryRgb) {
-                $anchor = $entry.Key
-                break
-            }
-        }
-        if ($null -eq $anchor) {
-            # Already one of ours: Show() has not rebuilt the dictionaries since
-            # the last pass. Re-deriving the shift from a cyan primary would only
-            # scramble a ladder that is already where it belongs, so stop here --
-            # this is what makes the second pass a genuine no-op.
-            foreach ($name in $script:SnipAccentVariantOrder) {
-                if ($Palette.$name.Rgb -eq $primaryRgb) { return 0 }
-            }
-        }
-    }
-    if ($null -eq $anchor) { $anchor = 'Base' }
-    $map = Get-SnipAccentMap -Source $SystemAccent -Palette $Palette -Anchor $anchor
-
-    $seeds = [ordered]@{}
-    foreach ($name in $script:SnipAccentVariantOrder) {
-        if (-not $map.Variants.Contains($name)) { continue }
-        $seed = if ($name -eq 'Base') { 'SystemAccentColor' } else { "SystemAccentColor$name" }
-        $seeds[$seed] = $map.Variants[$name]
-    }
-    # Aliases some dictionaries carry for the primary fill and the two steps
-    # below it. Written only where they already exist, like every other key.
-    foreach ($alias in @(@('SystemAccentColorPrimary', 'Base'),
-            @('SystemAccentColorSecondary', 'Dark1'),
-            @('SystemAccentColorTertiary', 'Dark2'))) {
-        if ($map.Variants.Contains($alias[1])) { $seeds[$alias[0]] = $map.Variants[$alias[1]] }
-    }
-
-    $toColor = {
-        param($Channels)
-        [System.Windows.Media.Color]::FromArgb(
-            [byte]$Channels.A, [byte]$Channels.R, [byte]$Channels.G, [byte]$Channels.B)
-    }
-
-    $visited = [System.Collections.Generic.HashSet[int]]::new()
-    $pending = [System.Collections.Generic.Queue[System.Windows.ResourceDictionary]]::new()
-    $pending.Enqueue($Window.Resources)
-    $application = [System.Windows.Application]::Current
-    if ($null -ne $application -and $null -ne $application.Resources) {
-        $pending.Enqueue($application.Resources)
-    }
-
-    $changed = 0
-    while ($pending.Count -gt 0) {
-        $dictionary = $pending.Dequeue()
-        if ($null -eq $dictionary) { continue }
-        # Fluent merges the same dictionary instance into several parents;
-        # reference identity, not Equals, is what stops the walk looping.
-        $identity = [System.Runtime.CompilerServices.RuntimeHelpers]::GetHashCode($dictionary)
-        if (-not $visited.Add($identity)) { continue }
-        foreach ($merged in @($dictionary.MergedDictionaries)) { $pending.Enqueue($merged) }
-
-        foreach ($key in @($dictionary.Keys)) {
-            $name = [string]$key
-            $current = $null
-            try { $current = $dictionary[$key] } catch { continue }
-            try {
-                if ($seeds.Contains($name)) {
-                    # Seeds hold an unresolved dynamic reference the first time
-                    # round and a concrete Color afterwards, so 'already cyan' is
-                    # the only case worth skipping -- and skipping it is what
-                    # makes a second pass over a swapped dictionary a no-op.
-                    $seed = & $toColor $seeds[$name]
-                    if ($current -is [System.Windows.Media.Color] -and $current -eq $seed) {
-                        continue
-                    }
-                    $dictionary[$key] = $seed
-                    $changed++
-                    continue
-                }
-                if ($current -is [System.Windows.Media.Color]) {
-                    $replacement = Get-SnipAccentReplacement $name $current -Map $map
-                    if ($null -eq $replacement) { continue }
-                    $dictionary[$key] = & $toColor (Get-SnipColorChannels -Color $replacement)
-                    $changed++
-                } elseif ($current -is [System.Windows.Media.SolidColorBrush]) {
-                    $replacement = Get-SnipAccentReplacement $name $current.Color -Map $map
-                    if ($null -eq $replacement) { continue }
-                    $brush = [System.Windows.Media.SolidColorBrush]::new(
-                        (& $toColor (Get-SnipColorChannels -Color $replacement)))
-                    $brush.Freeze()
-                    $dictionary[$key] = $brush
-                    $changed++
-                } elseif ($current -is [System.Windows.Media.GradientBrush]) {
-                    $stops = @($current.GradientStops)
-                    $replacements = @($stops | ForEach-Object {
-                        Get-SnipAccentReplacement $name $_.Color -Map $map
-                    })
-                    if (-not ($replacements | Where-Object { $null -ne $_ })) { continue }
-                    $rebuilt = $current.Clone()
-                    for ($index = 0; $index -lt $stops.Count; $index++) {
-                        if ($null -eq $replacements[$index]) { continue }
-                        $rebuilt.GradientStops[$index].Color =
-                            & $toColor (Get-SnipColorChannels -Color $replacements[$index])
-                    }
-                    $rebuilt.Freeze()
-                    $dictionary[$key] = $rebuilt
-                    $changed++
-                }
-            } catch {
-                Write-SnipDiag -Message "accent swap failed for '$name'" -ErrorRecord $_
-            }
-        }
-    }
-
-    $changed
-}
-
-# The text controls whose Fluent styles paint the selection from
-# TextControlSelectionHighlightColor (as .NET 10 ships them). Names, not type
-# literals, so the script still loads where WPF does not exist.
-$script:SnipTextSelectionTypes = @(
-    'System.Windows.Controls.TextBox',
-    'System.Windows.Controls.PasswordBox',
-    'System.Windows.Controls.RichTextBox')
-
 # Makes the text selection cyan on every Fluent release.
 #
-# .NET 10's Fluent dictionaries carry TextControlSelectionHighlightColor and
-# their TextBox / PasswordBox / RichTextBox styles bind SelectionBrush to it,
-# so the accent pass turns it cyan with everything else. .NET 9's (PowerShell
-# 7.4 / 7.5) carry neither: the key is absent and the styles never set
-# SelectionBrush, so a selection falls back to SystemColors.HighlightBrush --
-# the Windows highlight blue, on the Darkroom ground.
-#
-# This backfills the .NET 10 contract where it is missing, inside the Fluent
-# dictionary that owns the style (never on the window, whose own dictionary
-# holds only the Snip* tokens): the key is added when nothing resolves it, and
-# a style with no SelectionBrush setter anywhere in its BasedOn chain is
-# replaced by one BasedOn it that adds the setter. On .NET 10 both checks find
-# Fluent's own entries and nothing is written. Like the other passes it runs
-# again after Show() rebuilds the dictionaries, and is a no-op on a second run.
-function Set-SnipTextSelectionBrush {
+# .NET 10's Fluent styles for TextBox, PasswordBox and RichTextBox bind
+# SelectionBrush to TextControlSelectionHighlightColor, which the theme
+# dictionary already paints cyan. .NET 9's (PowerShell 7.5) never set
+# SelectionBrush, so a selection falls back to the Windows highlight blue.
+# For a style with no SelectionBrush setter anywhere in its BasedOn chain this
+# adds one BasedOn it, binding the same key, to -Dictionary; on .NET 10 every
+# chain already has the setter and nothing is added. -Window is any window
+# Fluent has themed: the stock styles are read through it. Returns the number
+# of styles added.
+function Add-SnipTextSelectionStyles {
     [CmdletBinding()]
     param(
-        [Parameter(Mandatory)]
-        [System.Windows.Window]$Window,
-        [string]$Accent = $script:SnipDarkroomTokens.Accent
+        [Parameter(Mandatory)] [System.Windows.ResourceDictionary]$Dictionary,
+        [Parameter(Mandatory)] [System.Windows.Window]$Window
     )
 
-    $selectionKey = 'TextControlSelectionHighlightColor'
-    $selectionProperty = [System.Windows.Controls.Primitives.TextBoxBase]::SelectionBrushProperty
-    $passwordProperty = [System.Windows.Controls.PasswordBox]::SelectionBrushProperty
-    $types = @($script:SnipTextSelectionTypes | ForEach-Object { $_ -as [type] } |
-        Where-Object { $null -ne $_ })
-
-    $owners = [System.Collections.Generic.List[object]]::new()
-    $visited = [System.Collections.Generic.HashSet[int]]::new()
-    $pending = [System.Collections.Generic.Queue[System.Windows.ResourceDictionary]]::new()
-    $pending.Enqueue($Window.Resources)
-    $application = [System.Windows.Application]::Current
-    if ($null -ne $application -and $null -ne $application.Resources) {
-        $pending.Enqueue($application.Resources)
-    }
-    while ($pending.Count -gt 0) {
-        $dictionary = $pending.Dequeue()
-        if ($null -eq $dictionary) { continue }
-        $identity = [System.Runtime.CompilerServices.RuntimeHelpers]::GetHashCode($dictionary)
-        if (-not $visited.Add($identity)) { continue }
-        foreach ($merged in @($dictionary.MergedDictionaries)) { $pending.Enqueue($merged) }
-        # Own keys only: Contains() also answers for the merged dictionaries,
-        # which would write the backfill onto the window instead of into Fluent.
-        $ownKeys = [System.Collections.Generic.HashSet[object]]::new()
-        foreach ($key in $dictionary.Keys) { [void]$ownKeys.Add($key) }
-        foreach ($type in $types) {
-            if ($ownKeys.Contains($type)) {
-                $owners.Add([pscustomobject]@{ Dictionary = $dictionary; Type = $type })
-            }
-        }
-    }
-    if ($owners.Count -eq 0) { return 0 }
-
-    $changed = 0
-    try {
-        if ($null -eq $Window.TryFindResource($selectionKey)) {
-            $channels = Get-SnipColorChannels -Color $Accent
-            $brush = [System.Windows.Media.SolidColorBrush]::new(
-                [System.Windows.Media.Color]::FromArgb(
-                    [byte]$channels.A, [byte]$channels.R, [byte]$channels.G, [byte]$channels.B))
-            $brush.Freeze()
-            $owners[0].Dictionary[$selectionKey] = $brush
-            $changed++
-        }
-        foreach ($owner in $owners) {
-            $style = $owner.Dictionary[$owner.Type]
-            if ($style -isnot [System.Windows.Style]) { continue }
-            $hasSetter = $false
-            for ($link = $style; $null -ne $link -and -not $hasSetter; $link = $link.BasedOn) {
-                foreach ($setter in $link.Setters) {
-                    if ($setter -is [System.Windows.Setter] -and
-                            ($setter.Property -eq $selectionProperty -or
-                             $setter.Property -eq $passwordProperty)) {
-                        $hasSetter = $true
-                        break
-                    }
+    $added = 0
+    foreach ($type in [System.Windows.Controls.TextBox], [System.Windows.Controls.PasswordBox],
+            [System.Windows.Controls.RichTextBox]) {
+        $style = $Window.TryFindResource($type)
+        if ($style -isnot [System.Windows.Style]) { continue }
+        $property = if ($type -eq [System.Windows.Controls.PasswordBox]) {
+            [System.Windows.Controls.PasswordBox]::SelectionBrushProperty
+        } else { [System.Windows.Controls.Primitives.TextBoxBase]::SelectionBrushProperty }
+        $hasSetter = $false
+        for ($link = $style; $null -ne $link -and -not $hasSetter; $link = $link.BasedOn) {
+            foreach ($setter in $link.Setters) {
+                if ($setter -is [System.Windows.Setter] -and $setter.Property -eq $property) {
+                    $hasSetter = $true
+                    break
                 }
             }
-            if ($hasSetter) { continue }
-            $property = if ($owner.Type -eq [System.Windows.Controls.PasswordBox]) {
-                $passwordProperty } else { $selectionProperty }
-            $wrapped = [System.Windows.Style]::new($owner.Type, $style)
-            $wrapped.Setters.Add([System.Windows.Setter]::new($property,
-                [System.Windows.DynamicResourceExtension]::new($selectionKey)))
-            $owner.Dictionary[$owner.Type] = $wrapped
-            $changed++
         }
-    } catch {
-        Write-SnipDiag -Message 'text selection backfill failed' -ErrorRecord $_
+        if ($hasSetter) { continue }
+        $wrapped = [System.Windows.Style]::new($type, $style)
+        $wrapped.Setters.Add([System.Windows.Setter]::new($property,
+            [System.Windows.DynamicResourceExtension]::new('TextControlSelectionHighlightColor')))
+        $wrapped.Seal()
+        $Dictionary[$type] = $wrapped
+        $added++
     }
-    $changed
+    $added
 }
 
-# Windows 11 21H2 is where the caption, border and backdrop attributes below
-# arrived. Below it DWM ignores them and the caption stays the system's.
-$script:SnipChromeBuildFloor = 22000
+# The one Darkroom theme dictionary, built on the first themed window and
+# shared by every window after it.
+$script:SnipThemeDictionary = $null
 
-# Paints the chrome WPF does not own -- the caption bar, its text, the window
-# border and the system backdrop behind them.
+# Returns the process-wide Darkroom dictionary: every Darkroom token as
+# Snip<Token>Brush / Snip<Token>Color, every Fluent key in the tables above on
+# its token, and on .NET 9 the cyan text selection. Every brush is frozen and
+# nothing in it is ever written again, so one instance serves every window.
 #
-# ThemeMode opts every window into Mica, which composites the desktop wallpaper
-# through the caption. On a coloured desktop that reads as a tinted band above
-# the client area, and in a Citrix session it is a translucent surface the
-# remoting codec has to re-encode on every wallpaper change. DWMSBT_NONE turns
-# the backdrop off; the caption is then filled with the Darkroom chrome, its
-# text with Ink, and the one-pixel window border takes Line -- structure, not
-# a signal, so not the accent.
-#
-# COLORREF is 0x00BBGGRR, not RGB. Everything here is best-effort by design: the
-# attributes are Windows 11 only, DWM rejects them on a window with no caption,
-# and a machine that is simply older wants the system chrome anyway.
-function Set-SnipWindowChrome {
+# -Window is a window whose ThemeMode is already set and which does not merge
+# this dictionary yet: the gradients are copies of Fluent's own brushes, and the
+# text selection wraps Fluent's own styles, both read through it.
+function Get-SnipThemeDictionary {
     [CmdletBinding()]
-    param(
-        [Parameter(Mandatory)] [IntPtr]$Hwnd,
-        $Caption = $script:SnipDarkroomTokens.Chrome,
-        $CaptionText = $script:SnipDarkroomTokens.Ink,
-        $Border = $script:SnipDarkroomTokens.Line,
-        [version]$OSVersion = [Environment]::OSVersion.Version
-    )
+    [OutputType([System.Windows.ResourceDictionary])]
+    param([Parameter(Mandatory)] [System.Windows.Window]$Window)
 
-    if ($Hwnd -eq [IntPtr]::Zero) { return $false }
-    if ($OSVersion.Major -lt 10 -or $OSVersion.Build -lt $script:SnipChromeBuildFloor) {
-        return $false
+    if ($null -ne $script:SnipThemeDictionary) { return $script:SnipThemeDictionary }
+
+    $dictionary = [System.Windows.ResourceDictionary]::new()
+    [void](Register-SnipDarkroomResources -Resources $dictionary)
+    $accent = Get-SnipAccentPalette
+    $toColor = {
+        param([string]$Spec)
+        $token, $alpha = $Spec -split '@'
+        $hex = if ($script:SnipDarkroomTokens.Contains($token)) {
+            $script:SnipDarkroomTokens[$token]
+        } else { $accent.($token -replace '^Accent', '').Hex }
+        $channels = Get-SnipColorChannels -Color $hex
+        $a = if ($alpha) { [Convert]::ToByte($alpha, 16) } else { [byte]$channels.A }
+        [System.Windows.Media.Color]::FromArgb($a, [byte]$channels.R, [byte]$channels.G,
+            [byte]$channels.B)
     }
 
-    $toColorRef = {
-        param($Color)
-        $channels = Get-SnipColorChannels -Color $Color
-        ($channels.B -shl 16) -bor ($channels.G -shl 8) -bor $channels.R
+    foreach ($group in $script:SnipFluentColorTokens.GetEnumerator()) {
+        $color = & $toColor $group.Key
+        foreach ($key in -split $group.Value) { $dictionary[$key] = $color }
     }
-    # The backdrop goes first: on some builds DWM keeps compositing Mica over
-    # the caption fill unless it has already been told there is no backdrop.
-    $attributes = @(
-        [pscustomobject]@{
-            Name = 'DWMWA_SYSTEMBACKDROP_TYPE'
-            Id = [Native]::DWMWA_SYSTEMBACKDROP_TYPE
-            Value = [Native]::DWMSBT_NONE
-        }
-        [pscustomobject]@{
-            Name = 'DWMWA_USE_IMMERSIVE_DARK_MODE'
-            Id = [Native]::DWMWA_USE_IMMERSIVE_DARK_MODE
-            Value = 1
-        }
-        [pscustomobject]@{
-            Name = 'DWMWA_CAPTION_COLOR'
-            Id = [Native]::DWMWA_CAPTION_COLOR
-            Value = (& $toColorRef $Caption)
-        }
-        [pscustomobject]@{
-            Name = 'DWMWA_TEXT_COLOR'
-            Id = [Native]::DWMWA_TEXT_COLOR
-            Value = (& $toColorRef $CaptionText)
-        }
-        [pscustomobject]@{
-            Name = 'DWMWA_BORDER_COLOR'
-            Id = [Native]::DWMWA_BORDER_COLOR
-            Value = (& $toColorRef $Border)
-        })
-
-    $applied = $true
-    foreach ($attribute in $attributes) {
-        try {
-            $value = [int]$attribute.Value
-            if ([Native]::DwmSetWindowAttribute($Hwnd, [int]$attribute.Id, [ref]$value, 4) -ne 0) {
-                $applied = $false
+    foreach ($group in $script:SnipFluentBrushTokens.GetEnumerator()) {
+        $brush = [System.Windows.Media.SolidColorBrush]::new((& $toColor $group.Key))
+        $brush.Freeze()
+        foreach ($key in -split $group.Value) { $dictionary[$key] = $brush }
+    }
+    foreach ($entry in $script:SnipFluentGradientTokens.GetEnumerator()) {
+        $stock = $Window.TryFindResource($entry.Key)
+        if ($stock -isnot [System.Windows.Media.GradientBrush]) { continue }
+        $stops = @(-split $entry.Value)
+        $brush = $stock.Clone()
+        for ($index = 0; $index -lt [math]::Min($stops.Count, $brush.GradientStops.Count); $index++) {
+            if ($stops[$index] -ne '-') {
+                $brush.GradientStops[$index].Color = & $toColor $stops[$index]
             }
-        } catch {
-            $applied = $false
-            Write-SnipDiag -Message "window chrome attribute '$($attribute.Name)' failed" `
-                -ErrorRecord $_
         }
-    }
-    $applied
-}
-
-# The SnipIT mark as a WPF window icon: decoded once from the embedded PNG
-# (the 32 px artwork drawn for small sizes, else the master), frozen so any
-# thread's window can share it, and cached. A failed decode is cached too, so
-# a broken logo costs one diagnostic line rather than a retry per window, and
-# the window simply keeps its default icon.
-$script:SnipWindowIconSource = $null
-
-function Get-SnipWindowIconSource {
-    [CmdletBinding()]
-    param()
-
-    if ($null -ne $script:SnipWindowIconSource) {
-        if ($script:SnipWindowIconSource -is [System.Windows.Media.ImageSource]) {
-            return $script:SnipWindowIconSource
+        if (-not $brush.CanFreeze) {
+            Write-SnipDiag -Message "theme gradient '$($entry.Key)' still holds a resource reference"
+            continue
         }
-        return $null
+        $brush.Freeze()
+        $dictionary[$entry.Key] = $brush
     }
-    $script:SnipWindowIconSource = $false
-    try {
-        $iconBytes = Get-SnipLogoPngBytes -Variant Small
-        if ($null -eq $iconBytes) { $iconBytes = Get-SnipLogoPngBytes -Variant Master }
-        if ($null -eq $iconBytes) { return $null }
-        $iconStream = [System.IO.MemoryStream]::new([byte[]]$iconBytes)
-        try {
-            $iconImage = [System.Windows.Media.Imaging.BitmapImage]::new()
-            $iconImage.BeginInit()
-            $iconImage.StreamSource = $iconStream
-            $iconImage.CacheOption = [System.Windows.Media.Imaging.BitmapCacheOption]::OnLoad
-            $iconImage.EndInit()
-            $iconImage.Freeze()
-        } finally { $iconStream.Dispose() }
-        $script:SnipWindowIconSource = $iconImage
-        return $iconImage
-    } catch {
-        Write-SnipDiag -Message 'Window icon could not be decoded; keeping the default icon' -ErrorRecord $_
-        return $null
-    }
+    [void](Add-SnipTextSelectionStyles -Dictionary $dictionary -Window $Window)
+
+    $script:SnipThemeDictionary = $dictionary
+    $dictionary
 }
 
 # Applies the Darkroom theme to one window and returns the mode used.
 #
 # This is the whole theme layer. SnipIT owns no styles and no control
 # templates: setting ThemeMode installs Microsoft's own Fluent dictionaries and
-# the UI reads those keys by name. Four steps then make them Darkroom:
-#
-#   Register-SnipDarkroomResources  publishes every token as Snip<Token>Brush /
-#                                   Snip<Token>Color on the window, for the
-#                                   surfaces Fluent has no key for (the mat).
-#   Set-SnipDarkroomSurfaces        rewrites every neutral Fluent key onto the
-#                                   opaque token it reads as.
-#   Set-SnipAccentColors            moves every accent to the fixed cyan.
-#   Set-SnipTextSelectionBrush      backfills the cyan text selection .NET 9's
-#                                   Fluent styles leave on the Windows blue.
+# the UI reads those keys by name. The Darkroom dictionary (Get-SnipThemeDictionary)
+# is then merged after Fluent's, so it wins every lookup: the Darkroom tokens as
+# Snip<Token>Brush / Snip<Token>Color for the surfaces Fluent has no key for
+# (the mat), and every Fluent key the tables above repaint.
 #
 # Colour in the app therefore means one of two things: cyan, the app is
 # pointing at something; coral and the other swatches, the user drew it.
+#
+# Show() rebuilds the Fluent dictionary it installed, but it replaces that one
+# entry in place: the Darkroom dictionary stays merged after it and needs no
+# second pass.
 #
 # -Surface picks the window's ground: Chrome for the editor, the overlay and
 # the small tool windows, Panel for dialogs (Settings, About), which sit a
@@ -7457,12 +7107,12 @@ function Get-SnipWindowIconSource {
 #
 # High Contrast is the one theme SnipIT must not touch: those palettes are
 # deliberately coloured and the user chose them to be legible, so -HighContrast
-# turns both passes off, publishes the Snip* keys as the matching system
+# leaves Fluent's keys alone, publishes the Snip* keys as the matching system
 # colours and grounds the window by resource reference. The value is a
 # parameter so the suite can exercise both paths.
 #
 # ThemeMode is the experimental .NET 9 API, so it is set through reflection and
-# the whole call is a no-op on a runtime where the type is absent.
+# that step is a no-op on a runtime where the type is absent.
 function Initialize-SnipWindowTheme {
     [CmdletBinding()]
     param(
@@ -7473,8 +7123,8 @@ function Initialize-SnipWindowTheme {
     )
 
     # One theme. The Fluent Dark dictionaries are the starting point because
-    # their ink is light, and the passes below move every surface onto the
-    # Darkroom tokens; the Windows app theme is never consulted.
+    # their ink is light, and the Darkroom dictionary moves every surface onto
+    # its tokens; the Windows app theme is never consulted.
     $Mode = 'Dark'
 
     # Every SnipIT window comes through here, so this is where it gets the
@@ -7486,31 +7136,17 @@ function Initialize-SnipWindowTheme {
     $themeModeType = 'System.Windows.ThemeMode' -as [type]
     if ($null -ne $themeModeType) {
         try {
-            $themeMode = [Activator]::CreateInstance($themeModeType, @($Mode))
-            $app = [System.Windows.Application]::Current
-            if ($null -ne $app) {
-                $app.GetType().GetProperty('ThemeMode').SetValue($app, $themeMode)
-            }
-            $Window.GetType().GetProperty('ThemeMode').SetValue($Window, $themeMode)
+            $Window.GetType().GetProperty('ThemeMode').SetValue($Window,
+                [Activator]::CreateInstance($themeModeType, @($Mode)))
         } catch {
             Write-SnipDiag -Message 'ThemeMode apply failed' -ErrorRecord $_
         }
     }
 
-    # The Snip* keys go on first, so anything resolving one -- XAML already
-    # loaded, a menu built later -- finds it on the window whatever the mode.
-    [void](Register-SnipDarkroomResources -Resources $Window.Resources `
-        -HighContrast $HighContrast)
-
-    # Applying ThemeMode leaves Window.Background transparent so a DWM backdrop
-    # can show through, and several Fluent bar fills are themselves translucent.
-    # Ungrounded, those composite over whatever is behind the window. Ground the
-    # window on an opaque Darkroom brush instead, frozen so it is cheap and
-    # thread-safe. AllowsTransparency surfaces (the Smart overlay) must stay
-    # transparent.
     if ($HighContrast) {
         # Leave the High Contrast palette exactly as Windows built it, ground
         # included -- by reference, so a dictionary rebuild still resolves.
+        [void](Register-SnipDarkroomResources -Resources $Window.Resources -HighContrast $true)
         if (-not $Window.AllowsTransparency) {
             $Window.SetResourceReference(
                 [System.Windows.Controls.Control]::BackgroundProperty,
@@ -7518,61 +7154,45 @@ function Initialize-SnipWindowTheme {
         }
         return $Mode
     }
-    $groundChannels = Get-SnipColorChannels -Color $script:SnipDarkroomTokens[$Surface]
-    $groundBrush = [System.Windows.Media.SolidColorBrush]::new(
-        [System.Windows.Media.Color]::FromRgb(
-            [byte]$groundChannels.R, [byte]$groundChannels.G, [byte]$groundChannels.B))
-    $groundBrush.Freeze()
-    if (-not $Window.AllowsTransparency) { $Window.Background = $groundBrush }
-    [void](Set-SnipDarkroomSurfaces -Window $Window)
-    # Accent second: the surface pass skips every key holding 'Accent', but half
-    # the accent-valued keys are not spelled that way, so the cyan goes on after
-    # the surfaces rather than under them.
-    [void](Set-SnipAccentColors -Window $Window)
-    [void](Set-SnipTextSelectionBrush -Window $Window)
 
-    # Show() rebuilds the Fluent dictionaries from scratch (the same rebuild that
-    # invalidates brushes cached before the window is up), which restores the
-    # stock entries this function just rewrote. Re-run once the tree is loaded,
-    # then unhook: the handler is a fixup for that one rebuild, not a live theme
-    # watcher.
-    #
-    # GetNewClosure() runs the handler inside a dynamic module, whose command
-    # lookup does not always reach the scope this script was dot-sourced into, so
-    # the functions it needs are captured as scriptblocks rather than called by
-    # name -- the same idiom Connect-SnipWindowLifecycle uses for its seams.
-    #
-    # The caption bar rides along on the same hook. It is DWM's surface, not
-    # WPF's, so it needs an HWND, and Loaded is the first moment one exists --
-    # SourceInitialized would be earlier but the window is not on screen until
-    # Loaded anyway, so nothing is visible in between.
-    $themeState = [pscustomobject]@{
-        Mode = $Mode
-        Ground = $groundBrush
+    $theme = Get-SnipThemeDictionary -Window $Window
+    if (-not $Window.Resources.MergedDictionaries.Contains($theme)) {
+        $Window.Resources.MergedDictionaries.Add($theme)
+    }
+
+    # Applying ThemeMode leaves Window.Background transparent so a DWM backdrop
+    # can show through, and several Fluent bar fills are themselves translucent.
+    # Ungrounded, those composite over whatever is behind the window. Ground the
+    # window on the opaque, frozen token brush instead. AllowsTransparency
+    # surfaces (the Smart overlay) must stay transparent.
+    if (-not $Window.AllowsTransparency) {
+        $Window.Background = $theme[(Get-SnipDarkroomResourceKey $Surface)]
+    }
+
+    # The caption bar is DWM's surface, not WPF's, so it needs an HWND, and
+    # Loaded is the first moment one exists with the window about to appear.
+    # The handler runs once and unhooks. GetNewClosure() runs it inside a
+    # dynamic module whose command lookup does not always reach the scope this
+    # script was dot-sourced into, so the functions it needs are captured as
+    # scriptblocks -- the same idiom Connect-SnipWindowLifecycle uses.
+    $chromeState = [pscustomobject]@{
         Handler = $null
-        Surfaces = ${function:Set-SnipDarkroomSurfaces}
-        Accent = ${function:Set-SnipAccentColors}
-        Selection = ${function:Set-SnipTextSelectionBrush}
         Chrome = ${function:Set-SnipWindowChrome}
         Diagnose = ${function:Write-SnipDiag}
     }
-    $reapply = [System.Windows.RoutedEventHandler]{
+    $paintChrome = [System.Windows.RoutedEventHandler]{
         param($sender, $eventArgs)
         try {
-            if (-not $sender.AllowsTransparency) { $sender.Background = $themeState.Ground }
-            [void](& $themeState.Surfaces -Window $sender)
-            [void](& $themeState.Accent -Window $sender)
-            [void](& $themeState.Selection -Window $sender)
-            [void](& $themeState.Chrome `
+            [void](& $chromeState.Chrome `
                 -Hwnd ([System.Windows.Interop.WindowInteropHelper]::new($sender).Handle))
         } catch {
-            & $themeState.Diagnose -Message 'theme reapply failed' -ErrorRecord $_
+            & $chromeState.Diagnose -Message 'window chrome failed' -ErrorRecord $_
         } finally {
-            if ($null -ne $themeState.Handler) { $sender.Remove_Loaded($themeState.Handler) }
+            $sender.Remove_Loaded($chromeState.Handler)
         }
     }.GetNewClosure()
-    $themeState.Handler = $reapply
-    $Window.Add_Loaded($reapply)
+    $chromeState.Handler = $paintChrome
+    $Window.Add_Loaded($paintChrome)
     # A window that is already up -- a re-theme rather than a first paint --
     # never raises Loaded again, so take the handle now if there is one.
     [void](Set-SnipWindowChrome `

@@ -999,15 +999,14 @@ It 'owns no styles: the theme layer is ThemeMode plus value passes' {
     $body = Get-FunctionBody 'Initialize-SnipWindowTheme'
     ShouldBeTrue ($body -match 'ThemeMode')
     ShouldBeFalse ($body -match 'ResourceMap')
-    # The theme layer publishes the Darkroom tokens, grounds the window on one
-    # of them, rewrites Fluent's own keys onto them in place (surfaces, then
-    # accents) and paints the caption bar to match. The Windows app theme is
-    # never read.
+    # The theme layer merges the one shared Darkroom dictionary after Fluent's,
+    # grounds the window on a token and paints the caption bar to match. The
+    # Windows app theme is never read.
+    ShouldBeTrue ($body -match 'Get-SnipThemeDictionary')
+    ShouldBeTrue ($body -match 'MergedDictionaries\.Add')
     ShouldBeTrue ($body -match 'Register-SnipDarkroomResources')
-    ShouldBeTrue ($body -match 'Set-SnipDarkroomSurfaces')
-    ShouldBeTrue ($body -match 'Set-SnipAccentColors')
     ShouldBeTrue ($body -match 'Set-SnipWindowChrome')
-    ShouldBeTrue ($body -match '\$script:SnipDarkroomTokens\[\$Surface\]')
+    ShouldBeTrue ($body -match 'Get-SnipDarkroomResourceKey \$Surface')
     ShouldBeTrue ($body -match "ValidateSet\('Chrome', 'Panel'\)")
     ShouldBeFalse ($body -match 'Get-SnipSystemThemeMode')
     ShouldBeFalse ($script:SnipITSource -match 'function\s+Get-SnipSystemThemeMode\b')
@@ -1059,21 +1058,6 @@ It 'no longer carries the dead Mica helper' {
     ShouldBeFalse ($script:SnipITSource -match 'Set-MicaBackdrop')
     ShouldBeFalse ($script:SnipITSource -match 'DWMSBT_MAINWINDOW')
     ShouldBeTrue ($script:SnipITSource -match 'DWMSBT_NONE')
-}
-It 'keeps the accent out of the surface pass' {
-    # The surface pass paints surfaces, never signals: Copy & close, checked
-    # toggles, the slider thumb, the checkbox check and hyperlinks are
-    # Set-SnipAccentColors' business.
-    ShouldBeTrue ((Get-FunctionBody 'Set-SnipDarkroomSurfaces') -match "\-like '\*Accent\*'")
-    ShouldBeTrue ((Get-FunctionBody 'Get-SnipDarkroomSurfaceColor') -match "\-like '\*Accent\*'")
-    foreach ($key in 'AccentFillColorDefaultBrush', 'TextOnAccentFillColorPrimary',
-            'AccentButtonBackground') {
-        ShouldBe (Get-SnipDarkroomSurfaceColor $key '#FFFFFFFF') $null
-        ShouldBe (Get-SnipDarkroomSurfaceColor $key '#0FFFFFFF') $null
-    }
-    foreach ($rule in $script:SnipDarkroomKeyRules) {
-        ShouldBeFalse ($rule.Pattern -match 'Accent')
-    }
 }
 It 'names Snip* theme keys only for tokens that exist, and only one function publishes them' {
     # Surfaces may reference Snip<Token>Brush / Snip<Token>Color keys, but each
@@ -1186,93 +1170,128 @@ It 'rejects a token that does not exist' {
         -ExceptionType ([ArgumentException])
 }
 
-Describe 'Get-SnipDarkroomSurfaceColor'
+Describe 'Darkroom Fluent tables'
+# The table entry a Fluent key has -- the group (token) name for a brush or
+# colour key, the stop list for a gradient -- or $null when Fluent keeps it.
+$script:FluentEntryOf = {
+    param([string]$Key)
+    foreach ($table in $script:SnipFluentBrushTokens, $script:SnipFluentColorTokens) {
+        foreach ($group in $table.GetEnumerator()) {
+            if ((-split $group.Value) -contains $Key) { return $group.Key }
+        }
+    }
+    if ($script:SnipFluentGradientTokens.Contains($Key)) { return $script:SnipFluentGradientTokens[$Key] }
+    $null
+}
+It 'lists every Fluent key once, in one table' {
+    $seen = @{}
+    foreach ($table in $script:SnipFluentBrushTokens, $script:SnipFluentColorTokens) {
+        foreach ($group in $table.GetEnumerator()) {
+            foreach ($key in -split $group.Value) {
+                if ($key -notmatch '^[A-Za-z][A-Za-z0-9]+$') { throw "malformed key '$key'" }
+                if ($seen.ContainsKey($key)) { throw "'$key' is listed twice" }
+                $seen[$key] = $group.Key
+            }
+        }
+    }
+    foreach ($key in $script:SnipFluentGradientTokens.Keys) {
+        if ($seen.ContainsKey($key)) { throw "'$key' is listed twice" }
+    }
+    ShouldBeTrue ($seen.Count -gt 400)
+    # A Color key is one of Fluent's palette entries, never a brush.
+    foreach ($group in $script:SnipFluentColorTokens.GetEnumerator()) {
+        foreach ($key in -split $group.Value) {
+            ShouldBeTrue ($key -match 'Color' -and $key -notmatch 'Brush$')
+        }
+    }
+}
+It 'names only Darkroom tokens and accent rungs, with an optional alpha' {
+    $isToken = {
+        param([string]$Spec)
+        if ($Spec -notmatch '^(?<token>[A-Za-z0-9]+)(@[0-9A-F]{2})?$') { return $false }
+        $script:SnipDarkroomTokens.Contains($Matches.token) -or
+            $Matches.token -match '^Accent(Dark|Light)[123]$'
+    }
+    foreach ($table in $script:SnipFluentBrushTokens, $script:SnipFluentColorTokens) {
+        foreach ($name in $table.Keys) {
+            if (-not (& $isToken $name)) { throw "group '$name' is not a token" }
+        }
+    }
+    foreach ($entry in $script:SnipFluentGradientTokens.GetEnumerator()) {
+        foreach ($stop in -split $entry.Value) {
+            if ($stop -ne '-' -and -not (& $isToken $stop)) { throw "$($entry.Key) stop '$stop'" }
+        }
+    }
+}
 It 'grounds every window key on the chrome, light mode included' {
     foreach ($key in 'ApplicationBackgroundBrush', 'ApplicationBackgroundColor',
-            'ApplicationBackgroundColorDark', 'WindowBackground') {
-        ShouldBe (Get-SnipDarkroomSurfaceColor $key '#FF202020') '#FF1E1F23'
+            'ApplicationBackgroundColorDark', 'ApplicationBackgroundColorLight', 'WindowBackground') {
+        ShouldBe (& $script:FluentEntryOf $key) 'Chrome'
     }
-    ShouldBe (Get-SnipDarkroomSurfaceColor 'ApplicationBackgroundColorLight' '#FFFAFAFA') '#FF1E1F23'
 }
 It 'lands Fluent''s opaque surfaces on mat, chrome and panel' {
-    ShouldBe (Get-SnipDarkroomSurfaceColor 'SolidBackgroundFillColorBaseAlt' '#FF0A0A0A') '#FF16171A'
-    ShouldBe (Get-SnipDarkroomSurfaceColor 'SolidBackgroundFillColorBaseBrush' '#FF202020') '#FF1E1F23'
-    ShouldBe (Get-SnipDarkroomSurfaceColor 'SolidBackgroundFillColorSecondary' '#FF1C1C1C') '#FF1E1F23'
+    ShouldBe (& $script:FluentEntryOf 'SolidBackgroundFillColorBaseAlt') 'Mat'
+    ShouldBe (& $script:FluentEntryOf 'SolidBackgroundFillColorBaseBrush') 'Chrome'
+    ShouldBe (& $script:FluentEntryOf 'SolidBackgroundFillColorSecondary') 'Chrome'
     foreach ($key in 'FlyoutBackground', 'ContextMenuBackground', 'ToolTipBackground',
             'ComboBoxDropDownBackground', 'SolidBackgroundFillColorTertiary') {
-        ShouldBe (Get-SnipDarkroomSurfaceColor $key '#FF2C2C2C') '#FF25262B'
+        ShouldBe (& $script:FluentEntryOf $key) 'Panel'
     }
 }
 It 'resolves translucent control washes to opaque raised and hover greys' {
-    ShouldBe (Get-SnipDarkroomSurfaceColor 'ControlFillColorDefault' '#0FFFFFFF') '#FF303137'
-    ShouldBe (Get-SnipDarkroomSurfaceColor 'ButtonBackground' '#0FFFFFFF') '#FF303137'
-    ShouldBe (Get-SnipDarkroomSurfaceColor 'ButtonBackgroundPointerOver' '#15FFFFFF') '#FF3A3B42'
-    ShouldBe (Get-SnipDarkroomSurfaceColor 'ButtonBackgroundPressed' '#08FFFFFF') '#FF25262B'
-    ShouldBe (Get-SnipDarkroomSurfaceColor 'CardBackgroundFillColorDefault' '#0DFFFFFF') '#FF25262B'
+    ShouldBe (& $script:FluentEntryOf 'ControlFillColorDefault') 'Raised'
+    ShouldBe (& $script:FluentEntryOf 'ButtonBackground') 'Raised'
+    ShouldBe (& $script:FluentEntryOf 'ButtonBackgroundPointerOver') 'Hover'
+    ShouldBe (& $script:FluentEntryOf 'ButtonBackgroundPressed') 'Panel'
+    ShouldBe (& $script:FluentEntryOf 'CardBackgroundFillColorDefault') 'Panel'
     # The focused text box drops back to the chrome, the darkest field.
-    ShouldBe (Get-SnipDarkroomSurfaceColor 'TextControlBackgroundFocused' '#B31E1E1E') '#FF1E1F23'
+    ShouldBe (& $script:FluentEntryOf 'TextControlBackgroundFocused') 'Chrome'
 }
 It 'puts every border on Line, and strong strokes on the tertiary ink' {
-    foreach ($case in @(
-            @('DividerStrokeColorDefault', '#15FFFFFF'),
-            @('ControlStrokeColorDefault', '#12FFFFFF'),
-            @('CardStrokeColorDefault', '#19000000'),
-            @('SurfaceStrokeColorDefault', '#66757575'),
-            @('ButtonBorderBrushPressed', '#12FFFFFF'),
-            @('CardStrokeColorDefaultSolid', '#FF1C1C1C'))) {
-        ShouldBe (Get-SnipDarkroomSurfaceColor $case[0] $case[1]) '#FF4A4C55'
+    foreach ($key in 'DividerStrokeColorDefault', 'ControlStrokeColorDefault',
+            'CardStrokeColorDefault', 'SurfaceStrokeColorDefault', 'ButtonBorderBrushPressed',
+            'CardStrokeColorDefaultSolid') {
+        ShouldBe (& $script:FluentEntryOf $key) 'Line'
     }
-    ShouldBe (Get-SnipDarkroomSurfaceColor 'ControlStrongStrokeColorDefault' '#8BFFFFFF') '#FF9799A2'
+    ShouldBe (& $script:FluentEntryOf 'ControlStrongStrokeColorDefault') 'Ink3'
+    ShouldBe (& $script:FluentEntryOf 'ControlElevationBorderBrush') 'Line Line'
 }
 It 'maps the text ladder onto Ink, Ink2, Ink3 and Disabled' {
-    ShouldBe (Get-SnipDarkroomSurfaceColor 'TextFillColorPrimary' '#FFFFFFFF') '#FFECECEE'
-    ShouldBe (Get-SnipDarkroomSurfaceColor 'TextFillColorSecondaryBrush' '#C5FFFFFF') '#FFA6A7AE'
-    ShouldBe (Get-SnipDarkroomSurfaceColor 'TextFillColorTertiary' '#87FFFFFF') '#FF9799A2'
-    ShouldBe (Get-SnipDarkroomSurfaceColor 'TextFillColorDisabled' '#5DFFFFFF') '#FF62646C'
-    ShouldBe (Get-SnipDarkroomSurfaceColor 'ButtonForeground' '#FFFFFFFF') '#FFECECEE'
+    ShouldBe (& $script:FluentEntryOf 'TextFillColorPrimary') 'Ink'
+    ShouldBe (& $script:FluentEntryOf 'TextFillColorSecondaryBrush') 'Ink2'
+    ShouldBe (& $script:FluentEntryOf 'TextFillColorTertiary') 'Ink3'
+    ShouldBe (& $script:FluentEntryOf 'TextFillColorDisabled') 'Disabled'
+    ShouldBe (& $script:FluentEntryOf 'ButtonForeground') 'Ink'
 }
-It 'paints focus, selection and checked toggles in the app''s cyan' {
-    ShouldBe (Get-SnipDarkroomSurfaceColor 'FocusStrokeColorOuter' '#FFFFFFFF') '#FF4FD1E8'
-    ShouldBe (Get-SnipDarkroomSurfaceColor 'FocusStrokeColorInnerBrush' '#B3000000') '#FF16171A'
-    ShouldBe (Get-SnipDarkroomSurfaceColor 'ToggleButtonBackgroundChecked' '#FFDB9EE5') '#FF25383F'
-    ShouldBe (Get-SnipDarkroomSurfaceColor 'ToggleButtonBackgroundCheckedPointerOver' '#FFDB9EE5') '#FF25383F'
-    ShouldBe (Get-SnipDarkroomSurfaceColor 'ToggleButtonForegroundChecked' '#FF000000') '#FF4FD1E8'
-    ShouldBe (Get-SnipDarkroomSurfaceColor 'ToggleSwitchKnobFillOn' '#FF000000') '#FF0B2A30'
-    ShouldBe (Get-SnipDarkroomSurfaceColor 'CheckBoxCheckGlyphForeground' '#FF000000') '#FF0B2A30'
-    # Disabled checked is not a signal; it takes the generic ladder.
-    ShouldBe (Get-SnipDarkroomSurfaceColor 'ToggleButtonBackgroundCheckedDisabled' '#28FFFFFF') '#FF4A4C55'
+It 'paints the accent, focus, selection and checked toggles in the app''s cyan' {
+    foreach ($key in 'AccentFillColorDefaultBrush', 'AccentButtonBackground',
+            'FocusStrokeColorOuter', 'TextControlSelectionHighlightColor',
+            'ToggleButtonForegroundChecked', 'SliderThumbBackground') {
+        ShouldBe (& $script:FluentEntryOf $key) 'Accent'
+    }
+    # Fluent Dark fills with the Windows accent's Light2 tint, so that is the
+    # rung that lands on the cyan base.
+    ShouldBe (& $script:FluentEntryOf 'SystemAccentColorLight2') 'Accent'
+    ShouldBe (& $script:FluentEntryOf 'TextControlBorderBrushFocused') 'Accent -'
+    ShouldBe (& $script:FluentEntryOf 'FocusStrokeColorInnerBrush') 'Mat'
+    foreach ($key in 'ToggleButtonBackgroundChecked', 'ToggleButtonBackgroundCheckedPointerOver') {
+        ShouldBe (& $script:FluentEntryOf $key) 'AccentDim'
+    }
+    foreach ($key in 'ToggleSwitchKnobFillOn', 'CheckBoxCheckGlyphForeground',
+            'TextOnAccentFillColorPrimaryBrush', 'AccentButtonForeground') {
+        ShouldBe (& $script:FluentEntryOf $key) 'OnAccent'
+    }
+    # Ink on an accent keeps Fluent's alpha; disabled checked is not a signal.
+    ShouldBe (& $script:FluentEntryOf 'AccentButtonForegroundPressed') 'OnAccent@80'
+    ShouldBe (& $script:FluentEntryOf 'ToggleButtonBackgroundCheckedDisabled') 'Line'
 }
 It 'leaves hues, transparency, smoke and ink-for-light-surfaces alone' {
-    ShouldBe (Get-SnipDarkroomSurfaceColor 'SystemFillColorCaution' '#FFFCE100') $null
-    ShouldBe (Get-SnipDarkroomSurfaceColor 'SystemFillColorCautionBackground' '#FF433519') $null
-    ShouldBe (Get-SnipDarkroomSurfaceColor 'ControlFillColorTransparent' '#00FFFFFF') $null
-    ShouldBe (Get-SnipDarkroomSurfaceColor 'SmokeFillColorDefault' '#4D000000') $null
-    ShouldBe (Get-SnipDarkroomSurfaceColor 'TextFillColorInverse' '#E4000000') $null
-    ShouldBe (Get-SnipDarkroomSurfaceColor 'CalendarViewTodayForeground' '#FF000000') $null
-}
-It 'returns only opaque Darkroom values, and nothing on a second pass' {
-    $tokens = @((Get-SnipDarkroomPalette).psobject.Properties |
-        ForEach-Object { (Get-SnipColorChannels -Color $_.Value).Rgb })
-    foreach ($case in @(
-            @('ApplicationBackgroundBrush', '#FF202020'), @('ControlFillColorDefault', '#0FFFFFFF'),
-            @('ButtonBackgroundPointerOver', '#15FFFFFF'), @('DividerStrokeColorDefault', '#15FFFFFF'),
-            @('TextFillColorSecondary', '#C5FFFFFF'), @('FlyoutBackground', '#FF2C2C2C'),
-            @('FocusStrokeColorOuter', '#FFFFFFFF'), @('ToggleButtonBackgroundChecked', '#FFDB9EE5'),
-            @('ScrollBarThumbFill', '#8BFFFFFF'), @('SliderOuterThumbBackground', '#FF454545'))) {
-        $first = Get-SnipDarkroomSurfaceColor $case[0] $case[1]
-        $channels = Get-SnipColorChannels -Color $first
-        ShouldBe $channels.A 255
-        ShouldBeTrue ($tokens -contains $channels.Rgb)
-        ShouldBe (Get-SnipDarkroomSurfaceColor $case[0] $first) $null
+    foreach ($key in 'SystemFillColorCaution', 'SystemFillColorCautionBackground',
+            'SystemFillColorCritical', 'SystemFillColorCriticalBrush', 'SystemFillColorSuccess',
+            'ControlFillColorTransparent', 'SmokeFillColorDefault', 'TextFillColorInverse',
+            'CalendarViewTodayForeground') {
+        ShouldBe (& $script:FluentEntryOf $key) $null
     }
-}
-It 'accepts any object exposing A/R/G/B bytes' {
-    $wash = [pscustomobject]@{ A = 15; R = 255; G = 255; B = 255 }
-    ShouldBe (Get-SnipDarkroomSurfaceColor 'ControlFillColorDefault' $wash) '#FF303137'
-}
-It 'rejects a malformed colour' {
-    ShouldThrowType -Body { Get-SnipDarkroomSurfaceColor 'x' '#FFF' | Out-Null } `
-        -ExceptionType ([ArgumentException])
 }
 
 Describe 'Get-SnipMarkSwatches'
@@ -1387,7 +1406,7 @@ It 'agrees with the mixer it is built from' {
     }
 }
 It 'climbs monotonically from Dark3 to Light3' {
-    # The ladder is what the shift in Get-SnipAccentMap slides along, so the
+    # Fluent's accent variants land on these rungs in order, so the
     # rungs have to stay in order and distinct: no channel may fall, and the
     # luma has to rise at every rung. A channel already at 255 cannot climb
     # further toward white, so the per-channel test is non-decreasing only.
@@ -1425,109 +1444,6 @@ It 'derives from whatever base it is handed' {
     ShouldBe $blue.Dark1.Hex (Get-SnipAccentTint -Color '#0078D4' -Toward Black -Amount 0.2).Hex
 }
 
-Describe 'Get-SnipAccentMap and Get-SnipAccentReplacement'
-# A stand-in for the Fluent dictionaries: the Windows accent family on one side,
-# a synthetic set of resource entries on the other. Values are the purple accent
-# this machine's Windows shipped when the swap was written, so the assertions
-# read as 'purple in, cyan out'.
-$script:PurpleFamily = [ordered]@{
-    Dark3 = '#FF400E59'; Dark2 = '#FF692782'; Dark1 = '#FF8E3AA7'
-    Base = '#FFA94DC1'
-    Light1 = '#FFB763CB'; Light2 = '#FFDB9EE5'; Light3 = '#FFF0C0F4'
-}
-It 'maps a synthetic dictionary: accent and Light2 go cyan, grey is untouched' {
-    $map = Get-SnipAccentMap -Source $script:PurpleFamily
-    $dictionary = [ordered]@{
-        AccentFillColorDefaultBrush = '#FFA94DC1'
-        AccentTextFillColorTertiaryBrush = '#FFDB9EE5'
-        ControlFillColorDefaultBrush = '#FF2D2D2D'
-    }
-    $swapped = [ordered]@{}
-    foreach ($entry in $dictionary.GetEnumerator()) {
-        $swapped[$entry.Key] = Get-SnipAccentReplacement $entry.Key $entry.Value -Map $map
-    }
-    ShouldBe $swapped['AccentFillColorDefaultBrush'] '#FF4FD1E8'
-    ShouldBe $swapped['AccentTextFillColorTertiaryBrush'] '#FF95E3F1'
-    # An unrelated grey is not a family member, so it has no replacement and the
-    # caller leaves the entry exactly as Fluent wrote it.
-    ShouldBe $swapped['ControlFillColorDefaultBrush'] $null
-}
-It 'keeps every family member distinct after the swap' {
-    $map = Get-SnipAccentMap -Source $script:PurpleFamily
-    $seen = @{}
-    foreach ($entry in $script:PurpleFamily.GetEnumerator()) {
-        $swapped = Get-SnipAccentReplacement 'AccentFillColorDefaultBrush' $entry.Value -Map $map
-        ShouldBeFalse $seen.ContainsKey($swapped)
-        $seen[$swapped] = $entry.Key
-    }
-    ShouldBe $seen.Count 7
-}
-It 'shifts the whole ladder so the anchor lands on the accent base' {
-    # Light mode Fluent fills with Dark1 and Dark mode with Light2, so that the
-    # ink Windows chose reads against it. Anchoring on the variant in use is what
-    # keeps the accent button on the base whichever dictionary Fluent built.
-    $light = Get-SnipAccentMap -Source $script:PurpleFamily -Anchor 'Dark1'
-    ShouldBe (Get-SnipAccentReplacement 'x' '#FF8E3AA7' -Map $light) '#FF4FD1E8'
-    ShouldBe $light.Shift 1
-    $dark = Get-SnipAccentMap -Source $script:PurpleFamily -Anchor 'Light2'
-    ShouldBe (Get-SnipAccentReplacement 'x' '#FFDB9EE5' -Map $dark) '#FF4FD1E8'
-    ShouldBe $dark.Shift -2
-}
-It 'clamps at the ends of the ladder rather than running off it' {
-    $dark = Get-SnipAccentMap -Source $script:PurpleFamily -Anchor 'Light2'
-    # Dark3 shifted two rungs down has nowhere to go, so it stays on Dark3.
-    ShouldBe (Get-SnipAccentReplacement 'x' '#FF400E59' -Map $dark) '#FF20545D'
-    $light = Get-SnipAccentMap -Source $script:PurpleFamily -Anchor 'Dark1'
-    ShouldBe (Get-SnipAccentReplacement 'x' '#FFF0C0F4' -Map $light) '#FFB9EDF6'
-}
-It 'falls back to no shift when the anchor is not a family member' {
-    $map = Get-SnipAccentMap -Source $script:PurpleFamily -Anchor 'NotAVariant'
-    ShouldBe $map.Anchor 'Base'
-    ShouldBe $map.Shift 0
-}
-It 'preserves alpha so a tinted accent wash stays a wash' {
-    $map = Get-SnipAccentMap -Source $script:PurpleFamily
-    ShouldBe (Get-SnipAccentReplacement 'x' '#33A94DC1' -Map $map) '#334FD1E8'
-    ShouldBe (Get-SnipAccentReplacement 'x' '#00DB9EE5' -Map $map) '#0095E3F1'
-}
-It 'forces the ink on an accent to the on-accent teal by key name, not by value' {
-    # These keys hold the black or white Windows picked to read against its own
-    # accent, so there is no family colour to recognise -- only the name.
-    $map = Get-SnipAccentMap -Source $script:PurpleFamily
-    ShouldBe (Get-SnipAccentReplacement 'TextOnAccentFillColorPrimaryBrush' '#FFFFFFFF' `
-        -Map $map) '#FF0B2A30'
-    ShouldBe (Get-SnipAccentReplacement 'AccentButtonForegroundPressed' '#80FFFFFF' `
-        -Map $map) '#800B2A30'
-    # Already the on-accent ink: nothing to do, so nothing is written.
-    ShouldBe (Get-SnipAccentReplacement 'TextOnAccentFillColorPrimaryBrush' '#FF0B2A30' `
-        -Map $map) $null
-    # A fill key of the same family is not ink and keeps taking the family map.
-    ShouldBe (Get-SnipAccentReplacement 'AccentFillColorDefaultBrush' '#FFA94DC1' `
-        -Map $map) '#FF4FD1E8'
-}
-It 'is idempotent: cyan in, nothing out' {
-    # Set-SnipAccentColors runs twice per window -- once at theme time and once
-    # after Show() rebuilds the dictionaries -- so a second pass over an already
-    # cyan dictionary must find nothing to change.
-    $map = Get-SnipAccentMap -Source $script:PurpleFamily
-    foreach ($cyan in '#FF4FD1E8','#FF72DAED','#FF95E3F1','#FFB9EDF6',
-            '#FF3FA7BA','#FF2F7D8B','#FF20545D') {
-        ShouldBe (Get-SnipAccentReplacement 'AccentFillColorDefaultBrush' $cyan -Map $map) $null
-    }
-}
-It 'ignores a family the host could not read' {
-    # Get-SnipSystemAccentFamily yields an empty family on a host with no accent
-    # to report; the map is then empty and every colour survives.
-    $map = Get-SnipAccentMap -Source ([ordered]@{})
-    ShouldBe $map.Colors.Count 0
-    ShouldBe (Get-SnipAccentReplacement 'AccentFillColorDefaultBrush' '#FFA94DC1' `
-        -Map $map) $null
-}
-It 'accepts a partial family and maps only what it was given' {
-    $map = Get-SnipAccentMap -Source ([ordered]@{ Base = '#FFA94DC1' })
-    ShouldBe (Get-SnipAccentReplacement 'x' '#FFA94DC1' -Map $map) '#FF4FD1E8'
-    ShouldBe (Get-SnipAccentReplacement 'x' '#FFDB9EE5' -Map $map) $null
-}
 Describe 'Approved theme and settings contracts (continued)'
 It 'defaults to one Smart capture binding on Q' {
     $pictures = Join-Path ([IO.Path]::GetTempPath()) 'Pictures'
@@ -4146,9 +4062,9 @@ It 'pins feedback text and the selection highlight to values that read' {
         ShouldBeTrue ((Get-SnipContrastRatio -Foreground $palette.Error -Background $palette.$surface) -ge 4.5)
         ShouldBeTrue ((Get-SnipContrastRatio -Foreground $palette.Success -Background $palette.$surface) -ge 4.5)
     }
-    ShouldBe (Get-SnipDarkroomSurfaceColor 'SystemFillColorCriticalBrush' '#FFFF99A4') $null
-    ShouldBe (Get-SnipDarkroomSurfaceColor 'SystemFillColorSuccess' '#FF6CCB5F') $null
-    ShouldBe (Get-SnipDarkroomSurfaceColor 'TextControlSelectionHighlightColor' '#FFA94DC1') '#FF4FD1E8'
+    # Fluent's own critical and success fills already read; the selection is cyan.
+    ShouldBeFalse (($script:SnipFluentBrushTokens.Values + $script:SnipFluentColorTokens.Values) -match '\bSystemFillColor(Critical|Success)')
+    ShouldBeTrue ((-split $script:SnipFluentBrushTokens.Accent) -contains 'TextControlSelectionHighlightColor')
     ShouldBeTrue ((Get-SnipContrastRatio -Foreground $palette.OnAccent -Background $palette.Accent) -ge 4.5)
 }
 It 'gives the tray menu the Darkroom panel with readable text and no blue' {
