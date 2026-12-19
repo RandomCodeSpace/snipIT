@@ -41,12 +41,9 @@ jobs:
           if ([Environment]::Version.Major -ne 9) {
             throw "Expected .NET 9, got $([Environment]::Version)"
           }
-      - name: Run portable core tests
+      - name: Run portable core and presentation tests
         shell: pwsh
         run: pwsh -NoProfile -File ./Test-SnipIT.ps1
-      - name: Run presentation and topology tests
-        shell: pwsh
-        run: pwsh -NoProfile -File ./Test-SnipIT-Presentation.ps1
 
   # PSScriptAnalyzer moved to .github/workflows/security.yml per the security
   # baseline — it is the language-specific lint slot in the OSS-CLI security
@@ -96,12 +93,9 @@ jobs:
             exit 1
           }
           Write-Host "Parsed $($trackedScripts.Count) tracked PowerShell scripts cleanly."
-      - name: Run portable core tests on Windows
+      - name: Run portable core and presentation tests on Windows
         shell: pwsh
         run: pwsh -NoProfile -File ./Test-SnipIT.ps1
-      - name: Run presentation and topology tests on Windows
-        shell: pwsh
-        run: pwsh -NoProfile -File ./Test-SnipIT-Presentation.ps1
       - name: Run complete Windows integration suite
         shell: pwsh
         run: pwsh -NoProfile -Sta -File ./Test-SnipIT-Interactive.ps1

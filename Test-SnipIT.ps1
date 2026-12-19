@@ -1,4 +1,5 @@
-# Cross-platform tests for SnipIT pure logic. No Pester dependency.
+# Cross-platform tests for SnipIT's portable Core and Presentation regions.
+# No Pester dependency.
 # Run: pwsh -NoProfile -File ./Test-SnipIT.ps1
 $ErrorActionPreference = 'Stop'
 
@@ -827,8 +828,8 @@ It 'sends the hotkey, the utility surfaces and Preview New through the coordinat
 }
 It 'opts WinForms into its colour mode before the first form exists' {
     # WinForms latches its palette when the first control is created.
-    $optIn = $script:SnipITFlatSource.IndexOf('[void](Enable-SnipWinFormsColorMode)')
-    $firstForm = $script:SnipITFlatSource.IndexOf('New-Object System.Windows.Forms.Form')
+    $optIn = $script:SnipITFlatSource.IndexOf('[void](Enable-SnipWinFormsColorMode)', [StringComparison]::Ordinal)
+    $firstForm = $script:SnipITFlatSource.IndexOf('New-Object System.Windows.Forms.Form', [StringComparison]::Ordinal)
     ShouldBeTrue ($optIn -gt 0)
     ShouldBeTrue ($optIn -lt $firstForm)
 }
@@ -4035,6 +4036,397 @@ It 'reports DIP and physical bounds that describe the same rectangle' {
         -CaptureBounds ([pscustomobject]@{ X=100; Y=100; Width=800; Height=600 })
     ShouldBe $placement.InitialPhysicalBounds.X ([int][math]::Round($placement.InitialBounds.X * 1.5))
     ShouldBe $placement.InitialPhysicalBounds.Y ([int][math]::Round($placement.InitialBounds.Y * 1.5))
+}
+
+Describe 'Portable status presentation'
+It 'drops the idle line in a narrow window instead of a stand-in glyph' {
+    $state = New-SnipPresentationState -ViewportWidth 700 -ViewportHeight 700
+    $view = Get-SnipStatusPresentation -State $state -WindowWidth 700
+    ShouldBe $view.Text ''
+    ShouldBe $view.Width 0
+    ShouldBe $view.Trimming 'None'
+    ShouldBeFalse $view.IndicatorVisible
+}
+It 'says Ready in plain words when idle and there is room' {
+    $state = New-SnipPresentationState -ViewportWidth 1200 -ViewportHeight 760
+    $view = Get-SnipStatusPresentation -State $state -WindowWidth 1200
+    ShouldBe $view.Text 'Ready'
+    ShouldBeTrue $view.IndicatorVisible
+}
+It 'projects compact truncation and complete accessible text' {
+    $state = New-SnipPresentationState -ViewportWidth 900 -ViewportHeight 700 `
+        -StatusKind Busy -StatusText 'Copying the edited capture'
+    $view = Get-SnipStatusPresentation -State $state -WindowWidth 900
+    ShouldBe $view.Width 150
+    ShouldBe $view.Trimming 'CharacterEllipsis'
+    ShouldBe $view.ToolTip 'Copying the edited capture'
+    ShouldBe $view.HelpText 'Copying the edited capture'
+}
+
+Describe 'Portable capabilities and commands'
+It 'exposes the full wired tool set as supported and visible' {
+    $capabilities = Get-SnipPreviewCapabilities
+    ShouldBe ($capabilities.SupportedTools -join ',') `
+        'Select,Highlight,RectangleEllipse,ArrowLine,Text,Pen,Steps,BlurPixelate,Crop'
+    ShouldBe ($capabilities.ExposedTools -join ',') `
+        'Select,Highlight,RectangleEllipse,ArrowLine,Text,Pen,Steps,BlurPixelate,Crop'
+}
+It 'enables selection, crop, undo, and redo commands from plain state' {
+    $state = New-SnipPresentationState -SelectionId 'record-1' -HasCrop $true `
+        -CanUndo $true -CanRedo $false
+    $commands = Get-SnipCommandPresentation -State $state
+    ShouldBe (@($commands | Where-Object Name -eq DeleteSelection)[0].Enabled) $true
+    ShouldBe (@($commands | Where-Object Name -eq ApplyCrop)[0].Enabled) $true
+    ShouldBe (@($commands | Where-Object Name -eq Undo)[0].Enabled) $true
+    ShouldBe (@($commands | Where-Object Name -eq Redo)[0].Enabled) $false
+}
+It 'maps a real key decision to a semantic command intent' {
+    $intent = Resolve-SnipPresentationKeyIntent `
+        -FocusedRole Canvas -EditorState @{ PopupOpen=$false; EditingText=$false; EditingProperty=$false; Draft=$null; SelectionId=$null; ActiveTool='Select' } `
+        -Key C -Modifiers @('Ctrl','Shift')
+    ShouldBe $intent.Type 'InvokeCommand'
+    ShouldBe $intent.Command 'CopyKeepOpen'
+}
+It 'canonicalizes platform commands and preserves router-local commands' {
+    $editor = @{ PopupOpen=$false; EditingText=$false; EditingProperty=$false; Draft=$null; SelectionId=$null; ActiveTool='Select' }
+    $newIntent = Resolve-SnipPresentationKeyIntent `
+        -FocusedRole Canvas -EditorState $editor -Key N -Modifiers @('Ctrl')
+    ShouldBe $newIntent.Type 'InvokeCommand'
+    ShouldBe $newIntent.Command 'NewSnip'
+    ShouldBe $newIntent.SourceCommand 'NewSmartCapture'
+    $closeIntent = Resolve-SnipPresentationKeyIntent `
+        -FocusedRole Canvas -EditorState $editor -Key Escape -Modifiers @()
+    ShouldBe $closeIntent.Type 'InvokeCommand'
+    ShouldBe $closeIntent.Command 'Close'
+    ShouldBe $closeIntent.SourceCommand 'ClosePreview'
+    $localEditor = $editor.Clone(); $localEditor.Draft = [pscustomobject]@{ Kind='Rectangle' }
+    $localIntent = Resolve-SnipPresentationKeyIntent `
+        -FocusedRole Canvas -EditorState $localEditor -Key Escape -Modifiers @()
+    ShouldBe $localIntent.Type 'RouteCommand'
+    ShouldBe $localIntent.Command 'CancelDraft'
+    ShouldBe $localIntent.SourceCommand 'CancelDraft'
+}
+It 'emits a copy effect without performing clipboard work' {
+    $result = Invoke-SnipPresentationIntent -State (New-SnipPresentationState) `
+        -Intent ([pscustomobject]@{ Type='InvokeCommand'; Command='CopyAndClose' })
+    ShouldBe $result.Effects[0].Name 'Copy'
+    ShouldBe $result.Effects[0].CloseAfter $true
+}
+
+Describe 'Portable display topology and preview placement'
+$topologyCases = @(
+    [pscustomobject]@{
+        Name = 'normalizes a single 1920x1080 monitor and copies its descriptor'
+        Descriptors = @(
+            [pscustomobject]@{ Id='main'; X=0; Y=0; Width=1920; Height=1080; DpiX=96; DpiY=96; IsPrimary=$true }
+        )
+        Expected = [pscustomobject]@{ X=0; Y=0; Width=1920; Height=1080; WorkX=0; WorkY=0; WorkWidth=1920; WorkHeight=1080 }
+    }
+    [pscustomobject]@{
+        Name = 'preserves a negative monitor origin in the physical union'
+        Descriptors = @(
+            [pscustomobject]@{ Id='left'; X=-1280; Y=0; Width=1280; Height=1024; DpiX=96; DpiY=96 },
+            [pscustomobject]@{ Id='main'; X=0; Y=0; Width=1920; Height=1080; DpiX=96; DpiY=96 }
+        )
+        Expected = [pscustomobject]@{ X=-1280; Y=0; Width=3200; Height=1080; WorkX=$null; WorkY=$null; WorkWidth=$null; WorkHeight=$null }
+    }
+    [pscustomobject]@{
+        Name = 'keeps independent horizontal and vertical DPI scales'
+        Descriptors = @(
+            [pscustomobject]@{ Id='mixed'; X=0; Y=0; Width=1800; Height=1250; DpiX=144; DpiY=120 }
+        )
+        Expected = [pscustomobject]@{ X=0; Y=0; Width=1800; Height=1250; WorkX=$null; WorkY=$null; WorkWidth=$null; WorkHeight=$null }
+    }
+    [pscustomobject]@{
+        Name = 'retains portrait physical dimensions'
+        Descriptors = @(
+            [pscustomobject]@{ Id='portrait'; X=0; Y=0; Width=1080; Height=1920; DpiX=96; DpiY=96 }
+        )
+        Expected = [pscustomobject]@{ X=0; Y=0; Width=1080; Height=1920; WorkX=$null; WorkY=$null; WorkWidth=$null; WorkHeight=$null }
+    }
+    [pscustomobject]@{
+        Name = 'uses a physical union that includes an uncovered monitor gap'
+        Descriptors = @(
+            [pscustomobject]@{ Id='left'; X=0; Y=0; Width=1000; Height=800; DpiX=96; DpiY=96 },
+            [pscustomobject]@{ Id='right'; X=2000; Y=0; Width=1000; Height=800; DpiX=96; DpiY=96 }
+        )
+        Expected = [pscustomobject]@{ X=0; Y=0; Width=3000; Height=800; WorkX=$null; WorkY=$null; WorkWidth=$null; WorkHeight=$null }
+    }
+)
+foreach ($case in $topologyCases) {
+    It $case.Name {
+        $topology = New-SnipDisplayTopology -MonitorDescriptors $case.Descriptors
+        ShouldBe $topology.VirtualPhysicalBounds.X $case.Expected.X
+        ShouldBe $topology.VirtualPhysicalBounds.Y $case.Expected.Y
+        ShouldBe $topology.VirtualPhysicalBounds.Width $case.Expected.Width
+        ShouldBe $topology.VirtualPhysicalBounds.Height $case.Expected.Height
+        ShouldBe ($topology.Descriptors.Id -join ',') ($case.Descriptors.Id -join ',')
+        ShouldBe ($topology.Layouts.Id -join ',') ($case.Descriptors.Id -join ',')
+        if ($null -ne $case.Expected.WorkX) {
+            ShouldBe $topology.Descriptors[0].WorkX $case.Expected.WorkX
+            ShouldBe $topology.Descriptors[0].WorkY $case.Expected.WorkY
+            ShouldBe $topology.Descriptors[0].WorkWidth $case.Expected.WorkWidth
+            ShouldBe $topology.Descriptors[0].WorkHeight $case.Expected.WorkHeight
+        }
+    }
+}
+It 'copies descriptor input instead of mutating caller records' {
+    $descriptor = [pscustomobject]@{ Id='main'; X=0; Y=0; Width=1920; Height=1080; DpiX=96; DpiY=96 }
+    $topology = New-SnipDisplayTopology -MonitorDescriptors @($descriptor)
+    $topology.Descriptors[0].X = 77
+    ShouldBe $descriptor.X 0
+    ShouldBe ($null -eq $descriptor.PSObject.Properties['WorkX']) $true
+}
+It 'records copied immutable topology metadata with a deterministic fingerprint' {
+    $descriptors = @(
+        [pscustomobject]@{ Id='left'; X=-1280; Y=0; Width=1280; Height=1024; WorkX=-1280; WorkY=0; WorkWidth=1280; WorkHeight=984; DpiX=96; DpiY=96; IsPrimary=$false },
+        [pscustomobject]@{ Id='main'; X=0; Y=0; Width=1920; Height=1080; WorkX=0; WorkY=0; WorkWidth=1920; WorkHeight=1040; DpiX=144; DpiY=120; IsPrimary=$true }
+    )
+    $capturedAt = [datetime]'2026-08-31T12:30:45Z'
+    $topology = New-SnipDisplayTopology -MonitorDescriptors $descriptors `
+        -RequestId 'display-request-7' -CapturedAtUtc $capturedAt
+    $sameLayout = New-SnipDisplayTopology -MonitorDescriptors $descriptors `
+        -RequestId 'display-request-8' -CapturedAtUtc ([datetime]'2026-08-31T12:30:46Z')
+    $descriptors[0].WorkHeight = 800
+    ShouldBe $topology.RequestId 'display-request-7'
+    ShouldBe $topology.CapturedAtUtc '2026-08-31T12:30:45.0000000Z'
+    ShouldBe $topology.Descriptors[0].WorkHeight 984
+    ShouldBe $topology.Layouts[0].Descriptor.WorkHeight 984
+    ShouldBe $topology.Fingerprint $sameLayout.Fingerprint
+    ShouldBeTrue (-not [string]::IsNullOrWhiteSpace([string]$topology.Fingerprint))
+}
+It 'changes the topology fingerprint when ordered display geometry changes' {
+    $before = New-SnipDisplayTopology -MonitorDescriptors @(
+        [pscustomobject]@{ Id='main'; X=0; Y=0; Width=1920; Height=1080; DpiX=96; DpiY=96; IsPrimary=$true }
+    )
+    $after = New-SnipDisplayTopology -MonitorDescriptors @(
+        [pscustomobject]@{ Id='main'; X=0; Y=0; Width=1920; Height=1040; DpiX=96; DpiY=96; IsPrimary=$true }
+    )
+    ShouldBeTrue ($before.Fingerprint -ne $after.Fingerprint)
+}
+It 'uses independent DPI scales and clamps mixed-DPI spanning placement' {
+    $topology = New-SnipDisplayTopology -MonitorDescriptors @(
+        [pscustomobject]@{ Id='left'; X=-1280; Y=0; Width=1280; Height=1024; WorkX=-1280; WorkY=0; WorkWidth=1280; WorkHeight=984; DpiX=96; DpiY=96; IsPrimary=$false },
+        [pscustomobject]@{ Id='main'; X=0; Y=0; Width=1920; Height=1080; WorkX=0; WorkY=0; WorkWidth=1920; WorkHeight=1040; DpiX=144; DpiY=120; IsPrimary=$true }
+    )
+    $placement = Get-SnipPreviewPlacement `
+        -CaptureBounds ([pscustomobject]@{ X=-200; Y=100; Width=1200; Height=600 }) `
+        -Topology $topology
+    ShouldBe $placement.CaptureMonitor.Id 'main'
+    ShouldBe $placement.InitialBounds.Width 1180
+    ShouldBe $placement.InitialBounds.Height 760
+    ShouldBeTrue ($placement.InitialPhysicalBounds.X -ge 0)
+    ShouldBeTrue (($placement.InitialPhysicalBounds.X + $placement.InitialPhysicalBounds.Width) -le 1920)
+    ShouldBeTrue ($placement.InitialPhysicalBounds.Y -ge 0)
+    ShouldBeTrue (($placement.InitialPhysicalBounds.Y + $placement.InitialPhysicalBounds.Height) -le 1040)
+}
+It 'centers and clamps a portrait preview within its work area' {
+    $topology = New-SnipDisplayTopology -MonitorDescriptors @(
+        [pscustomobject]@{ Id='portrait'; X=0; Y=0; Width=1080; Height=1920; WorkX=0; WorkY=0; WorkWidth=1080; WorkHeight=1880; DpiX=96; DpiY=96 }
+    )
+    $placement = Get-SnipPreviewPlacement `
+        -CaptureBounds ([pscustomobject]@{ X=900; Y=1600; Width=100; Height=100 }) `
+        -Topology $topology
+    ShouldBe $placement.CaptureMonitor.Id 'portrait'
+    ShouldBe $placement.InitialPhysicalBounds.Width 1080
+    ShouldBe $placement.InitialPhysicalBounds.Height 760
+    ShouldBe $placement.InitialPhysicalBounds.X 0
+    ShouldBe $placement.InitialPhysicalBounds.Y 1120
+}
+It 'chooses the monitor with the largest physical capture intersection' {
+    $topology = New-SnipDisplayTopology -MonitorDescriptors @(
+        [pscustomobject]@{ Id='left'; X=0; Y=0; Width=1000; Height=800; DpiX=96; DpiY=96 },
+        [pscustomobject]@{ Id='right'; X=1000; Y=0; Width=1000; Height=800; DpiX=96; DpiY=96 }
+    )
+    $placement = Get-SnipPreviewPlacement `
+        -CaptureBounds ([pscustomobject]@{ X=800; Y=100; Width=600; Height=400 }) `
+        -Topology $topology
+    ShouldBe $placement.CaptureMonitor.Id 'right'
+}
+It 'uses capture-center containment before primary status for equal physical intersections' {
+    $topology = New-SnipDisplayTopology -MonitorDescriptors @(
+        [pscustomobject]@{ Id='first'; X=0; Y=0; Width=1000; Height=800; DpiX=96; DpiY=96; IsPrimary=$true },
+        [pscustomobject]@{ Id='second'; X=1000; Y=0; Width=1000; Height=800; DpiX=96; DpiY=96; IsPrimary=$false }
+    )
+    $placement = Get-SnipPreviewPlacement `
+        -CaptureBounds ([pscustomobject]@{ X=800; Y=100; Width=400; Height=400 }) `
+        -Topology $topology
+    ShouldBe $placement.CaptureMonitor.Id 'second'
+}
+It 'uses the primary monitor before descriptor order when an equal capture center is in a gap' {
+    $topology = New-SnipDisplayTopology -MonitorDescriptors @(
+        [pscustomobject]@{ Id='first'; X=0; Y=0; Width=800; Height=800; DpiX=96; DpiY=96; IsPrimary=$false },
+        [pscustomobject]@{ Id='second'; X=1600; Y=0; Width=800; Height=800; DpiX=96; DpiY=96; IsPrimary=$true }
+    )
+    $placement = Get-SnipPreviewPlacement `
+        -CaptureBounds ([pscustomobject]@{ X=600; Y=100; Width=1200; Height=200 }) `
+        -Topology $topology
+    ShouldBe $placement.CaptureMonitor.Id 'second'
+}
+It 'uses descriptor order as the final preview placement tie-breaker' {
+    $topology = New-SnipDisplayTopology -MonitorDescriptors @(
+        [pscustomobject]@{ Id='first'; X=0; Y=0; Width=800; Height=800; DpiX=96; DpiY=96; IsPrimary=$false },
+        [pscustomobject]@{ Id='second'; X=1600; Y=0; Width=800; Height=800; DpiX=96; DpiY=96; IsPrimary=$false }
+    )
+    $placement = Get-SnipPreviewPlacement `
+        -CaptureBounds ([pscustomobject]@{ X=600; Y=100; Width=1200; Height=200 }) `
+        -Topology $topology
+    ShouldBe $placement.CaptureMonitor.Id 'first'
+}
+It 'chooses a pointer-containing widget monitor and returns monitor-local DIP work bounds' {
+    $topology = New-SnipDisplayTopology -MonitorDescriptors @(
+        [pscustomobject]@{ Id='upper-left'; X=-1200; Y=-900; Width=1200; Height=900; WorkX=-1200; WorkY=-860; WorkWidth=1200; WorkHeight=860; DpiX=120; DpiY=144; IsPrimary=$false },
+        [pscustomobject]@{ Id='main'; X=0; Y=0; Width=1920; Height=1080; WorkX=0; WorkY=0; WorkWidth=1920; WorkHeight=1040; DpiX=96; DpiY=96; IsPrimary=$true }
+    )
+    $placement = Get-SnipWidgetPlacement -Topology $topology `
+        -PointerPhysicalPosition ([pscustomobject]@{ X=-100; Y=-100 }) `
+        -LastValidMonitorId 'main'
+    ShouldBe $placement.MonitorId 'upper-left'
+    ShouldBe $placement.WorkAreaPhysicalBounds.X -1200
+    ShouldBe $placement.WorkAreaPhysicalBounds.Y -860
+    ShouldBe $placement.MonitorLocalDipWorkArea.X 0
+    ShouldBe $placement.MonitorLocalDipWorkArea.Y (40 / 1.5)
+    ShouldBe $placement.MonitorLocalDipWorkArea.Width 960
+}
+It 'uses the last valid widget monitor only when the pointer is in a topology gap' {
+    $topology = New-SnipDisplayTopology -MonitorDescriptors @(
+        [pscustomobject]@{ Id='left'; X=-1200; Y=0; Width=1200; Height=900; DpiX=96; DpiY=96; IsPrimary=$false },
+        [pscustomobject]@{ Id='primary'; X=400; Y=0; Width=1600; Height=900; DpiX=144; DpiY=144; IsPrimary=$true }
+    )
+    $placement = Get-SnipWidgetPlacement -Topology $topology `
+        -PointerPhysicalPosition ([pscustomobject]@{ X=100; Y=200 }) `
+        -LastValidMonitorId 'left'
+    ShouldBe $placement.MonitorId 'left'
+}
+It 'falls back to primary when the widget pointer is outside topology bounds' {
+    $topology = New-SnipDisplayTopology -MonitorDescriptors @(
+        [pscustomobject]@{ Id='left'; X=-1200; Y=0; Width=1200; Height=900; DpiX=96; DpiY=96; IsPrimary=$false },
+        [pscustomobject]@{ Id='primary'; X=400; Y=0; Width=1600; Height=900; DpiX=144; DpiY=144; IsPrimary=$true }
+    )
+    $placement = Get-SnipWidgetPlacement -Topology $topology `
+        -PointerPhysicalPosition ([pscustomobject]@{ X=2200; Y=200 }) `
+        -LastValidMonitorId 'left'
+    ShouldBe $placement.MonitorId 'primary'
+}
+It 'falls back from an unavailable widget monitor to the primary then descriptor order' {
+    $primaryTopology = New-SnipDisplayTopology -MonitorDescriptors @(
+        [pscustomobject]@{ Id='first'; X=0; Y=0; Width=800; Height=800; DpiX=96; DpiY=96; IsPrimary=$false },
+        [pscustomobject]@{ Id='primary'; X=1600; Y=0; Width=800; Height=800; DpiX=96; DpiY=96; IsPrimary=$true }
+    )
+    $primaryPlacement = Get-SnipWidgetPlacement -Topology $primaryTopology `
+        -PointerPhysicalPosition ([pscustomobject]@{ X=1000; Y=100 }) `
+        -LastValidMonitorId 'removed-monitor'
+    ShouldBe $primaryPlacement.MonitorId 'primary'
+    $singleTopology = New-SnipDisplayTopology -MonitorDescriptors @(
+        [pscustomobject]@{ Id='only'; X=-800; Y=200; Width=800; Height=600; DpiX=96; DpiY=96; IsPrimary=$false }
+    )
+    $singlePlacement = Get-SnipWidgetPlacement -Topology $singleTopology `
+        -PointerPhysicalPosition ([pscustomobject]@{ X=50; Y=50 })
+    ShouldBe $singlePlacement.MonitorId 'only'
+}
+It 'rejects an empty monitor descriptor list with the topology contract message' {
+    $message = try {
+        New-SnipDisplayTopology -MonitorDescriptors @() | Out-Null
+        $null
+    } catch {
+        $_.Exception.Message
+    }
+    ShouldBeTrue ($message.StartsWith('At least one monitor descriptor is required.'))
+}
+
+Describe 'Portable presentation reducers'
+It 'copies nested state inputs instead of mutating caller values' {
+    $captureBounds = [ordered]@{ X=10; Y=20; Size=[ordered]@{ Width=30; Height=40 } }
+    $topology = @([pscustomobject]@{ Id='display-1'; Bounds=[ordered]@{ X=0; Y=0 } })
+    $state = New-SnipPresentationState -CaptureBounds $captureBounds -DisplayTopology $topology
+    $state.CaptureBounds.Size.Width = 99
+    $state.DisplayTopology[0].Bounds.X = 77
+    ShouldBe $captureBounds.Size.Width 30
+    ShouldBe $topology[0].Bounds.X 0
+}
+It 'activates a tool on a copy' {
+    $state = New-SnipPresentationState -ActiveTool Highlight
+    $result = Invoke-SnipPresentationIntent -State $state `
+        -Intent ([pscustomobject]@{ Type='ActivateTool'; Tool='RectangleEllipse' })
+    ShouldBe $state.ActiveTool 'Highlight'
+    ShouldBe $result.State.ActiveTool 'RectangleEllipse'
+    ShouldBe ($result.Effects.Name -join ',') 'CancelDraft,RefreshActiveChrome,RefreshPropertyIsland'
+}
+It 'does not cancel a draft when the active tool is unchanged' {
+    $state = New-SnipPresentationState -ActiveTool Highlight
+    $result = Invoke-SnipPresentationIntent -State $state `
+        -Intent ([pscustomobject]@{ Type='ActivateTool'; Tool='Highlight' })
+    ShouldBeFalse (@($result.Effects.Name) -contains 'CancelDraft')
+}
+It 'resizes the viewport and emits presentation-only effects' {
+    $state = New-SnipPresentationState
+    $result = Invoke-SnipPresentationIntent -State $state `
+        -Intent ([pscustomobject]@{ Type='ResizeViewport'; Width=800; Height=500 })
+    ShouldBe $state.ViewportWidth 1200
+    ShouldBe $result.State.ViewportWidth 800
+    ShouldBe $result.State.ViewportHeight 500
+    ShouldBe ($result.Effects.Name -join ',') 'RefreshStatus'
+}
+It 'sets and clears status on copied state' {
+    $state = New-SnipPresentationState
+    $setResult = Invoke-SnipPresentationIntent -State $state `
+        -Intent ([pscustomobject]@{ Type='SetStatus'; Kind='Busy'; Text='Saving' })
+    ShouldBe $setResult.State.StatusKind 'Busy'
+    ShouldBe $setResult.State.StatusText 'Saving'
+    ShouldBe $setResult.Effects[0].Name 'RefreshStatus'
+    $clearResult = Invoke-SnipPresentationIntent -State $setResult.State `
+        -Intent ([pscustomobject]@{ Type='ClearStatus' })
+    ShouldBe $clearResult.State.StatusKind 'Idle'
+    ShouldBe $clearResult.State.StatusText ''
+    ShouldBe $clearResult.Effects[0].Name 'RefreshStatus'
+}
+It 'synchronizes command state without emitting an effect' {
+    $state = New-SnipPresentationState -SelectionId 'old' -CanUndo $false `
+        -CanRedo $true -HasCrop $false
+    $result = Invoke-SnipPresentationIntent -State $state `
+        -Intent ([pscustomobject]@{ Type='SyncCommandState'; SelectionId='new'; CanUndo=$true; CanRedo=$false; HasCrop=$true })
+    ShouldBe $state.SelectionId 'old'
+    ShouldBe $result.State.SelectionId 'new'
+    ShouldBe $result.State.CanUndo $true
+    ShouldBe $result.State.CanRedo $false
+    ShouldBe $result.State.HasCrop $true
+    ShouldBe @($result.Effects).Count 0
+}
+It 'does not emit a platform effect for a disabled command' {
+    $state = New-SnipPresentationState -CanRedo $false
+    $result = Invoke-SnipPresentationIntent -State $state `
+        -Intent ([pscustomobject]@{ Type='InvokeCommand'; Command='Redo' })
+    ShouldBe @($result.Effects).Count 0
+}
+It 'copies display topology and emits placement policy' {
+    $state = New-SnipPresentationState
+    $topology = @([pscustomobject]@{ Id='display-1'; Bounds=[ordered]@{ X=-100; Y=0 } })
+    $result = Invoke-SnipPresentationIntent -State $state `
+        -Intent ([pscustomobject]@{ Type='UpdateDisplayTopology'; DisplayTopology=$topology })
+    $result.State.DisplayTopology[0].Bounds.X = 25
+    ShouldBe $topology[0].Bounds.X -100
+    ShouldBe $result.Effects[0].Name 'ApplyPlacement'
+}
+It 'copies state on write and shares untouched nested values' {
+    $captureBounds = [ordered]@{ X=10; Y=20 }
+    $topology = @([pscustomobject]@{ Id='display-1'; Bounds=[ordered]@{ X=0; Y=0 } })
+    $state = New-SnipPresentationState -CaptureBounds $captureBounds -DisplayTopology $topology
+    $result = Invoke-SnipPresentationIntent -State $state `
+        -Intent ([pscustomobject]@{ Type='SetStatus'; Kind='Busy'; Text='Saving' })
+    ShouldBeFalse ([object]::ReferenceEquals($result.State, $state))
+    ShouldBe $state.StatusKind 'Idle'
+    ShouldBeTrue ([object]::ReferenceEquals($result.State.CaptureBounds, $state.CaptureBounds))
+    ShouldBeTrue ([object]::ReferenceEquals($result.State.DisplayTopology, $state.DisplayTopology))
+}
+It 'rejects unknown intent types with the contract message' {
+    $message = try {
+        Invoke-SnipPresentationIntent -State (New-SnipPresentationState) `
+            -Intent ([pscustomobject]@{ Type='LaunchMissiles' }) | Out-Null
+        $null
+    } catch {
+        $_.Exception.Message
+    }
+    ShouldBe $message "Unknown presentation intent 'LaunchMissiles'."
 }
 
 Write-Host ""
