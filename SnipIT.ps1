@@ -7704,6 +7704,7 @@ $script:SnipIdleWarmupActions.AddRange([scriptblock[]]@(
     { if (-not (Test-SnipCaptureHasRun)) { [void](Initialize-SnipOverlayWarmup -Step Class) } }
     { if (-not (Test-SnipCaptureHasRun)) { [void](Initialize-SnipOverlayWarmup -Step Session) } }
     { [void](Initialize-SnipCaptureWarmup -Step Imaging) }
+    { Initialize-SnipWpfAnchor }
     { Initialize-SnipThemeWarmup -Step Icon }
     { Initialize-SnipThemeWarmup -Step Fluent }
     { Initialize-SnipThemeWarmup -Step Dictionary }
@@ -9125,6 +9126,58 @@ function Set-SnipWindowThemeMode {
     }
 }
 
+# The one WPF object kept alive for the whole process. With no other WPF window
+# or HwndSource alive, every Window.Show() waits about 200 ms on this class of
+# machine while WPF's render thread builds its composition target, and SnipIT
+# keeps no WPF window open between windows. A message-only HwndSource (parent
+# HWND_MESSAGE) is never visible, never in the z-order, the taskbar or Alt+Tab,
+# and the capture path never lists it, yet it keeps that render thread and
+# target alive so Settings, About, the widget and the editor open in a few
+# milliseconds instead.
+$script:SnipWpfAnchor = $null
+$script:SnipWpfAnchorTried = $false
+
+# Creates the anchor once and does nothing afterwards. The idle warm-up runs it,
+# and Initialize-SnipWindowTheme runs it before any window is shown, so a window
+# opened before the warm-up got there pays the cost once, not twice. A failure
+# is logged and not retried: the windows then open as they always did.
+#
+# Where WPF renders in software (render tier 0, as on a remote desktop without
+# a GPU) there is no such wait: measured there the anchor opens windows no
+# faster and only costs about 20 MB and 130 ms of warm-up, so none is made.
+function Initialize-SnipWpfAnchor {
+    [CmdletBinding()]
+    param([int]$RenderTier = ([System.Windows.Media.RenderCapability]::Tier -shr 16))
+
+    if ($script:SnipWpfAnchorTried) { return }
+    $script:SnipWpfAnchorTried = $true
+    if ($RenderTier -eq 0) { return }
+    try {
+        $parameters = [System.Windows.Interop.HwndSourceParameters]::new('SnipITWpfAnchor')
+        $parameters.ParentWindow = [IntPtr]::new(-3)    # HWND_MESSAGE
+        $parameters.WindowStyle = [int]0x80000000       # WS_POPUP, never WS_VISIBLE
+        $parameters.ExtendedWindowStyle = 0x80          # WS_EX_TOOLWINDOW
+        $parameters.Width = 0
+        $parameters.Height = 0
+        $script:SnipWpfAnchor = [System.Windows.Interop.HwndSource]::new($parameters)
+    } catch {
+        Write-SnipDiag -Message 'WPF anchor could not be created' -ErrorRecord $_
+    }
+}
+
+# Disposes the anchor on the way out. Safe to call twice, or with none created.
+function Remove-SnipWpfAnchor {
+    [CmdletBinding()]
+    param()
+
+    $anchor = $script:SnipWpfAnchor
+    $script:SnipWpfAnchor = $null
+    $script:SnipWpfAnchorTried = $false
+    if ($null -eq $anchor) { return }
+    try { $anchor.Dispose() }
+    catch { Write-SnipDiag -Message 'WPF anchor could not be disposed' -ErrorRecord $_ }
+}
+
 # The never-shown window the Fluent step leaves for the Dictionary step.
 $script:SnipThemeWarmupWindow = $null
 
@@ -9330,6 +9383,10 @@ function Initialize-SnipWindowTheme {
         [bool]$HighContrast = (Test-SnipHighContrast),
         [ValidateSet('Chrome', 'Panel')] [string]$Surface = 'Chrome'
     )
+
+    # Every window is themed before it is shown, so this is the one place that
+    # makes sure the anchor is up ahead of the first Show().
+    Initialize-SnipWpfAnchor
 
     # One theme. The Fluent Dark dictionaries are the starting point because
     # their ink is light, and the Darkroom dictionary moves every surface onto
@@ -18639,6 +18696,7 @@ finally {
     if ($utilityState -and $utilityState.Menu) { try { $utilityState.Menu.Dispose() } catch {} }
     if ($tray)        { try { $tray.Dispose() }        catch {} }
     if ($hotkeyForm)  { try { $hotkeyForm.Dispose() }  catch {} }
+    Remove-SnipWpfAnchor
     if ($script:SingleInstanceMutex) {
         try { $script:SingleInstanceMutex.ReleaseMutex() } catch {}
         try { $script:SingleInstanceMutex.Dispose() }      catch {}

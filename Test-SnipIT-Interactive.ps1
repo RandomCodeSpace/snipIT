@@ -2323,10 +2323,11 @@ Describe 'Idle warm-up' {
         $text = @($script:SnipIdleWarmupActions | ForEach-Object { $_.ToString() })
         $steps = foreach ($action in $text) {
             if ($action -match 'Initialize-Snip(\w+)Warmup -Step (\w+)') { "$($Matches[1]).$($Matches[2])" }
+            elseif ($action -match 'Initialize-SnipWpfAnchor') { 'Wpf.Anchor' }
             else { '?' }
         }
         Should-Be ($steps -join ',') ('Capture.Native,Capture.Layout,Capture.RemoteSession,' +
-            'Overlay.Class,Overlay.Session,Capture.Imaging,' +
+            'Overlay.Class,Overlay.Session,Capture.Imaging,Wpf.Anchor,' +
             'Theme.Icon,Theme.Fluent,Theme.Dictionary,Capture.Names')
         # A capture that already ran paid for the overlay.
         foreach ($index in 3, 4) { Should-BeTrue ($text[$index] -match 'Test-SnipCaptureHasRun') }
@@ -2366,8 +2367,9 @@ Describe 'Idle warm-up' {
             }
             Start-SnipIdleWarmup -Actions $wrapped
             & $drain
-            Should-Be ($ran -join ',') '0,1,2,3,4,5,6,7,8,9'
+            Should-Be ($ran -join ',') '0,1,2,3,4,5,6,7,8,9,10'
             Should-BeTrue ($script:SnipThemeDictionary -is [System.Windows.ResourceDictionary])
+            Should-BeTrue ($script:SnipWpfAnchor -is [System.Windows.Interop.HwndSource])
             Should-BeTrue $script:SnipDisplayTopologyCache.NamesResolved
             Should-BeTrue ($null -eq $script:SnipThemeWarmupWindow)
             $added = if (Test-Path -LiteralPath $log) {
@@ -2379,9 +2381,56 @@ Describe 'Idle warm-up' {
             } else { '' }
             Should-BeFalse ($added -match 'warm-up')
         } finally {
+            Remove-SnipWpfAnchor
             $script:SnipThemeDictionary = $savedTheme
             $script:SnipDisplayTopologyCache = $savedTopology
         }
+    }
+}
+
+Describe 'WPF anchor' {
+    It 'is one hidden message-only source, created once and disposed by Remove-SnipWpfAnchor' {
+        Remove-SnipWpfAnchor
+        try {
+            Should-BeTrue ($null -eq $script:SnipWpfAnchor)
+            Initialize-SnipWpfAnchor
+            $anchor = $script:SnipWpfAnchor
+            Should-BeTrue ($anchor -is [System.Windows.Interop.HwndSource])
+            Should-BeTrue ($anchor.Handle -ne [IntPtr]::Zero)
+            Should-BeFalse ([Native]::IsWindowVisible($anchor.Handle))
+            Initialize-SnipWpfAnchor
+            Should-BeTrue ([object]::ReferenceEquals($script:SnipWpfAnchor, $anchor))
+            # Neither listed, hidden nor shown by the capture path.
+            Should-BeFalse ($script:SelfWindowHandles.Contains($anchor.Handle))
+            Should-BeFalse ((Hide-OwnSnipITWindowsForCapture).Contains($anchor.Handle))
+            Should-BeFalse ([Native]::IsWindowVisible($anchor.Handle))
+            Remove-SnipWpfAnchor
+            Should-BeTrue $anchor.IsDisposed
+            Should-BeTrue ($null -eq $script:SnipWpfAnchor)
+            Remove-SnipWpfAnchor
+        } finally { Remove-SnipWpfAnchor }
+    }
+
+    It 'is not created where WPF renders in software' {
+        Remove-SnipWpfAnchor
+        try {
+            Initialize-SnipWpfAnchor -RenderTier 0
+            Should-BeTrue ($null -eq $script:SnipWpfAnchor)
+        } finally { Remove-SnipWpfAnchor }
+    }
+
+    It 'is created by theming a window, before any window is shown' {
+        Remove-SnipWpfAnchor
+        try {
+            [void](Initialize-SnipWindowTheme -Window ([System.Windows.Window]::new()))
+            Should-BeTrue ($script:SnipWpfAnchor -is [System.Windows.Interop.HwndSource])
+        } finally { Remove-SnipWpfAnchor }
+    }
+
+    It 'is disposed by the message loop''s exit path' {
+        $source = [IO.File]::ReadAllText($scriptUnderTest)
+        $exitPath = $source.Substring($source.LastIndexOf("`nfinally {"))
+        Should-BeTrue ($exitPath -match 'Remove-SnipWpfAnchor')
     }
 }
 
@@ -2413,6 +2462,7 @@ Describe 'Idle warm-up never reads the screen' {
             Should-Be ($grabs -join '; ') ''
             Should-BeTrue ($script:SnipIdleWarmupActions.Count -ge 10)
         } finally {
+            Remove-SnipWpfAnchor
             Remove-Variable SnipWarmupScreenGrabs -Scope Script -ErrorAction Ignore
             $script:CaptureCoordinator = $savedCoordinator
             $script:SnipThemeDictionary = $savedTheme
