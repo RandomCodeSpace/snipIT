@@ -3386,9 +3386,11 @@ Describe 'Per-monitor Smart overlay set' {
         Should-BeTrue $parameters.ContainsKey('Services')
         Should-BeTrue $parameters.ContainsKey('TestAction')
         foreach ($name in 'OnSurfaceReady','Services','TestAction','HideWindows','RestoreWindows',
-            'CaptureFactory','BitmapSourceFactory','DisplayTopology','IdleTimeout') {
+            'CaptureFactory','DisplayTopology','IdleTimeout') {
             Should-BeTrue (Get-Command Show-SmartOverlaySet).Parameters.ContainsKey($name)
         }
+        # The native overlay reads the snapshot Bitmap; no WPF BitmapSource.
+        Should-BeFalse (Get-Command Show-SmartOverlaySet).Parameters.ContainsKey('BitmapSourceFactory')
     }
 
     It 'warms up the native overlay without showing anything, any number of times' {
@@ -4855,7 +4857,7 @@ Describe 'Injected coordinator surface integration' {
                 }.GetNewClosure()
                 $overlayResult = Show-SmartOverlay -OnSurfaceReady $readiness `
                     -HideWindows $hide -RestoreWindows { param($hidden) } `
-                    -CaptureFactory $capture -BitmapSourceFactory { param($bitmap) $null }
+                    -CaptureFactory $capture
                 $context.State.OverlayResult = $overlayResult.Result
                 $overlayResult
             }.GetNewClosure()
@@ -4925,7 +4927,7 @@ Describe 'Injected coordinator surface integration' {
                 }.GetNewClosure()
                 $overlayResult = Show-SmartOverlay -OnSurfaceReady $readiness `
                     -HideWindows $hide -RestoreWindows { param($hidden) } `
-                    -CaptureFactory $capture -BitmapSourceFactory { param($bitmap) $null }
+                    -CaptureFactory $capture
                 $context.State.OverlayResult = $overlayResult.Result
                 $overlayResult
             }.GetNewClosure()

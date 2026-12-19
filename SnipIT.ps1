@@ -10319,9 +10319,6 @@ function Show-SmartOverlaySet {
         [scriptblock]$HideWindows,
         [scriptblock]$RestoreWindows,
         [scriptblock]$CaptureFactory,
-        # Kept for callers that still pass it; the native overlay reads the
-        # snapshot Bitmap directly and needs no WPF BitmapSource.
-        [scriptblock]$BitmapSourceFactory,
         $DisplayTopology,
         [timespan]$IdleTimeout = ([timespan]::FromSeconds(20))
     )
@@ -10652,10 +10649,6 @@ function Show-SmartOverlay {
             New-ScreenBitmap -X $bounds.X -Y $bounds.Y `
                 -Width $bounds.Width -Height $bounds.Height
         },
-        [scriptblock]$BitmapSourceFactory = {
-            param($bitmap)
-            Convert-BitmapToBitmapSource $bitmap
-        },
         $DisplayTopology,
         [timespan]$IdleTimeout = ([timespan]::FromSeconds(20))
     )
@@ -10663,7 +10656,7 @@ function Show-SmartOverlay {
     Show-SmartOverlaySet -OnSurfaceReady $OnSurfaceReady `
         -Services $Services -TestAction $TestAction `
         -HideWindows $HideWindows -RestoreWindows $RestoreWindows `
-        -CaptureFactory $CaptureFactory -BitmapSourceFactory $BitmapSourceFactory `
+        -CaptureFactory $CaptureFactory `
         -DisplayTopology $DisplayTopology -IdleTimeout $IdleTimeout
 }
 
