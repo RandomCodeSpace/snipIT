@@ -7822,19 +7822,27 @@ function Get-SnipXamlText {
         [string]$Name
     )
 
-    if ($null -ne $script:SnipEmbeddedXaml -and
-        $script:SnipEmbeddedXaml.Contains($Name)) {
-        return [string]$script:SnipEmbeddedXaml[$Name]
+    if (-not $script:SnipEmbeddedXaml.Contains($Name)) {
+        throw "Embedded XAML '$Name' is unavailable."
     }
+    [string]$script:SnipEmbeddedXaml[$Name]
+}
 
-    $resolver = Get-Variable -Name SnipDevelopmentXamlResolver -Scope Script `
-        -ValueOnly -ErrorAction Ignore
-    if ($resolver -is [scriptblock]) {
-        return & $resolver $Name
-    }
+# Loads one of the embedded windows and themes it straight away, so the Fluent
+# keys (AccentButtonStyle and the rest) resolve while its content is built.
+function New-SnipXamlWindow {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)] [string]$Name,
+        [ValidateSet('Chrome', 'Panel')] [string]$Surface = 'Chrome'
+    )
 
-    throw ("Embedded XAML '$Name' is unavailable and no development XAML " +
-        'resolver is configured.')
+    [xml]$xaml = [xml](Get-SnipXamlText -Name $Name)
+    $reader = [System.Xml.XmlNodeReader]::new($xaml)
+    try { $window = [System.Windows.Markup.XamlReader]::Load($reader) }
+    finally { $reader.Dispose() }
+    [void](Initialize-SnipWindowTheme -Window $window -Surface $Surface)
+    $window
 }
 
 function Get-SnipSettingsPath {
@@ -9488,9 +9496,16 @@ function Connect-SnipWindowLifecycle {
     param(
         [Parameter(Mandatory)] [System.Windows.Window]$Window,
         [scriptblock]$Register = { param($hwnd) Register-SelfWindowHandle -Hwnd $hwnd },
-        [scriptblock]$Unregister = { param($hwnd) Unregister-SelfWindowHandle -Hwnd $hwnd }
+        [scriptblock]$Unregister = { param($hwnd) Unregister-SelfWindowHandle -Hwnd $hwnd },
+        # A utility context whose RegisterWindow / UnregisterWindow, when it
+        # offers them, replace the two above.
+        $Context
     )
 
+    if ($null -ne $Context) {
+        $Register = Get-SnipContextService -Context $Context -Name RegisterWindow -Default $Register
+        $Unregister = Get-SnipContextService -Context $Context -Name UnregisterWindow -Default $Unregister
+    }
     $helper = [System.Windows.Interop.WindowInteropHelper]::new($Window)
     $state = [pscustomobject]@{
         Window = $Window
@@ -9526,6 +9541,126 @@ function Connect-SnipWindowLifecycle {
     $Window.Add_SourceInitialized($sourceInitialized)
     $Window.Add_Closed($closed)
     $state
+}
+
+# The scriptblock a utility context offers as -Name, or -Default when it
+# offers none.
+function Get-SnipContextService {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)] $Context,
+        [Parameter(Mandatory)] [string]$Name,
+        [scriptblock]$Default
+    )
+
+    $property = $Context.PSObject.Properties[$Name]
+    if ($null -ne $property -and $property.Value -is [scriptblock]) { return $property.Value }
+    $Default
+}
+
+# The half Settings and About share: the window's HWND counts as SnipIT's own
+# while it lives, the context's OnSurfaceReady hears of it once it has a handle,
+# and Esc or the close button closes it as cancelled. Its Surface.Close is how
+# the coordinator closes it with another result.
+function New-SnipUtilityWindow {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)] [string]$Name,
+        [Parameter(Mandatory)] $Context,
+        [Parameter(Mandatory)] [string]$CloseButtonName
+    )
+
+    $window = New-SnipXamlWindow -Name $Name -Surface Panel
+    $closeButton = $window.FindName($CloseButtonName)
+    $state = [pscustomobject]@{ Result = 'UserCancelled'; Published = $false }
+    $surface = [pscustomobject]@{ Window = $window; RequestedResult = 'UserCancelled'; Close = $null }
+    $surface.Close = {
+        param([string]$Result = 'Preempted')
+        $state.Result = $Result
+        $surface.RequestedResult = $Result
+        if ($window.IsVisible) { $window.Close() }
+    }.GetNewClosure()
+    $lifecycle = Connect-SnipWindowLifecycle -Window $window -Context $Context
+    $onSurfaceReady = Get-SnipContextService -Context $Context -Name OnSurfaceReady
+    $readyHandler = [EventHandler]{
+        param($sender, $eventArgs)
+        if (-not $state.Published -and $null -ne $onSurfaceReady) {
+            $state.Published = $true
+            & $onSurfaceReady $surface | Out-Null
+        }
+    }.GetNewClosure()
+    $keyHandler = [System.Windows.Input.KeyEventHandler]{
+        param($sender, $eventArgs)
+        if ($eventArgs.Key -eq [System.Windows.Input.Key]::Escape) {
+            $state.Result = 'UserCancelled'
+            $window.Close()
+            $eventArgs.Handled = $true
+        }
+    }.GetNewClosure()
+    $closeHandler = [System.Windows.RoutedEventHandler]{
+        param($sender, $eventArgs)
+        $state.Result = 'UserCancelled'
+        $window.Close()
+    }.GetNewClosure()
+    $window.Add_SourceInitialized($readyHandler)
+    $window.Add_KeyDown($keyHandler)
+    $closeButton.Add_Click($closeHandler)
+    [pscustomobject]@{
+        Window = $window
+        Context = $Context
+        Lifecycle = $lifecycle
+        State = $state
+        Surface = $surface
+        Detach = {
+            $window.Remove_SourceInitialized($readyHandler)
+            $window.Remove_KeyDown($keyHandler)
+            $closeButton.Remove_Click($closeHandler)
+        }.GetNewClosure()
+    }
+}
+
+# Shows a New-SnipUtilityWindow modally -- or, with -TestAction, off-screen
+# while the action runs -- then unhooks it (-Detach is the caller's own
+# handlers), tells the context's OnSurfaceClosed how it ended, and returns that.
+function Show-SnipUtilityWindow {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)] $Utility,
+        [Parameter(Mandatory)] $Kit,
+        [scriptblock]$TestAction,
+        [scriptblock]$Detach = {}
+    )
+
+    $window = $Utility.Window
+    try {
+        if ($TestAction) {
+            $window.WindowStartupLocation = 'Manual'
+            $window.Left = -10000
+            $window.Top = -10000
+            $window.ShowActivated = $false
+            $window.Show()
+            $window.UpdateLayout()
+            & $TestAction $Kit | Out-Null
+            if ($window.IsVisible) { $window.Close() }
+        } else {
+            $window.ShowDialog() | Out-Null
+        }
+    } catch {
+        $Utility.State.Result = 'Failed'
+        throw
+    } finally {
+        try {
+            if ($window.IsVisible) { $window.Close() }
+            & $Utility.Detach
+            & $Detach
+        } finally {
+            $onSurfaceClosed = Get-SnipContextService -Context $Utility.Context -Name OnSurfaceClosed
+            if ($null -ne $onSurfaceClosed) {
+                & $onSurfaceClosed $Utility.State.Result $Utility.Surface | Out-Null
+            }
+        }
+    }
+    $Utility.State.Result
 }
 
 $script:SnipDispatcherCrashRegistration = $null
@@ -10571,6 +10706,7 @@ function Show-SmartOverlaySet {
             $context.SurfaceResult = 'Failed'
         }
 
+        $selection = $null
         if ($context.SurfaceResult -eq 'Completed') {
             $selection = ConvertTo-SnipPixelBounds -Bounds $context.Selection -AwayFromZero
             if ($null -eq $selection -or -not (Test-CaptureRectValid `
@@ -10679,7 +10815,6 @@ function New-SnipRuntimeCaptureServices {
             $trackerAvailable = $null -ne ('SnipForegroundTracker' -as [type])
             $fallback = if ($trackerAvailable) {
                 [SnipForegroundTracker]::GetLastExternalWindow()
-        $selection = $null
             } else { [IntPtr]::Zero }
             $foregroundIsSelf = $trackerAvailable -and
                 [SnipForegroundTracker]::IsOwnProcessWindow($foreground)
@@ -10798,6 +10933,14 @@ function New-SnipRuntimeCaptureServices {
             return (& $newCaptureFailure 'No capturable active window' `
                 'SnipIT.NoCapturableActiveWindow')
         }
+        $hwndProperty = $descriptor.PSObject.Properties['Hwnd']
+        $captureDescriptor = [pscustomobject][ordered]@{
+            Hwnd = if ($null -ne $hwndProperty) { $hwndProperty.Value } else { $null }
+            X = $bounds.X
+            Y = $bounds.Y
+            Width = $bounds.Width
+            Height = $bounds.Height
+        }
         & $captureBounds $captureDescriptor $topology
     }.GetNewClosure()
 
@@ -10908,14 +11051,6 @@ function New-SnipRuntimeCaptureServices {
                 DisplayTopology=$topology
             }
             return $overlayBitmap
-        }
-        $hwndProperty = $descriptor.PSObject.Properties['Hwnd']
-        $captureDescriptor = [pscustomobject][ordered]@{
-            Hwnd = if ($null -ne $hwndProperty) { $hwndProperty.Value } else { $null }
-            X = $bounds.X
-            Y = $bounds.Y
-            Width = $bounds.Width
-            Height = $bounds.Height
         }
 
         # An overlay that returns only physical geometry (no snapshot crop)
@@ -12766,14 +12901,7 @@ function New-SnipPreviewWindow {
 
     Initialize-SnipPreviewAnnotations -Annotations $Context.Annotations | Out-Null
 
-    [xml]$xaml = [xml](Get-SnipXamlText -Name 'PreviewWindow')
-    $reader = [System.Xml.XmlNodeReader]::new($xaml)
-    $window = [System.Windows.Markup.XamlReader]::Load($reader)
-    # Same seam Settings/About/Widget use: theme immediately after the load so the
-    # Fluent dictionaries (and therefore AccentButtonStyle and the ToolBar style
-    # keys) are resolvable while the toolbars below are being populated, and long
-    # before ShowDialog realises any template.
-    [void](Initialize-SnipWindowTheme -Window $window)
+    $window = New-SnipXamlWindow -Name PreviewWindow
     $window.Left = [double]$Context.InitialBounds.X
     $window.Top = [double]$Context.InitialBounds.Y
     $window.Width = [double]$Context.InitialBounds.Width
@@ -16567,14 +16695,8 @@ function Show-SettingsWindow {
         }
     }
 
-    [xml]$xaml = [xml](Get-SnipXamlText -Name 'SettingsWindow')
-    $reader = [System.Xml.XmlNodeReader]::new($xaml)
-    try {
-        $window = [System.Windows.Markup.XamlReader]::Load($reader)
-    } finally {
-        $reader.Dispose()
-    }
-    [void](Initialize-SnipWindowTheme -Window $window -Surface Panel)
+    $utility = New-SnipUtilityWindow -Name SettingsWindow -Context $Context -CloseButtonName CancelBtn
+    $window = $utility.Window
 
     $shortcutRecorder = $window.FindName('ShortcutRecorder')
     $recorderHint = $window.FindName('RecorderHint')
@@ -16594,7 +16716,6 @@ function Show-SettingsWindow {
     $launchCheck = $window.FindName('LaunchCheck')
     $widgetCheck = $window.FindName('WidgetCheck')
     $errorText = $window.FindName('ErrorText')
-    $cancelButton = $window.FindName('CancelBtn')
     $saveButton = $window.FindName('SaveBtn')
 
     $saveFolderBox.Text = [string]$Context.Settings.SaveFolder
@@ -16646,18 +16767,15 @@ function Show-SettingsWindow {
     }.GetNewClosure()
     & $showShortcut (& $formatActiveShortcut $Context.RegisteredHotkey)
 
-    $registerProperty = $Context.PSObject.Properties['RegisterHotkey']
-    $registerHotkey = if ($null -ne $registerProperty -and $registerProperty.Value -is [scriptblock]) {
-        $registerProperty.Value
-    } else {
-        { param($hwnd,$id,$modifiers,$virtualKey) [Native]::RegisterHotKey($hwnd,$id,$modifiers,$virtualKey) }
+    $registerHotkey = Get-SnipContextService -Context $Context -Name RegisterHotkey -Default {
+        param($hwnd,$id,$modifiers,$virtualKey) [Native]::RegisterHotKey($hwnd,$id,$modifiers,$virtualKey)
     }
-    $unregisterProperty = $Context.PSObject.Properties['UnregisterHotkey']
-    $unregisterHotkey = if ($null -ne $unregisterProperty -and $unregisterProperty.Value -is [scriptblock]) {
-        $unregisterProperty.Value
-    } else {
-        { param($hwnd,$id) [Native]::UnregisterHotKey($hwnd,$id) }
+    $unregisterHotkey = Get-SnipContextService -Context $Context -Name UnregisterHotkey -Default {
+        param($hwnd,$id) [Native]::UnregisterHotKey($hwnd,$id)
     }
+    $onHotkeyChanged = Get-SnipContextService -Context $Context -Name OnHotkeyChanged
+    $syncStartup = Get-SnipContextService -Context $Context -Name SyncStartup
+    $setWidgetVisible = Get-SnipContextService -Context $Context -Name SetWidgetVisible
     $setFeedback = {
         param([string]$Message, [ValidateSet('Error','Success','Neutral')] [string]$Kind = 'Error')
         $errorText.Text = $Message
@@ -16693,10 +16811,7 @@ function Show-SettingsWindow {
                 $result.CandidateError) Error
         }
 
-        $hotkeyChangedProperty = $Context.PSObject.Properties['OnHotkeyChanged']
-        if ($null -ne $hotkeyChangedProperty -and $hotkeyChangedProperty.Value -is [scriptblock]) {
-            & $hotkeyChangedProperty.Value $result | Out-Null
-        }
+        if ($null -ne $onHotkeyChanged) { & $onHotkeyChanged $result | Out-Null }
         $result
     }.GetNewClosure()
     $recorderState = [pscustomobject]@{ LastHandled = $false }
@@ -16761,15 +16876,13 @@ function Show-SettingsWindow {
             $Context.Settings.SaveFormat = $updatedSettings.SaveFormat
             $Context.Settings.LaunchAtSignIn = $updatedSettings.LaunchAtSignIn
             $Context.Settings.WidgetVisible = $updatedSettings.WidgetVisible
-            $syncProperty = $Context.PSObject.Properties['SyncStartup']
-            if ($null -ne $syncProperty -and $syncProperty.Value -is [scriptblock]) {
+            if ($null -ne $syncStartup) {
                 $startupAttempted = $true
-                & $syncProperty.Value $Context.Settings | Out-Null
+                & $syncStartup $Context.Settings | Out-Null
             }
-            $widgetProperty = $Context.PSObject.Properties['SetWidgetVisible']
-            if ($null -ne $widgetProperty -and $widgetProperty.Value -is [scriptblock]) {
+            if ($null -ne $setWidgetVisible) {
                 $widgetAttempted = $true
-                & $widgetProperty.Value ([bool]$Context.Settings.WidgetVisible) | Out-Null
+                & $setWidgetVisible ([bool]$Context.Settings.WidgetVisible) | Out-Null
             }
             & $setFeedback 'Settings saved.' Success
             return $true
@@ -16785,11 +16898,11 @@ function Show-SettingsWindow {
                 $rollbackErrors.Add("in-memory settings: $($_.Exception.Message)")
             }
             if ($startupAttempted) {
-                try { & $syncProperty.Value $previousSettings | Out-Null }
+                try { & $syncStartup $previousSettings | Out-Null }
                 catch { $rollbackErrors.Add("launch-at-sign-in: $($_.Exception.Message)") }
             }
             if ($widgetAttempted) {
-                try { & $widgetProperty.Value ([bool]$previousSettings.WidgetVisible) | Out-Null }
+                try { & $setWidgetVisible ([bool]$previousSettings.WidgetVisible) | Out-Null }
                 catch { $rollbackErrors.Add("widget visibility: $($_.Exception.Message)") }
             }
             if ($candidatePersisted) {
@@ -16810,85 +16923,23 @@ function Show-SettingsWindow {
         }
     }.GetNewClosure()
 
-    $surfaceState = [pscustomobject]@{ Result = 'UserCancelled'; Published = $false }
-    $surface = [pscustomobject]@{ Window = $window; RequestedResult = 'UserCancelled'; Close = $null }
-    $closeSurface = {
-        param([string]$Result = 'Preempted')
-        $surfaceState.Result = $Result
-        $surface.RequestedResult = $Result
-        if ($window.IsVisible) { $window.Close() }
-    }.GetNewClosure()
-    $surface.Close = $closeSurface
-
-    $lifecycleParameters = @{ Window = $window }
-    $registerWindowProperty = $Context.PSObject.Properties['RegisterWindow']
-    $unregisterWindowProperty = $Context.PSObject.Properties['UnregisterWindow']
-    if ($null -ne $registerWindowProperty -and $registerWindowProperty.Value -is [scriptblock]) {
-        $lifecycleParameters.Register = $registerWindowProperty.Value
-    }
-    if ($null -ne $unregisterWindowProperty -and $unregisterWindowProperty.Value -is [scriptblock]) {
-        $lifecycleParameters.Unregister = $unregisterWindowProperty.Value
-    }
-    $lifecycle = Connect-SnipWindowLifecycle @lifecycleParameters
-    $surfaceReadyProperty = $Context.PSObject.Properties['OnSurfaceReady']
-    $surfaceReadyHandler = [EventHandler]{
-        param($sender, $eventArgs)
-        if (-not $surfaceState.Published -and $null -ne $surfaceReadyProperty -and
-            $surfaceReadyProperty.Value -is [scriptblock]) {
-            $surfaceState.Published = $true
-            & $surfaceReadyProperty.Value $surface | Out-Null
-        }
-    }.GetNewClosure()
-
     $recorderKeyHandler = [System.Windows.Input.KeyEventHandler]{
         param($sender, $eventArgs)
         & $recordKey $eventArgs.Key $eventArgs.SystemKey ([System.Windows.Input.Keyboard]::Modifiers) | Out-Null
         $eventArgs.Handled = [bool]$recorderState.LastHandled
     }.GetNewClosure()
-    $windowKeyHandler = [System.Windows.Input.KeyEventHandler]{
-        param($sender, $eventArgs)
-        if ($eventArgs.Key -eq [System.Windows.Input.Key]::Escape) {
-            $surfaceState.Result = 'UserCancelled'
-            $window.Close()
-            $eventArgs.Handled = $true
-        }
-    }.GetNewClosure()
-    $closeClickHandler = [System.Windows.RoutedEventHandler]{
-        param($sender, $eventArgs)
-        $surfaceState.Result = 'UserCancelled'
-        $window.Close()
-    }.GetNewClosure()
     $saveClickHandler = [System.Windows.RoutedEventHandler]{ param($sender,$eventArgs) & $saveChanges | Out-Null }.GetNewClosure()
     # The browse button asks for a folder (the Context may supply the picker, so
     # the suite never opens a real dialog) and only a chosen one replaces the text.
-    $browseProperty = $Context.PSObject.Properties['BrowseFolder']
-    $browseFolder = if ($null -ne $browseProperty -and $browseProperty.Value -is [scriptblock]) {
-        $browseProperty.Value
-    } else {
-        {
-            param([string]$InitialDirectory, $Owner)
-            if ($null -ne ('Microsoft.Win32.OpenFolderDialog' -as [type])) {
-                $dialog = [Microsoft.Win32.OpenFolderDialog]::new()
-                $dialog.Title = 'Choose the default save folder'
-                if (-not [string]::IsNullOrWhiteSpace($InitialDirectory) -and
-                    (Test-Path -LiteralPath $InitialDirectory -PathType Container)) {
-                    $dialog.InitialDirectory = $InitialDirectory
-                }
-                if ($dialog.ShowDialog($Owner)) { [string]$dialog.FolderName }
-            } else {
-                $dialog = [System.Windows.Forms.FolderBrowserDialog]::new()
-                try {
-                    $dialog.Description = 'Choose the default save folder'
-                    if (-not [string]::IsNullOrWhiteSpace($InitialDirectory) -and
-                        (Test-Path -LiteralPath $InitialDirectory -PathType Container)) {
-                        $dialog.SelectedPath = $InitialDirectory
-                    }
-                    if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
-                        [string]$dialog.SelectedPath
-                    }
-                } finally { $dialog.Dispose() }
-            }
+    $browseFolder = Get-SnipContextService -Context $Context -Name BrowseFolder -Default {
+        param([string]$InitialDirectory, $Owner)
+        $dialog = [Microsoft.Win32.OpenFolderDialog]::new()
+        $dialog.Title = 'Choose the default save folder'
+        if (-not [string]::IsNullOrWhiteSpace($InitialDirectory) -and
+            (Test-Path -LiteralPath $InitialDirectory -PathType Container)) {
+            $dialog.InitialDirectory = $InitialDirectory
         }
+        if ($dialog.ShowDialog($Owner)) { [string]$dialog.FolderName }
     }
     $browseClickHandler = [System.Windows.RoutedEventHandler]{
         param($sender,$eventArgs)
@@ -16902,7 +16953,6 @@ function Show-SettingsWindow {
             & $setFeedback 'The folder picker could not be opened. Type the folder path instead.' Error
         }
     }.GetNewClosure()
-    $window.Add_SourceInitialized($surfaceReadyHandler)
     $shortcutRecorder.Add_PreviewKeyDown($recorderKeyHandler)
     # The recorder only listens while it holds keyboard focus, so the "Press a
     # key" prompt is shown for exactly that long.
@@ -16911,14 +16961,12 @@ function Show-SettingsWindow {
         $recorderHint.Visibility = if ($sender.IsKeyboardFocused) { 'Visible' } else { 'Collapsed' }
     }.GetNewClosure()
     $shortcutRecorder.Add_IsKeyboardFocusedChanged($recorderFocusHandler)
-    $window.Add_KeyDown($windowKeyHandler)
-    $cancelButton.Add_Click($closeClickHandler)
     $saveButton.Add_Click($saveClickHandler)
     $browseButton.Add_Click($browseClickHandler)
 
     $kit = [pscustomobject]@{
         Window = $window
-        Lifecycle = $lifecycle
+        Lifecycle = $utility.Lifecycle
         ShortcutRecorder = $shortcutRecorder
         KeycapPanel = $keycapPanel
         BrowseButton = $browseButton
@@ -16935,44 +16983,15 @@ function Show-SettingsWindow {
         RecordKey = $recordKey
         RecorderState = $recorderState
         SaveChanges = $saveChanges
-        Close = $closeSurface
+        Close = $utility.Surface.Close
     }
 
-    try {
-        if ($TestAction) {
-            $window.WindowStartupLocation = 'Manual'
-            $window.Left = -10000
-            $window.Top = -10000
-            $window.ShowActivated = $false
-            $window.Show()
-            $window.UpdateLayout()
-            & $TestAction $kit | Out-Null
-            if ($window.IsVisible) { $window.Close() }
-        } else {
-            $window.ShowDialog() | Out-Null
-        }
-    } catch {
-        $surfaceState.Result = 'Failed'
-        throw
-    } finally {
-        try {
-            if ($window.IsVisible) { $window.Close() }
-            $window.Remove_SourceInitialized($surfaceReadyHandler)
-            $shortcutRecorder.Remove_PreviewKeyDown($recorderKeyHandler)
-            $shortcutRecorder.Remove_IsKeyboardFocusedChanged($recorderFocusHandler)
-            $window.Remove_KeyDown($windowKeyHandler)
-            $cancelButton.Remove_Click($closeClickHandler)
-            $saveButton.Remove_Click($saveClickHandler)
-            $browseButton.Remove_Click($browseClickHandler)
-        } finally {
-            $surfaceClosedProperty = $Context.PSObject.Properties['OnSurfaceClosed']
-            if ($null -ne $surfaceClosedProperty -and
-                $surfaceClosedProperty.Value -is [scriptblock]) {
-                & $surfaceClosedProperty.Value $surfaceState.Result $surface | Out-Null
-            }
-        }
+    Show-SnipUtilityWindow -Utility $utility -Kit $kit -TestAction $TestAction -Detach {
+        $shortcutRecorder.Remove_PreviewKeyDown($recorderKeyHandler)
+        $shortcutRecorder.Remove_IsKeyboardFocusedChanged($recorderFocusHandler)
+        $saveButton.Remove_Click($saveClickHandler)
+        $browseButton.Remove_Click($browseClickHandler)
     }
-    $surfaceState.Result
 }
 
 function Show-AboutWindow {
@@ -16983,26 +17002,22 @@ function Show-AboutWindow {
     )
 
     if ($null -eq $Context) { $Context = [pscustomobject]@{} }
-    $appVersionProperty = $Context.PSObject.Properties['AppVersion']
-    $repositoryProperty = $Context.PSObject.Properties['Repository']
-    $licenseProperty = $Context.PSObject.Properties['License']
+    # A context value, or -Default when the context has none worth showing.
+    $readText = {
+        param([string]$Name, [string]$Default)
+        $property = $Context.PSObject.Properties[$Name]
+        if ($null -ne $property -and -not [string]::IsNullOrWhiteSpace([string]$property.Value)) {
+            [string]$property.Value
+        } else { $Default }
+    }
     $hotkeyProperty = $Context.PSObject.Properties['RegisteredHotkey']
     $activeBinding = if ($null -ne $hotkeyProperty) { $hotkeyProperty.Value } else { $null }
     $metadata = [pscustomobject][ordered]@{
-        Version = if ($null -ne $appVersionProperty -and
-            -not [string]::IsNullOrWhiteSpace([string]$appVersionProperty.Value)) {
-            [string]$appVersionProperty.Value
-        } else { $script:SnipITAppVersion }
+        Version = & $readText AppVersion $script:SnipITAppVersion
         PowerShell = $PSVersionTable.PSVersion.ToString()
         DotNet = [Environment]::Version.ToString()
-        Repository = if ($null -ne $repositoryProperty -and
-            -not [string]::IsNullOrWhiteSpace([string]$repositoryProperty.Value)) {
-            [string]$repositoryProperty.Value
-        } else { 'https://github.com/RandomCodeSpace/snipIT' }
-        License = if ($null -ne $licenseProperty -and
-            -not [string]::IsNullOrWhiteSpace([string]$licenseProperty.Value)) {
-            [string]$licenseProperty.Value
-        } else { 'MIT License' }
+        Repository = & $readText Repository 'https://github.com/RandomCodeSpace/snipIT'
+        License = & $readText License 'MIT License'
         ActiveShortcut = if ($null -eq $activeBinding) {
             'Unavailable'
         } else {
@@ -17011,11 +17026,8 @@ function Show-AboutWindow {
         }
     }
 
-    [xml]$xaml = [xml](Get-SnipXamlText -Name 'AboutWindow')
-    $reader = [System.Xml.XmlNodeReader]::new($xaml)
-    try { $window = [System.Windows.Markup.XamlReader]::Load($reader) }
-    finally { $reader.Dispose() }
-    [void](Initialize-SnipWindowTheme -Window $window -Surface Panel)
+    $utility = New-SnipUtilityWindow -Name AboutWindow -Context $Context -CloseButtonName CloseBtn
+    $window = $utility.Window
 
     # The embedded logo, decoded straight from its PNG bytes; if it cannot be
     # decoded the title still reads without it.
@@ -17064,91 +17076,16 @@ function Show-AboutWindow {
         $eventArgs.Handled = $true
     }
     $repositoryLink.Add_RequestNavigate($navigateHandler)
-    $closeButton = $window.FindName('CloseBtn')
-
-    $lifecycleParameters = @{ Window = $window }
-    $registerWindowProperty = $Context.PSObject.Properties['RegisterWindow']
-    $unregisterWindowProperty = $Context.PSObject.Properties['UnregisterWindow']
-    if ($null -ne $registerWindowProperty -and $registerWindowProperty.Value -is [scriptblock]) {
-        $lifecycleParameters.Register = $registerWindowProperty.Value
-    }
-    if ($null -ne $unregisterWindowProperty -and $unregisterWindowProperty.Value -is [scriptblock]) {
-        $lifecycleParameters.Unregister = $unregisterWindowProperty.Value
-    }
-    $lifecycle = Connect-SnipWindowLifecycle @lifecycleParameters
-    $surfaceState = [pscustomobject]@{ Result = 'UserCancelled'; Published = $false }
-    $surface = [pscustomobject]@{ Window = $window; RequestedResult = 'UserCancelled'; Close = $null }
-    $closeSurface = {
-        param([string]$Result = 'Preempted')
-        $surfaceState.Result = $Result
-        $surface.RequestedResult = $Result
-        if ($window.IsVisible) { $window.Close() }
-    }.GetNewClosure()
-    $surface.Close = $closeSurface
-    $surfaceReadyProperty = $Context.PSObject.Properties['OnSurfaceReady']
-    $surfaceReadyHandler = [EventHandler]{
-        param($sender,$eventArgs)
-        if (-not $surfaceState.Published -and $null -ne $surfaceReadyProperty -and
-            $surfaceReadyProperty.Value -is [scriptblock]) {
-            $surfaceState.Published = $true
-            & $surfaceReadyProperty.Value $surface | Out-Null
-        }
-    }.GetNewClosure()
-    $closeClickHandler = [System.Windows.RoutedEventHandler]{
-        param($sender,$eventArgs)
-        $surfaceState.Result = 'UserCancelled'
-        $window.Close()
-    }.GetNewClosure()
-    $keyHandler = [System.Windows.Input.KeyEventHandler]{
-        param($sender,$eventArgs)
-        if ($eventArgs.Key -eq [System.Windows.Input.Key]::Escape) {
-            $surfaceState.Result = 'UserCancelled'
-            $window.Close()
-            $eventArgs.Handled = $true
-        }
-    }.GetNewClosure()
-    $window.Add_SourceInitialized($surfaceReadyHandler)
-    $window.Add_KeyDown($keyHandler)
-    $closeButton.Add_Click($closeClickHandler)
 
     $kit = [pscustomobject]@{
         Window = $window
-        Lifecycle = $lifecycle
+        Lifecycle = $utility.Lifecycle
         Metadata = $metadata
-        Close = $closeSurface
+        Close = $utility.Surface.Close
     }
-    try {
-        if ($TestAction) {
-            $window.WindowStartupLocation = 'Manual'
-            $window.Left = -10000
-            $window.Top = -10000
-            $window.ShowActivated = $false
-            $window.Show()
-            $window.UpdateLayout()
-            & $TestAction $kit | Out-Null
-            if ($window.IsVisible) { $window.Close() }
-        } else {
-            $window.ShowDialog() | Out-Null
-        }
-    } catch {
-        $surfaceState.Result = 'Failed'
-        throw
-    } finally {
-        try {
-            if ($window.IsVisible) { $window.Close() }
-            $window.Remove_SourceInitialized($surfaceReadyHandler)
-            $window.Remove_KeyDown($keyHandler)
-            $repositoryLink.Remove_RequestNavigate($navigateHandler)
-            $closeButton.Remove_Click($closeClickHandler)
-        } finally {
-            $surfaceClosedProperty = $Context.PSObject.Properties['OnSurfaceClosed']
-            if ($null -ne $surfaceClosedProperty -and
-                $surfaceClosedProperty.Value -is [scriptblock]) {
-                & $surfaceClosedProperty.Value $surfaceState.Result $surface | Out-Null
-            }
-        }
+    Show-SnipUtilityWindow -Utility $utility -Kit $kit -TestAction $TestAction -Detach {
+        $repositoryLink.Remove_RequestNavigate($navigateHandler)
     }
-    $surfaceState.Result
 }
 
 function Clear-SnipWidgetWindow {
@@ -17177,53 +17114,31 @@ function Show-FloatingWidget {
         return $script:WidgetWindow
     }
 
-    $submitProperty = $Context.PSObject.Properties['SubmitRequest']
-    $settingsProperty = $Context.PSObject.Properties['OpenSettings']
-    if ($null -eq $submitProperty -or $submitProperty.Value -isnot [scriptblock]) {
+    $submitRequest = Get-SnipContextService -Context $Context -Name SubmitRequest
+    $openSettings = Get-SnipContextService -Context $Context -Name OpenSettings
+    if ($null -eq $submitRequest) {
         throw [ArgumentException]::new('The widget requires a SubmitRequest service.', 'Context')
     }
-    if ($null -eq $settingsProperty -or $settingsProperty.Value -isnot [scriptblock]) {
+    if ($null -eq $openSettings) {
         throw [ArgumentException]::new('The widget requires an OpenSettings service.', 'Context')
     }
-    $submitRequest = $submitProperty.Value
-    $openSettings = $settingsProperty.Value
-    $topologyProviderProperty = $Context.PSObject.Properties['GetDisplayTopology']
-    $topologyProvider = if ($null -ne $topologyProviderProperty -and
-        $topologyProviderProperty.Value -is [scriptblock]) {
-        $topologyProviderProperty.Value
-    } else {
-        { Get-SnipDisplayTopology }
+    $topologyProvider = Get-SnipContextService -Context $Context -Name GetDisplayTopology -Default {
+        Get-SnipDisplayTopology
     }
-    $pointerProviderProperty = $Context.PSObject.Properties['GetPointerPhysicalPosition']
-    $pointerProvider = if ($null -ne $pointerProviderProperty -and
-        $pointerProviderProperty.Value -is [scriptblock]) {
-        $pointerProviderProperty.Value
-    } else {
-        {
-            $position = [System.Windows.Forms.Control]::MousePosition
-            [pscustomobject]@{ X=[int]$position.X; Y=[int]$position.Y }
-        }
+    $pointerProvider = Get-SnipContextService -Context $Context -Name GetPointerPhysicalPosition -Default {
+        $position = [System.Windows.Forms.Control]::MousePosition
+        [pscustomobject]@{ X=[int]$position.X; Y=[int]$position.Y }
     }
-    $setWidgetPositionProperty = $Context.PSObject.Properties['SetWidgetPosition']
-    $setWidgetPosition = if ($null -ne $setWidgetPositionProperty -and
-        $setWidgetPositionProperty.Value -is [scriptblock]) {
-        $setWidgetPositionProperty.Value
-    } else {
-        {
-            param($hwnd,$bounds)
-            [Native]::SetWindowPos(
-                $hwnd, [IntPtr]::Zero,
-                [int]$bounds.X, [int]$bounds.Y,
-                [int]$bounds.Width, [int]$bounds.Height,
-                [Native]::SWP_NOZORDER -bor [Native]::SWP_NOACTIVATE)
-        }
+    $setWidgetPosition = Get-SnipContextService -Context $Context -Name SetWidgetPosition -Default {
+        param($hwnd,$bounds)
+        [Native]::SetWindowPos(
+            $hwnd, [IntPtr]::Zero,
+            [int]$bounds.X, [int]$bounds.Y,
+            [int]$bounds.Width, [int]$bounds.Height,
+            [Native]::SWP_NOZORDER -bor [Native]::SWP_NOACTIVATE)
     }
 
-    [xml]$xaml = [xml](Get-SnipXamlText -Name 'FloatingWidget')
-    $reader = [System.Xml.XmlNodeReader]::new($xaml)
-    try { $window = [System.Windows.Markup.XamlReader]::Load($reader) }
-    finally { $reader.Dispose() }
-    [void](Initialize-SnipWindowTheme -Window $window)
+    $window = New-SnipXamlWindow -Name FloatingWidget
 
     Initialize-SnipCaptureNative
     $widgetState = [pscustomobject]@{
@@ -17405,16 +17320,8 @@ function Show-FloatingWidget {
         $timerTickHandler.Invoke($timer, [EventArgs]::Empty)
     }.GetNewClosure()
 
-    $lifecycleParameters = @{ Window = $window }
-    $registerWindowProperty = $Context.PSObject.Properties['RegisterWindow']
-    $unregisterWindowProperty = $Context.PSObject.Properties['UnregisterWindow']
-    if ($null -ne $registerWindowProperty -and $registerWindowProperty.Value -is [scriptblock]) {
-        $lifecycleParameters.Register = $registerWindowProperty.Value
-    }
-    if ($null -ne $unregisterWindowProperty -and $unregisterWindowProperty.Value -is [scriptblock]) {
-        $lifecycleParameters.Unregister = $unregisterWindowProperty.Value
-    }
-    $lifecycle = Connect-SnipWindowLifecycle @lifecycleParameters
+    $lifecycle = Connect-SnipWindowLifecycle -Window $window -Context $Context
+    $setWidgetVisible = Get-SnipContextService -Context $Context -Name SetWidgetVisible
     $closedHandler = [EventHandler]{
         param($sender,$eventArgs)
         if ($widgetState.Closed) { return }
@@ -17435,10 +17342,9 @@ function Show-FloatingWidget {
         # already off, or a test harness finishing).
         if (-not $widgetState.SuppressVisibilitySync -and -not (Test-SnipShuttingDown) -and
             [bool]$Context.Settings.WidgetVisible) {
-            $setVisibleProperty = $Context.PSObject.Properties['SetWidgetVisible']
             try {
-                if ($null -ne $setVisibleProperty -and $setVisibleProperty.Value -is [scriptblock]) {
-                    & $setVisibleProperty.Value $false | Out-Null
+                if ($null -ne $setWidgetVisible) {
+                    & $setWidgetVisible $false | Out-Null
                 } else {
                     $Context.Settings.WidgetVisible = $false
                 }
@@ -17716,33 +17622,21 @@ function New-SnipDisplayMenuItem {
     $item
 }
 
-# A ProfessionalColorTable that answers every menu colour from the palette
-# above. The C# lives in the Native code region (SnipTrayPaintingSource).
-function New-SnipTrayColorTable {
-    [CmdletBinding()]
-    param($Palette = (Get-SnipTrayMenuPalette))
-
-    $toColor = {
-        param([string]$Hex)
-        $channels = Get-SnipColorChannels -Color $Hex
-        [System.Drawing.Color]::FromArgb(255, $channels.R, $channels.G, $channels.B)
-    }
-    New-Object SnipTrayColorTable (& $toColor $Palette.Surface), (& $toColor $Palette.Hover),
-        (& $toColor $Palette.HoverBorder), (& $toColor $Palette.Edge),
-        (& $toColor $Palette.Separator), (& $toColor $Palette.Check)
-}
-
-# The renderer that paints with the table above.
+# The tray menu's renderer, painting with a ProfessionalColorTable that answers
+# every menu colour from the palette above. The C# lives in the Native code
+# region (SnipTrayPaintingSource).
 function New-SnipTrayRenderer {
     [CmdletBinding()]
     param($Palette = (Get-SnipTrayMenuPalette))
 
-    $table = New-SnipTrayColorTable -Palette $Palette
     $toColor = {
         param([string]$Hex)
         $channels = Get-SnipColorChannels -Color $Hex
         [System.Drawing.Color]::FromArgb(255, $channels.R, $channels.G, $channels.B)
     }
+    $table = New-Object SnipTrayColorTable (& $toColor $Palette.Surface), (& $toColor $Palette.Hover),
+        (& $toColor $Palette.HoverBorder), (& $toColor $Palette.Edge),
+        (& $toColor $Palette.Separator), (& $toColor $Palette.Check)
     New-Object SnipTrayRenderer $table, (& $toColor $Palette.Icon), (& $toColor $Palette.Shortcut),
         (& $toColor (Get-SnipDarkroomPalette).Accent)
 }
