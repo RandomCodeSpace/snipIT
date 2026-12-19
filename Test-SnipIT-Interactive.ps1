@@ -2204,6 +2204,58 @@ $missing = @('SnipDpiBootstrap', 'ConsoleHider', 'Native', 'SnipForegroundTracke
     Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
 }
 
+Describe 'Blur kernel' {
+    # The definition BoxBlur must keep: a horizontal then a vertical pass, each
+    # writing the integer mean of the clamped window [i - radius, i + radius]
+    # of the previous pass, on blue, green and red only.
+    $referenceBlur = {
+        param([byte[]]$Buffer, [int]$Width, [int]$Height, [int]$Stride, [int]$Radius)
+        $passes = @(
+            @{ Count = $Width; Lines = $Height; At = { param($i, $line) ($line * $Stride) + ($i * 4) } },
+            @{ Count = $Height; Lines = $Width; At = { param($i, $line) ($i * $Stride) + ($line * 4) } })
+        foreach ($pass in $passes) {
+            $source = [byte[]]$Buffer.Clone()
+            for ($line = 0; $line -lt $pass.Lines; $line++) {
+                for ($i = 0; $i -lt $pass.Count; $i++) {
+                    $from = [math]::Max(0, $i - $Radius); $to = [math]::Min($pass.Count - 1, $i + $Radius)
+                    $sums = @(0, 0, 0)
+                    for ($k = $from; $k -le $to; $k++) {
+                        $offset = & $pass.At $k $line
+                        for ($channel = 0; $channel -lt 3; $channel++) { $sums[$channel] += $source[$offset + $channel] }
+                    }
+                    $write = & $pass.At $i $line
+                    for ($channel = 0; $channel -lt 3; $channel++) {
+                        $Buffer[$write + $channel] = [byte][math]::Floor($sums[$channel] / ($to - $from + 1))
+                    }
+                }
+            }
+        }
+    }
+
+    It 'matches the window-mean definition at every size, radius and edge' {
+        $random = [Random]::new(7)
+        foreach ($shape in @(@(1, 1), @(1, 6), @(6, 1), @(5, 4), @(9, 7))) {
+            foreach ($radius in 1, 2, 12) {
+                $width = $shape[0]; $height = $shape[1]; $stride = ($width * 4) + 4
+                $original = [byte[]]::new($stride * $height)
+                $random.NextBytes($original)
+                $expected = [byte[]]$original.Clone()
+                & $referenceBlur $expected $width $height $stride $radius
+                $actual = [byte[]]$original.Clone()
+                [SnipPixels]::BoxBlur($actual, $width, $height, $stride, $radius)
+                # Alpha and the stride padding are compared too: both stay as they were.
+                Should-Be ([Convert]::ToHexString($actual)) ([Convert]::ToHexString($expected))
+            }
+        }
+    }
+
+    It 'leaves the buffer alone for a zero radius' {
+        $buffer = [byte[]](1..32)
+        [SnipPixels]::BoxBlur($buffer, 2, 4, 8, 0)
+        Should-Be ([Convert]::ToHexString($buffer)) ([Convert]::ToHexString([byte[]](1..32)))
+    }
+}
+
 Describe 'Diagnostics log routing under SNIPIT_TEST_MODE' {
     It 'defaults to a temp log instead of the installed app log' {
         $testLog = Join-Path ([IO.Path]::GetTempPath()) 'snipit-test-logs\snipit.log'

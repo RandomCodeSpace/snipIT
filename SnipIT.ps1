@@ -297,9 +297,12 @@ $script:SnipPixelKernelsSource = @'
 using System;
 
 public static class SnipPixels {
-    // Separable box blur. Two passes over a summed row/column window give an
-    // O(pixels) approximation of a gaussian that is visually indistinguishable
-    // from WPF's BlurEffect at the radii the editor offers.
+    // Separable box blur. Two passes over a clamped window give an O(pixels)
+    // approximation of a gaussian that is visually indistinguishable from WPF's
+    // BlurEffect at the radii the editor offers. Each pass keeps running sums
+    // and slides the window one sample at a time instead of re-adding it, and
+    // the vertical pass walks rows, not columns, so it reads memory in order.
+    // The output is byte-for-byte what summing every window afresh produced.
     public static void BoxBlur(byte[] buffer, int width, int height, int stride, int radius) {
         if (buffer == null || width <= 0 || height <= 0 || radius <= 0) { return; }
         byte[] scratch = new byte[buffer.Length];
@@ -311,47 +314,79 @@ public static class SnipPixels {
 
     private static void BlurHorizontal(byte[] source, byte[] target,
         int width, int height, int stride, int radius) {
+        int last = width - 1;
         for (int y = 0; y < height; y++) {
             int row = y * stride;
+            // The window for x = 0 is [0, min(radius, last)].
+            int blue = 0, green = 0, red = 0;
+            int seed = radius < last ? radius : last;
+            for (int sample = 0; sample <= seed; sample++) {
+                int offset = row + (sample * 4);
+                blue += source[offset];
+                green += source[offset + 1];
+                red += source[offset + 2];
+            }
             for (int x = 0; x < width; x++) {
                 int from = x - radius; if (from < 0) { from = 0; }
-                int to = x + radius; if (to > width - 1) { to = width - 1; }
-                int blue = 0, green = 0, red = 0, count = 0;
-                for (int sample = from; sample <= to; sample++) {
-                    int offset = row + (sample * 4);
-                    blue += source[offset];
-                    green += source[offset + 1];
-                    red += source[offset + 2];
-                    count++;
-                }
+                int to = x + radius; if (to > last) { to = last; }
+                int count = to - from + 1;
                 int write = row + (x * 4);
                 target[write] = (byte)(blue / count);
                 target[write + 1] = (byte)(green / count);
                 target[write + 2] = (byte)(red / count);
+                // Slide to x + 1: drop x - radius, take in x + radius + 1.
+                int leaving = x - radius;
+                if (leaving >= 0) {
+                    int offset = row + (leaving * 4);
+                    blue -= source[offset];
+                    green -= source[offset + 1];
+                    red -= source[offset + 2];
+                }
+                int entering = x + radius + 1;
+                if (entering <= last) {
+                    int offset = row + (entering * 4);
+                    blue += source[offset];
+                    green += source[offset + 1];
+                    red += source[offset + 2];
+                }
             }
         }
     }
 
     private static void BlurVertical(byte[] source, byte[] target,
         int width, int height, int stride, int radius) {
-        for (int x = 0; x < width; x++) {
-            int column = x * 4;
-            for (int y = 0; y < height; y++) {
-                int from = y - radius; if (from < 0) { from = 0; }
-                int to = y + radius; if (to > height - 1) { to = height - 1; }
-                int blue = 0, green = 0, red = 0, count = 0;
-                for (int sample = from; sample <= to; sample++) {
-                    int offset = (sample * stride) + column;
-                    blue += source[offset];
-                    green += source[offset + 1];
-                    red += source[offset + 2];
-                    count++;
-                }
-                int write = (y * stride) + column;
-                target[write] = (byte)(blue / count);
-                target[write + 1] = (byte)(green / count);
-                target[write + 2] = (byte)(red / count);
+        int last = height - 1;
+        // One running sum per column, all advanced together a row at a time.
+        int[] blue = new int[width], green = new int[width], red = new int[width];
+        int seed = radius < last ? radius : last;
+        for (int sample = 0; sample <= seed; sample++) {
+            AddRow(source, sample * stride, width, blue, green, red, 1);
+        }
+        for (int y = 0; y < height; y++) {
+            int from = y - radius; if (from < 0) { from = 0; }
+            int to = y + radius; if (to > last) { to = last; }
+            int count = to - from + 1;
+            int row = y * stride;
+            for (int x = 0; x < width; x++) {
+                int write = row + (x * 4);
+                target[write] = (byte)(blue[x] / count);
+                target[write + 1] = (byte)(green[x] / count);
+                target[write + 2] = (byte)(red[x] / count);
             }
+            int leaving = y - radius;
+            if (leaving >= 0) { AddRow(source, leaving * stride, width, blue, green, red, -1); }
+            int entering = y + radius + 1;
+            if (entering <= last) { AddRow(source, entering * stride, width, blue, green, red, 1); }
+        }
+    }
+
+    private static void AddRow(byte[] source, int row, int width,
+        int[] blue, int[] green, int[] red, int sign) {
+        for (int x = 0; x < width; x++) {
+            int offset = row + (x * 4);
+            blue[x] += sign * source[offset];
+            green[x] += sign * source[offset + 1];
+            red[x] += sign * source[offset + 2];
         }
     }
 
