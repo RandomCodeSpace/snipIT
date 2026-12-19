@@ -400,6 +400,17 @@ It 'copies display topology and emits placement policy' {
     Should-Be $topology[0].Bounds.X -100
     Should-Be $result.Effects[0].Name 'ApplyPlacement'
 }
+It 'copies state on write and shares untouched nested values' {
+    $captureBounds = [ordered]@{ X=10; Y=20 }
+    $topology = @([pscustomobject]@{ Id='display-1'; Bounds=[ordered]@{ X=0; Y=0 } })
+    $state = New-SnipPresentationState -CaptureBounds $captureBounds -DisplayTopology $topology
+    $result = Invoke-SnipPresentationIntent -State $state `
+        -Intent ([pscustomobject]@{ Type='SetStatus'; Kind='Busy'; Text='Saving' })
+    Should-BeFalse ([object]::ReferenceEquals($result.State, $state))
+    Should-Be $state.StatusKind 'Idle'
+    Should-BeTrue ([object]::ReferenceEquals($result.State.CaptureBounds, $state.CaptureBounds))
+    Should-BeTrue ([object]::ReferenceEquals($result.State.DisplayTopology, $state.DisplayTopology))
+}
 It 'rejects unknown intent types with the contract message' {
     $message = try {
         Invoke-SnipPresentationIntent -State (New-SnipPresentationState) `

@@ -6527,7 +6527,14 @@ function Invoke-SnipPresentationIntent {
         [Parameter(Mandatory)]$Intent
     )
 
-    $nextState = Copy-SnipSemanticValue -Value $State
+    # Copy-on-write: intents replace top-level fields only and never write into
+    # CaptureBounds or DisplayTopology, so the next state shares those nested
+    # values with the previous one instead of deep-copying them per intent.
+    $nextState = if ($State -is [System.Management.Automation.PSCustomObject]) {
+        $State.PSObject.Copy()
+    } else {
+        Copy-SnipSemanticValue -Value $State
+    }
     $effects = [Collections.Generic.List[object]]::new()
     $type = [string]$Intent.Type
     switch ($type) {
