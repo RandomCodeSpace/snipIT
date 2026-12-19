@@ -27,7 +27,6 @@ Each release MUST list any non-trivial security fixes under a dedicated **Securi
 - The tray icon and the capture shortcut are ready before the tray menu is built; the menu follows a moment later, and a right-click that arrives first builds it on the spot. The Display submenu now looks up your monitors when you open it rather than at every start.
 - A normal start no longer redraws the app icon or reopens the Desktop and Startup shortcuts to check them: small stamp files in `%LOCALAPPDATA%\SnipIT` (`SnipIT.ico.source`, `shortcut-*.stamp`) remember what was last written, and the full check runs again only when the icon artwork changes or a shortcut file is modified.
 - Started without `-Sta` (for example `pwsh -Mta -File SnipIT.ps1`), snipIT now restarts itself in the required mode before doing any other work, which saves most of a second, and the restart also works when the script's path contains spaces.
-
 - **Faster capture start.** The display layout is worked out once and reused until a monitor, its resolution, scaling or taskbar changes, instead of being rebuilt twice for every capture; monitor names for the tray's Display menu are never looked up while a capture is starting.
 - **Less memory and time per capture.** The captured screen is handed to the overlay and editor with one copy instead of three, and the extra copies are no longer left for the garbage collector.
 - **Captures start sooner while the widget or editor is open.** Hiding snipIT's own windows before the screen is grabbed now waits for one screen refresh instead of a fixed 80 ms.
