@@ -31,34 +31,6 @@ function Should-Be { param($Actual, $Expected)
 function Should-BeTrue  { param($Value) if (-not $Value) { throw 'Expected $true' } }
 function Should-BeFalse { param($Value) if ($Value)      { throw 'Expected $false' } }
 
-Describe 'Portable stock toolbar presentation'
-It 'projects one stable implemented-tool order at 1200 by 700' {
-    $state = New-SnipPresentationState -ActiveTool Select `
-        -RecentTools @('Highlight','ArrowLine') -ViewportWidth 1200 -ViewportHeight 760
-    $view = Get-SnipToolbarPresentation -State $state
-    Should-Be $view.Mode 'Native'
-    Should-Be ($view.Order -join ',') 'Select,Highlight,RectangleEllipse,ArrowLine,Text,Pen,Steps,BlurPixelate,Crop,Undo,Redo'
-    Should-Be $view.CheckedTool 'Select'
-    Should-BeFalse $view.MoreActive
-}
-It 'keeps the same implemented tools at 900 by 600' {
-    $state = New-SnipPresentationState -ActiveTool RectangleEllipse `
-        -RecentTools @('RectangleEllipse','Highlight') -ViewportWidth 900 -ViewportHeight 700
-    $view = Get-SnipToolbarPresentation -State $state
-    Should-Be $view.Mode 'Native'
-    Should-Be ($view.Order -join ',') 'Select,Highlight,RectangleEllipse,ArrowLine,Text,Pen,Steps,BlurPixelate,Crop,Undo,Redo'
-    Should-BeFalse $view.MoreActive
-}
-It 'keeps the same implemented tools at 760 by 540 without custom More state' {
-    $state = New-SnipPresentationState -ActiveTool ArrowLine `
-        -RecentTools @('ArrowLine','Highlight') -ViewportWidth 700 -ViewportHeight 700
-    $view = Get-SnipToolbarPresentation -State $state
-    Should-Be $view.Mode 'Native'
-    Should-Be ($view.Order -join ',') 'Select,Highlight,RectangleEllipse,ArrowLine,Text,Pen,Steps,BlurPixelate,Crop,Undo,Redo'
-    Should-BeFalse $view.MoreActive
-    Should-Be $view.MoreTool $null
-}
-
 Describe 'Portable status presentation'
 It 'drops the idle line in a narrow window instead of a stand-in glyph' {
     $state = New-SnipPresentationState -ViewportWidth 700 -ViewportHeight 700
@@ -102,7 +74,7 @@ It 'enables selection, crop, undo, and redo commands from plain state' {
     Should-Be (@($commands | Where-Object Name -eq Redo)[0].Enabled) $false
 }
 It 'maps a real key decision to a semantic command intent' {
-    $intent = Resolve-SnipPresentationKeyIntent -State (New-SnipPresentationState) `
+    $intent = Resolve-SnipPresentationKeyIntent `
         -FocusedRole Canvas -EditorState @{ PopupOpen=$false; EditingText=$false; EditingProperty=$false; Draft=$null; SelectionId=$null; ActiveTool='Select' } `
         -Key C -Modifiers @('Ctrl','Shift')
     Should-Be $intent.Type 'InvokeCommand'
@@ -110,18 +82,18 @@ It 'maps a real key decision to a semantic command intent' {
 }
 It 'canonicalizes platform commands and preserves router-local commands' {
     $editor = @{ PopupOpen=$false; EditingText=$false; EditingProperty=$false; Draft=$null; SelectionId=$null; ActiveTool='Select' }
-    $newIntent = Resolve-SnipPresentationKeyIntent -State (New-SnipPresentationState) `
+    $newIntent = Resolve-SnipPresentationKeyIntent `
         -FocusedRole Canvas -EditorState $editor -Key N -Modifiers @('Ctrl')
     Should-Be $newIntent.Type 'InvokeCommand'
     Should-Be $newIntent.Command 'NewSnip'
     Should-Be $newIntent.SourceCommand 'NewSmartCapture'
-    $closeIntent = Resolve-SnipPresentationKeyIntent -State (New-SnipPresentationState) `
+    $closeIntent = Resolve-SnipPresentationKeyIntent `
         -FocusedRole Canvas -EditorState $editor -Key Escape -Modifiers @()
     Should-Be $closeIntent.Type 'InvokeCommand'
     Should-Be $closeIntent.Command 'Close'
     Should-Be $closeIntent.SourceCommand 'ClosePreview'
     $localEditor = $editor.Clone(); $localEditor.Draft = [pscustomobject]@{ Kind='Rectangle' }
-    $localIntent = Resolve-SnipPresentationKeyIntent -State (New-SnipPresentationState) `
+    $localIntent = Resolve-SnipPresentationKeyIntent `
         -FocusedRole Canvas -EditorState $localEditor -Key Escape -Modifiers @()
     Should-Be $localIntent.Type 'RouteCommand'
     Should-Be $localIntent.Command 'CancelDraft'
@@ -365,16 +337,13 @@ It 'copies nested state inputs instead of mutating caller values' {
     Should-Be $captureBounds.Size.Width 30
     Should-Be $topology[0].Bounds.X 0
 }
-It 'activates a tool on a copy and keeps two deduplicated recent tools' {
-    $state = New-SnipPresentationState -ActiveTool Highlight `
-        -RecentTools @('Highlight','ArrowLine')
+It 'activates a tool on a copy' {
+    $state = New-SnipPresentationState -ActiveTool Highlight
     $result = Invoke-SnipPresentationIntent -State $state `
         -Intent ([pscustomobject]@{ Type='ActivateTool'; Tool='RectangleEllipse' })
     Should-Be $state.ActiveTool 'Highlight'
-    Should-Be ($state.RecentTools -join ',') 'Highlight,ArrowLine'
     Should-Be $result.State.ActiveTool 'RectangleEllipse'
-    Should-Be ($result.State.RecentTools -join ',') 'RectangleEllipse,Highlight'
-    Should-Be ($result.Effects.Name -join ',') 'CancelDraft,RefreshActiveChrome,RefreshPropertyIsland,RefreshResponsiveChrome'
+    Should-Be ($result.Effects.Name -join ',') 'CancelDraft,RefreshActiveChrome,RefreshPropertyIsland'
 }
 It 'does not cancel a draft when the active tool is unchanged' {
     $state = New-SnipPresentationState -ActiveTool Highlight
@@ -389,7 +358,7 @@ It 'resizes the viewport and emits presentation-only effects' {
     Should-Be $state.ViewportWidth 1200
     Should-Be $result.State.ViewportWidth 800
     Should-Be $result.State.ViewportHeight 500
-    Should-Be ($result.Effects.Name -join ',') 'RefreshResponsiveChrome,RefreshStatus'
+    Should-Be ($result.Effects.Name -join ',') 'RefreshStatus'
 }
 It 'sets and clears status on copied state' {
     $state = New-SnipPresentationState

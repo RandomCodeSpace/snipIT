@@ -1021,7 +1021,7 @@ Describe 'Fluent theme foundation' {
             ActiveShortcut = 'Ctrl+Shift+Q'
         }
         Should-BeTrue (Enable-SnipWinFormsColorMode)
-        $menu = New-SnipTrayMenu -Context $context -ThemeMode Dark
+        $menu = New-SnipTrayMenu -Context $context
         try {
             # A ToolStripProfessionalRenderer subclass fed the Darkroom table:
             # the stock dark table's Windows-blue hover and border are gone.
@@ -1056,7 +1056,7 @@ Describe 'Fluent theme foundation' {
             ActiveShortcut = 'Ctrl+Alt+Shift+Q'
         }
         Should-BeTrue (Enable-SnipWinFormsColorMode)
-        $menu = New-SnipTrayMenu -Context $context -ThemeMode Dark
+        $menu = New-SnipTrayMenu -Context $context
         $bitmap = $null
         try {
             Should-Be $menu.Renderer.GetType().FullName 'SnipTrayRenderer'
@@ -1310,21 +1310,6 @@ Describe 'Fluent theme foundation' {
         Should-BeTrue ($observed.Title -like 'SnipIT Preview*')
         Should-BeFalse ($observed.Style -eq 'None')
         Should-Be $observed.Retired ''
-    }
-    It 'keeps the retired custom More popup inert in the stock preview' {
-        $stockBitmap = [System.Drawing.Bitmap]::new(24, 24)
-        $stockShell = $null
-        try {
-            $stockContext = New-SnipPreviewContext -Bitmap $stockBitmap `
-                -SetWindowPosition { param($hwnd,$bounds) $true }
-            $stockShell = New-SnipPreviewWindow -Context $stockContext
-            Should-Be $stockContext.Shell.MoreButton.Visibility `
-                ([System.Windows.Visibility]::Collapsed)
-            Should-Be $stockContext.Shell.MoreMenu.IsOpen $false
-        } finally {
-            if ($null -ne $stockShell) { $stockShell.Window.Close() }
-            $stockBitmap.Dispose()
-        }
     }
 }
 
@@ -1807,7 +1792,9 @@ Describe 'Application icon (.ico container)' {
     }
 
     It 'ConvertTo-SnipIcoBytes honours a custom size list' {
-        $master = Get-SnipITLogoBitmap
+        $source = Get-SnipITLogoSource
+        if ($null -ne $source.Small) { $source.Small.Dispose() }
+        $master = $source.Master
         try {
             Should-Be $master.Width 256
             Should-Be $master.Height 256
@@ -5690,7 +5677,7 @@ Describe 'Stock tray menu presentation' {
             OpenAbout = { }
             Exit = { }
         }
-        $menu = New-SnipTrayMenu -Context $context -ThemeMode Light
+        $menu = New-SnipTrayMenu -Context $context
         try {
             Should-BeTrue ($menu -is [System.Windows.Forms.ContextMenuStrip])
             # The tray is the one surface WPF's Fluent theme cannot reach, so it
@@ -5701,7 +5688,6 @@ Describe 'Stock tray menu presentation' {
             Should-Be ($menu.Tag.PSObject.Properties['Palette']) $null
             Should-Be ($menu.Tag.PSObject.Properties['CheckPalette']) $null
             Should-Be ($menu.Tag.PSObject.Properties['RenderHandlers']) $null
-            Should-Be $menu.Tag.ThemeMode 'Light'
             Should-Be ($menu.Tag.PrimaryOrder -join ',') 'Smart,Full,Window,Display,Settings,About,Exit'
             Should-Be ($menu.Tag.Order -join ',') 'Smart,Full,Window,Display,Separator1,Delay,Settings,Widget,OpenFolder,Separator2,About,Uninstall,Exit'
         } finally {
@@ -5709,49 +5695,32 @@ Describe 'Stock tray menu presentation' {
         }
     }
 
-    It 'records the theme mode on the menu without recolouring it' {
+    It 'paints the menu and every drop-down from the Darkroom palette' {
         $settings = Get-SnipDefaultSettings
         $settings.WidgetVisible = $true
-        $newContext = {
-            [pscustomobject]@{
-                Settings = $settings
-                ActiveShortcut = 'Ctrl+Alt+Shift+Q'
-                SubmitRequest = { param($mode,$delay) }
-                OpenSettings = { }
-                OpenAbout = { }
-                Exit = { }
-            }
-        }.GetNewClosure()
+        $context = [pscustomobject]@{
+            Settings = $settings
+            ActiveShortcut = 'Ctrl+Alt+Shift+Q'
+            SubmitRequest = { param($mode,$delay) }
+            OpenSettings = { }
+            OpenAbout = { }
+            Exit = { }
+        }
 
-        # One fixed theme: the menu takes the Darkroom panel and ink
-        # from the palette whatever mode name is passed.
+        # One fixed theme: the menu takes the Darkroom panel and ink.
         $palette = Get-SnipTrayMenuPalette
         $hex = { param($c) '#{0:X2}{1:X2}{2:X2}' -f $c.R, $c.G, $c.B }
-        $reference = [System.Windows.Forms.ContextMenuStrip]::new()
+        $menu = New-SnipTrayMenu -Context $context
         try {
-            foreach ($mode in @('Dark')) {
-                $menu = New-SnipTrayMenu -Context (& $newContext) -ThemeMode $mode
-                try {
-                    Should-Be $menu.Tag.ThemeMode $mode
-                    Should-Be (& $hex $menu.BackColor) $palette.Surface
-                    Should-Be (& $hex $menu.ForeColor) $palette.Text
-                    Should-BeTrue ($menu.Renderer -is `
-                        [System.Windows.Forms.ToolStripProfessionalRenderer])
-                    foreach ($lifecycle in $menu.Tag.DropDownLifecycles) {
-                        Should-Be $lifecycle.DropDown.BackColor.ToArgb() $menu.BackColor.ToArgb()
-                        Should-Be $lifecycle.DropDown.ForeColor.ToArgb() $menu.ForeColor.ToArgb()
-                    }
-                } finally { $menu.Dispose() }
+            Should-Be (& $hex $menu.BackColor) $palette.Surface
+            Should-Be (& $hex $menu.ForeColor) $palette.Text
+            Should-BeTrue ($menu.Renderer -is `
+                [System.Windows.Forms.ToolStripProfessionalRenderer])
+            foreach ($lifecycle in $menu.Tag.DropDownLifecycles) {
+                Should-Be $lifecycle.DropDown.BackColor.ToArgb() $menu.BackColor.ToArgb()
+                Should-Be $lifecycle.DropDown.ForeColor.ToArgb() $menu.ForeColor.ToArgb()
             }
-        } finally { $reference.Dispose() }
-
-        # No -ThemeMode: the default is the one fixed theme.
-        $defaulted = New-SnipTrayMenu -Context (& $newContext)
-        try {
-            Should-Be $defaulted.Tag.ThemeMode 'Dark'
-        } finally {
-            $defaulted.Dispose()
-        }
+        } finally { $menu.Dispose() }
     }
 
     It 'installs no custom render handler on the tray renderer' {
@@ -6189,9 +6158,7 @@ Describe 'Floating Studio popup policy edge cases' {
             Should-Be $close.ReadLocalValue(
                 [System.Windows.FrameworkElement]::StyleProperty) `
                 ([System.Windows.DependencyProperty]::UnsetValue)
-            Should-Be $context.Shell.MoreButton.Visibility `
-                ([System.Windows.Visibility]::Collapsed)
-            Should-BeFalse $context.Shell.MoreMenu.IsOpen
+            Should-Be ($shell.Window.FindName('MoreBtn')) $null
         } finally {
             if ($null -ne $shell) { $shell.Window.Close() }
             $bitmap.Dispose()
@@ -6436,7 +6403,10 @@ function New-SnipPreviewTestDrivers {
         $Kit.Scroller.ScrollToHorizontalOffset(0)
         $Kit.Scroller.ScrollToVerticalOffset(0)
         if ($Kit.State.Annotations.Count -gt 0) {
-            & $raiseClick ($Kit.Win.FindName('ClearBtn'))
+            & $Kit.Snapshot
+            $Kit.State.Annotations.Clear()
+            & $Kit.SetSelectedAnnotation $null | Out-Null
+            & $Kit.Render
         }
         & $activateTool 'Select'
         & $raiseCanvasClick ([System.Windows.Point]::new(1100,740))
@@ -6569,7 +6539,7 @@ Describe 'Floating Studio isolated popup fixtures' {
             param($kit,$drivers)
             try {
                 & $kit.SetResponsiveMode 1200 700
-                & $kit.SetPropertyIsland 'Select'
+                & $kit.Context.ApplyPropertyPresentation 'Select'
                 $baselineMenus = $kit.Context.TransientMenus.Count
                 $bindingCounts = @{}
                 foreach ($pass in 1..2) {
@@ -6582,9 +6552,8 @@ Describe 'Floating Studio isolated popup fixtures' {
                         [pscustomobject]@{ Width=1200; Height=700; Tool='Crop' },
                         [pscustomobject]@{ Width=1200; Height=700; Tool='Highlight' })) {
                         & $kit.SetResponsiveMode $case.Width $case.Height
-                        & $kit.SetPropertyIsland $case.Tool
+                        & $kit.Context.ApplyPropertyPresentation $case.Tool
                         Should-Be $kit.Context.TransientMenus.Count $baselineMenus
-                        Should-Be $kit.Context.PropertyMenuControl $null
                         $count = $kit.Context.PropertyBindings.Count
                         if ($pass -eq 1) {
                             $bindingCounts[$case.Tool] = $count
@@ -6596,7 +6565,7 @@ Describe 'Floating Studio isolated popup fixtures' {
                 }
             } finally {
                 & $kit.SetResponsiveMode 1200 700
-                & $kit.SetPropertyIsland 'Select'
+                & $kit.Context.ApplyPropertyPresentation 'Select'
             }
         }
     }
@@ -6714,7 +6683,7 @@ Describe 'Floating Studio isolated popup fixtures' {
 
             try {
                 & $clearCanvasContent
-                & $raiseMenuClick $kit.Context.Shell.ColorMenuItems.Cyan
+                & $kit.PickColor 'Cyan'
                 Should-Be $kit.State.ActiveColor 'Cyan'
                 & $drawRectangle ([System.Windows.Point]::new(40, 40)) `
                 ([System.Windows.Point]::new(160, 130))
@@ -6770,7 +6739,7 @@ Describe 'Floating Studio isolated popup fixtures' {
                 if ($null -ne $kit.Context.AnnotationMenuControl) {
                     try { & $kit.Context.AnnotationMenuControl.CloseOptions } catch {}
                 }
-                & $raiseMenuClick $kit.Context.Shell.ColorMenuItems.Yellow
+                & $kit.PickColor 'Yellow'
                 & $clearCanvasContent
             }
         }
@@ -7337,7 +7306,10 @@ $null = Show-PreviewWindow -Bitmap $bmp -TestAction {
         $kit.Scroller.ScrollToHorizontalOffset(0)
         $kit.Scroller.ScrollToVerticalOffset(0)
         if ($kit.State.Annotations.Count -gt 0) {
-            & $raiseClick ($kit.Win.FindName('ClearBtn'))
+            & $kit.Snapshot
+            $kit.State.Annotations.Clear()
+            & $kit.SetSelectedAnnotation $null | Out-Null
+            & $kit.Render
         }
         & $activateTool 'Select'
         & $raiseCanvasClick ([System.Windows.Point]::new(1100,740))
@@ -7365,43 +7337,6 @@ $null = Show-PreviewWindow -Bitmap $bmp -TestAction {
         ([System.Windows.Automation.Provider.IInvokeProvider]$provider).Invoke()
         [System.Windows.Threading.Dispatcher]::CurrentDispatcher.Invoke(
             [Action]{}, [System.Windows.Threading.DispatcherPriority]::Background)
-    }.GetNewClosure()
-
-    $assertFloatingStudioLayout = {
-        param(
-            [double]$Width,
-            [double]$Height,
-            [string]$ExpectedMode,
-            [string[]]$ExpectedTools
-        )
-
-        & $kit.SetResponsiveMode $Width $Height
-        Should-Be $kit.ResponsiveMode.Value $ExpectedMode
-        Should-Be (($kit.ToolOrder) -join ',') ($ExpectedTools -join ',')
-
-        $bounds = & $kit.GetIslandBounds $Width $Height
-        $islandNames = @('Brand','Actions','Property','ToolDock','Viewport','Status')
-        foreach ($name in $islandNames) {
-            Should-BeTrue $bounds.ContainsKey($name)
-            if ($name -ne 'Property' -or
-                $kit.PropertyIsland.Visibility -eq [System.Windows.Visibility]::Visible) {
-                Should-BeTrue ($bounds[$name].Width -gt 0)
-                Should-BeTrue ($bounds[$name].Height -gt 0)
-            }
-        }
-        for ($leftIndex = 0; $leftIndex -lt $islandNames.Count; $leftIndex++) {
-            for ($rightIndex = $leftIndex + 1; $rightIndex -lt $islandNames.Count; $rightIndex++) {
-                $left = $bounds[$islandNames[$leftIndex]]
-                $right = $bounds[$islandNames[$rightIndex]]
-                $intersection = [System.Windows.Rect]::Intersect($left, $right)
-                if (-not $intersection.IsEmpty -and
-                    $intersection.Width -gt 0 -and $intersection.Height -gt 0) {
-                    throw ("Floating Studio islands overlap at ${Width}x${Height}: " +
-                        "$($islandNames[$leftIndex]) $left and " +
-                        "$($islandNames[$rightIndex]) $right")
-                }
-            }
-        }
     }.GetNewClosure()
 
     Describe 'Native WPF preview layout' {
@@ -7516,12 +7451,8 @@ $null = Show-PreviewWindow -Bitmap $bmp -TestAction {
             # buttons, and the paired tools carry no chevrons any more.
             foreach ($name in @('LineToolBtn','EllipseToolBtn','PixelateToolBtn',
                     'RectangleSplit','ArrowSplit','BlurSplit','RectangleEllipseOptions',
-                    'ArrowLineOptions','BlurPixelateOptions')) {
+                    'ArrowLineOptions','BlurPixelateOptions','ColorToolBtn','MoreBtn')) {
                 Should-Be ($kit.Win.FindName($name)) $null
-            }
-            foreach ($name in @('ColorToolBtn','MoreBtn')) {
-                Should-Be $kit.Win.FindName($name).Visibility `
-                    ([System.Windows.Visibility]::Collapsed)
             }
         }
 
@@ -8306,7 +8237,6 @@ $null = Show-PreviewWindow -Bitmap $bmp -TestAction {
         }
 
         It 'keeps retained actions in direct native order with access keys' {
-            Should-Be (($kit.ActionOrder) -join ',') 'CopyAndClose,Save,Pin,Close'
             $actionBar = $kit.Win.FindName('PreviewActionToolBar')
             Should-Be (($actionBar.Items | ForEach-Object Name |
                 Where-Object { $_ }) -join ',') `
@@ -8346,7 +8276,7 @@ $null = Show-PreviewWindow -Bitmap $bmp -TestAction {
             }
             # The label shows the shortcut the command router really binds.
             Should-Be $copy.Content.Children[2].Text 'Ctrl+Enter'
-            $intent = Resolve-SnipPresentationKeyIntent -State $kit.Context.PresentationState `
+            $intent = Resolve-SnipPresentationKeyIntent `
                 -FocusedRole Canvas -Key Enter -Modifiers @('Ctrl') -EditorState @{
                     PopupOpen=$false; EditingText=$false; EditingProperty=$false
                     Draft=$null; SelectionId=$null; ActiveTool='Select'
@@ -8388,10 +8318,9 @@ $null = Show-PreviewWindow -Bitmap $bmp -TestAction {
         }
 
         It 'projects the approved tool order onto the rail' {
-            Should-Be (($kit.ToolOrder) -join ',') `
-                ('Select,Highlight,RectangleEllipse,ArrowLine,Text,Pen,Steps,' +
-                 'BlurPixelate,Crop,Undo,Redo')
-            Should-Be $kit.ResponsiveMode.Value 'Native'
+            Should-Be (($kit.Context.Shell.ToolRailPanel.Children | ForEach-Object Name) -join ',') `
+                ('SelectToolBtn,HighlightBtn,RectangleToolBtn,ArrowToolBtn,TextBtn,PenToolBtn,' +
+                 'StepsToolBtn,BlurPixelateToolBtn,ToolRailRule,CropToolBtn')
             foreach ($case in @(
                 [pscustomobject]@{ Name='SelectToolBtn'; Label='Select'; Glyph=0xE8B3 },
                 [pscustomobject]@{ Name='HighlightBtn'; Label='Highlight'; Glyph=0xE7E6 },
@@ -8474,7 +8403,6 @@ $null = Show-PreviewWindow -Bitmap $bmp -TestAction {
                 $kit.Win.Height = $size.Height
                 & $kit.SetResponsiveMode $size.Width $size.Height
                 $kit.Win.UpdateLayout()
-                Should-Be $kit.ResponsiveMode.Value 'Native'
                 foreach ($name in @('PreviewTopBar','PreviewToolRail','PreviewInspector',
                         'PreviewStatusBar')) {
                     Should-BeTrue ($kit.Win.FindName($name).ActualHeight -gt 0)
@@ -8736,7 +8664,6 @@ $null = Show-PreviewWindow -Bitmap $bmp -TestAction {
                 & $activateTool 'Select'
                 & $raiseCanvasClick ([System.Windows.Point]::new(120,120))
                 Should-Be $kit.Context.SelectedAnnotationId $high.Id
-                Should-Be $kit.Context.LastHitRoute 'Find-SnipAnnotation'
             } finally {
                 & $clearCanvasContent
             }
@@ -9771,10 +9698,10 @@ $null = Show-PreviewWindow -Bitmap $bmp -TestAction {
                     'synthetic-export.png'
                 }.GetNewClosure()
                 & $raiseMenuClick $kit.SplitControls.Copy.MenuItems.CopyKeepOpen
-                Should-BeTrue ($kit.Context.StatusState.Text -match
+                Should-BeTrue ($kit.Context.PresentationState.StatusText -match
                     ('^Copied {0} . {1} px$' -f $applied.Width, $applied.Height))
                 & $raiseClick ($kit.Win.FindName('SaveBtn'))
-                Should-BeTrue ($kit.Context.StatusState.Text -match
+                Should-BeTrue ($kit.Context.PresentationState.StatusText -match
                     ('^Saved {0} . {1} px$' -f $applied.Width, $applied.Height))
                 Should-Be $outputs.Count 2
                 Should-Be $outputs[0].Kind 'Copy'
@@ -9786,7 +9713,7 @@ $null = Show-PreviewWindow -Bitmap $bmp -TestAction {
                 & $invokePropertyEntry $kit.Context.PropertyControls.Reset
                 $outputs.Clear()
                 & $raiseMenuClick $kit.SplitControls.Copy.MenuItems.CopyKeepOpen
-                Should-Be $kit.Context.StatusState.Text 'Copied to clipboard'
+                Should-Be $kit.Context.PresentationState.StatusText 'Copied to clipboard'
                 & $raiseClick ($kit.Win.FindName('SaveBtn'))
                 Should-Be $outputs.Count 2
                 Should-Be $outputs[0].Width 1200
@@ -9821,8 +9748,8 @@ $null = Show-PreviewWindow -Bitmap $bmp -TestAction {
                     throw [System.IO.IOException]::new('There is not enough space on the disk.')
                 }
                 & $raiseClick ($kit.Win.FindName('SaveBtn'))
-                Should-Be $kit.Context.StatusState.Kind 'Error'
-                Should-Be $kit.Context.StatusState.Text `
+                Should-Be $kit.Context.PresentationState.StatusKind 'Error'
+                Should-Be $kit.Context.PresentationState.StatusText `
                     'Save failed: There is not enough space on the disk.'
             } finally {
                 $kit.Context.SaveBitmap = $originalSaveBitmap

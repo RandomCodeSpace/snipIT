@@ -515,64 +515,6 @@ It 'matches the format the resolver would keep for the generated name' {
     ShouldBe (Get-ImageFormatNameFromPath $path) 'Jpeg'
 }
 
-Describe 'Get-ZoomCenteredOffset'
-It 'keeps the same content point under the cursor at center of viewport' {
-    # Cursor at (400, 300) in viewport. Old offset 0, old scale 1, new scale 2.
-    # Content point under cursor before zoom: (400, 300). After 2x it's at (800, 600).
-    # New offset must shift so content (800, 600) maps back to viewport (400, 300).
-    $o = Get-ZoomCenteredOffset -CursorX 400 -CursorY 300 `
-        -OldScrollX 0 -OldScrollY 0 -OldScale 1 -NewScale 2 `
-        -ContentWidth 1920 -ContentHeight 1080 `
-        -ViewportWidth 800 -ViewportHeight 600
-    ShouldBe $o.X 400; ShouldBe $o.Y 300
-}
-It 'zooming in near the right edge clamps to the content boundary' {
-    # Cursor near right edge; after 2x zoom, the computed offset would exceed content-viewport.
-    $o = Get-ZoomCenteredOffset -CursorX 790 -CursorY 590 `
-        -OldScrollX 1000 -OldScrollY 400 -OldScale 1 -NewScale 2 `
-        -ContentWidth 2000 -ContentHeight 800 `
-        -ViewportWidth 800 -ViewportHeight 600
-    ShouldBe $o.X 1200   # max = ContentW - ViewportW = 2000 - 800
-    ShouldBe $o.Y 200    # max = ContentH - ViewportH = 800 - 600
-}
-It 'zooming out past the content fit clamps to zero' {
-    # Zoom from 2x down to 0.5x in a small image — no room to scroll.
-    $o = Get-ZoomCenteredOffset -CursorX 100 -CursorY 100 `
-        -OldScrollX 50 -OldScrollY 50 -OldScale 2 -NewScale 0.5 `
-        -ContentWidth 200 -ContentHeight 200 `
-        -ViewportWidth 400 -ViewportHeight 400
-    ShouldBe $o.X 0; ShouldBe $o.Y 0
-}
-It 'handles a zero OldScale gracefully (treats it as 1)' {
-    # Degenerate input; earlier zoom was a no-op. Should not divide by zero.
-    $o = Get-ZoomCenteredOffset -CursorX 50 -CursorY 50 `
-        -OldScrollX 0 -OldScrollY 0 -OldScale 0 -NewScale 2 `
-        -ContentWidth 1000 -ContentHeight 1000 `
-        -ViewportWidth 400 -ViewportHeight 400
-    ShouldBe $o.X 50; ShouldBe $o.Y 50
-}
-It 'a no-op scale change leaves the offset untouched' {
-    $o = Get-ZoomCenteredOffset -CursorX 123 -CursorY 456 `
-        -OldScrollX 77 -OldScrollY 88 -OldScale 1.5 -NewScale 1.5 `
-        -ContentWidth 2000 -ContentHeight 1500 `
-        -ViewportWidth 800 -ViewportHeight 600
-    ShouldBe $o.X 77; ShouldBe $o.Y 88
-}
-It 'matrix: 0.5x / 1x / 2x / 5x at viewport center produces sensible offsets' {
-    $row = 300; $col = 400
-    foreach ($s in 0.5, 1.0, 2.0, 5.0) {
-        $o = Get-ZoomCenteredOffset -CursorX $col -CursorY $row `
-            -OldScrollX 0 -OldScrollY 0 -OldScale 1 -NewScale $s `
-            -ContentWidth (4000) -ContentHeight (3000) `
-            -ViewportWidth 800 -ViewportHeight 600
-        # Expected: cursor*(s-1); clamped to [0, 4000-800] and [0, 3000-600]
-        $expectedX = [math]::Max(0.0, [math]::Min(3200.0, $col * ($s - 1)))
-        $expectedY = [math]::Max(0.0, [math]::Min(2400.0, $row * ($s - 1)))
-        ShouldBe $o.X $expectedX
-        ShouldBe $o.Y $expectedY
-    }
-}
-
 Describe 'Get-SnipZoomAnchoredOffset'
 It 'moves the offset by how far the zoomed pixel lands from the cursor' {
     # Image pixel (300, 200) at 2x sits (600, 400) past the image origin;
@@ -924,104 +866,7 @@ It 'never falls back to a SnipIT window or a zero handle' {
         -SelfWindowHandles @($self) -FallbackHwnd ([IntPtr]::Zero)))
 }
 
-Describe 'Invoke-CaptureLoop (capture-ownership regression)'
-# Counters live in a hashtable because scriptblocks invoked via `&` get a fresh
-# scope, so a plain `$var++` inside the scriptblock would leak nothing back out.
-It 'runs zero iterations when the factory returns null immediately' {
-    $state = @{ factory = 0; preview = 0 }
-    $iters = Invoke-CaptureLoop `
-        -CaptureFactory { $state.factory++; $null }.GetNewClosure() `
-        -PreviewHandler { $state.preview++; $false }.GetNewClosure()
-    ShouldBe $iters 0
-    ShouldBe $state.factory 1
-    ShouldBe $state.preview 0
-}
-It 'runs exactly one iteration when preview returns $false' {
-    $state = @{ factory = 0; preview = 0 }
-    $iters = Invoke-CaptureLoop `
-        -CaptureFactory { $state.factory++; [pscustomobject]@{ Id = $state.factory } }.GetNewClosure() `
-        -PreviewHandler { $state.preview++; $false }.GetNewClosure()
-    ShouldBe $iters 1
-    ShouldBe $state.factory 1
-    ShouldBe $state.preview 1
-}
-It 'calls the capture factory once per iteration (no bitmap reuse across New-snip)' {
-    # The preview window disposes the capture it receives, so every loop
-    # iteration must produce a fresh capture. This asserts the capture-ownership invariant.
-    $state = @{ factory = 0; preview = 0 }
-    $iters = Invoke-CaptureLoop `
-        -CaptureFactory { $state.factory++; [pscustomobject]@{ Id = $state.factory } }.GetNewClosure() `
-        -PreviewHandler { $state.preview++; $state.preview -lt 3 }.GetNewClosure()
-    ShouldBe $iters 3
-    ShouldBe $state.factory 3
-    ShouldBe $state.preview 3
-}
-It 'never hands the same capture instance to the preview twice' {
-    $state = @{
-        factory = 0
-        preview = 0
-        seen    = (New-Object System.Collections.Generic.List[object])
-    }
-    $null = Invoke-CaptureLoop `
-        -CaptureFactory { $state.factory++; [pscustomobject]@{ Id = $state.factory } }.GetNewClosure() `
-        -PreviewHandler {
-            param($cap)
-            foreach ($prev in $state.seen) {
-                if ([object]::ReferenceEquals($prev, $cap)) {
-                    throw "Preview received a reused capture instance (Id=$($cap.Id)) on iteration $($state.preview)"
-                }
-            }
-            $state.seen.Add($cap) | Out-Null
-            $state.preview++
-            $state.preview -lt 4
-        }.GetNewClosure()
-    ShouldBe $state.seen.Count 4
-}
-It 'exits immediately when factory returns null mid-loop' {
-    $state = @{ factory = 0; preview = 0 }
-    $iters = Invoke-CaptureLoop `
-        -CaptureFactory {
-            $state.factory++
-            if ($state.factory -eq 2) { return $null }
-            [pscustomobject]@{ Id = $state.factory }
-        }.GetNewClosure() `
-        -PreviewHandler { $state.preview++; $true }.GetNewClosure()   # always request another snip
-    ShouldBe $iters 1
-    ShouldBe $state.factory 2
-    ShouldBe $state.preview 1
-}
-It 'honours MaxIterations safeguard against a preview that always requests more' {
-    $state = @{ factory = 0; preview = 0 }
-    $iters = Invoke-CaptureLoop -MaxIterations 5 `
-        -CaptureFactory { $state.factory++; [pscustomobject]@{ Id = $state.factory } }.GetNewClosure() `
-        -PreviewHandler { $state.preview++; $true }.GetNewClosure()
-    ShouldBe $iters 5
-    ShouldBe $state.factory 5
-    ShouldBe $state.preview 5
-}
-It 'passes the capture from the current iteration into the preview handler' {
-    $state = @{
-        factory  = 0
-        received = (New-Object System.Collections.Generic.List[int])
-    }
-    $null = Invoke-CaptureLoop `
-        -CaptureFactory { $state.factory++; [pscustomobject]@{ Id = $state.factory } }.GetNewClosure() `
-        -PreviewHandler {
-            param($cap)
-            $state.received.Add($cap.Id) | Out-Null
-            $state.received.Count -lt 3
-        }.GetNewClosure()
-    ShouldBe $state.received.Count 3
-    ShouldBe $state.received[0] 1
-    ShouldBe $state.received[1] 2
-    ShouldBe $state.received[2] 3
-}
-
-Describe 'Capture entry points serialize through the coordinator'
-# Structural guard: Task 3 replaces the nested Invoke-CaptureLoop call sites
-# with one coordinator.  Keep the old pure loop tests above as the capture-ownership
-# regression proof, but require every compatibility entry point to submit a
-# request instead of opening a capture or Preview surface itself.
+# Shared SnipIT.ps1 source and AST helpers for the structural tests below.
 $script:SnipITSource  = Get-Content -Raw (Join-Path $PSScriptRoot 'SnipIT.ps1')
 $script:SnipITTokens = $null
 $script:SnipITParseErrors = $null
@@ -1113,17 +958,6 @@ function Get-SnipContainingFunctionName {
     }
     return $null
 }
-foreach ($fn in 'Invoke-SmartCapture', 'Invoke-FullScreenCapture', 'Invoke-WindowCapture') {
-    It "$fn submits through Request-SnipCapture" {
-        $body = Get-FunctionBody -Name $fn
-        ShouldBeTrue ($body -match '\bRequest-SnipCapture\b')
-    }
-    It "$fn cannot invoke capture or Preview surfaces directly" {
-        $body = Get-FunctionBody -Name $fn
-        ShouldBeFalse ($body -match '\b(?:Invoke-CaptureLoop|Show-SmartOverlay|Show-PreviewWindow|New-ScreenBitmap|Invoke-PendingCapture)\b')
-    }
-}
-
 function ShouldThrowType {
     [CmdletBinding()]
     param(
@@ -2055,64 +1889,6 @@ It 'returns only rectangle properties and never mutates the crop it was given' {
     ShouldBe $crop.Height 300
 }
 
-Describe 'Crop-local rectangle contract'
-It 'clips a rectangle across the crop top-left and translates it locally' {
-    $rect = [pscustomobject]@{ X = 90; Y = 90; Width = 40; Height = 40 }
-    $crop = [pscustomobject]@{ X = 100; Y = 100; Width = 100; Height = 100 }
-    $result = ConvertTo-SnipCropLocalRect -Rectangle $rect -Crop $crop
-    ShouldBe $result.X 0
-    ShouldBe $result.Y 0
-    ShouldBe $result.Width 30
-    ShouldBe $result.Height 30
-}
-It 'translates a fully contained rectangle without clipping' {
-    $result = ConvertTo-SnipCropLocalRect `
-        -Rectangle ([pscustomobject]@{ X = 125; Y = 130; Width = 20; Height = 10 }) `
-        -Crop ([pscustomobject]@{ X = 100; Y = 100; Width = 100; Height = 100 })
-    ShouldBe $result.X 25
-    ShouldBe $result.Y 30
-    ShouldBe $result.Width 20
-    ShouldBe $result.Height 10
-}
-It 'clips a rectangle across the crop bottom-right' {
-    $result = ConvertTo-SnipCropLocalRect `
-        -Rectangle ([pscustomobject]@{ X = 180; Y = 190; Width = 30; Height = 20 }) `
-        -Crop ([pscustomobject]@{ X = 100; Y = 100; Width = 100; Height = 100 })
-    ShouldBe $result.X 80
-    ShouldBe $result.Y 90
-    ShouldBe $result.Width 20
-    ShouldBe $result.Height 10
-}
-It 'returns null for separated or merely touching half-open bounds' {
-    $crop = [pscustomobject]@{ X = 100; Y = 100; Width = 100; Height = 100 }
-    ShouldBeTrue ($null -eq (ConvertTo-SnipCropLocalRect `
-        -Rectangle ([pscustomobject]@{ X = 0; Y = 0; Width = 10; Height = 10 }) -Crop $crop))
-    ShouldBeTrue ($null -eq (ConvertTo-SnipCropLocalRect `
-        -Rectangle ([pscustomobject]@{ X = 200; Y = 100; Width = 10; Height = 10 }) -Crop $crop))
-}
-It 'returns null for non-positive rectangle or crop dimensions' {
-    ShouldBeTrue ($null -eq (ConvertTo-SnipCropLocalRect `
-        -Rectangle ([pscustomobject]@{ X = 100; Y = 100; Width = 0; Height = 10 }) `
-        -Crop ([pscustomobject]@{ X = 100; Y = 100; Width = 100; Height = 100 })))
-    ShouldBeTrue ($null -eq (ConvertTo-SnipCropLocalRect `
-        -Rectangle ([pscustomobject]@{ X = 100; Y = 100; Width = 10; Height = 10 }) `
-        -Crop ([pscustomobject]@{ X = 100; Y = 100; Width = -1; Height = 100 })))
-}
-It 'returns only local rectangle properties and never mutates its inputs' {
-    $rect = [pscustomobject]@{ X = 90; Y = 90; Width = 40; Height = 40 }
-    $crop = [pscustomobject]@{ X = 100; Y = 100; Width = 100; Height = 100 }
-    $result = ConvertTo-SnipCropLocalRect -Rectangle $rect -Crop $crop
-    ShouldBe (@($result.PSObject.Properties.Name) -join ',') 'X,Y,Width,Height'
-    ShouldBe $rect.X 90
-    ShouldBe $rect.Y 90
-    ShouldBe $rect.Width 40
-    ShouldBe $rect.Height 40
-    ShouldBe $crop.X 100
-    ShouldBe $crop.Y 100
-    ShouldBe $crop.Width 100
-    ShouldBe $crop.Height 100
-}
-
 Describe 'Preview key routing contract'
 $baseEditorState = @{
     PopupOpen = $false; EditingText = $false; EditingProperty = $false
@@ -2978,12 +2754,9 @@ It 'ignores Failed and UserCancelled completions that arrive after shutdown' {
     }
 }
 
-It 'has no legacy recursive pending-capture state or direct delayed surface calls' {
+It 'has no legacy recursive pending-capture state' {
     ShouldBeFalse ($script:SnipITSource -match '\$script:PendingCaptureType')
     ShouldBeFalse ($script:SnipITSource -match '\bInvoke-PendingCapture\b')
-    $delayBody = Get-FunctionBody -Name Start-DelayedCapture
-    ShouldBeTrue ($delayBody -match '\bRequest-SnipCapture\b')
-    ShouldBeFalse ($delayBody -match '\b(?:Invoke-SmartCapture|Invoke-FullScreenCapture|Invoke-WindowCapture)\b')
 }
 
 It 'routes function-owned capture ingress through exact Request-SnipCapture ASTs' {
@@ -2993,7 +2766,6 @@ It 'routes function-owned capture ingress through exact Request-SnipCapture ASTs
         -CommandName Request-SnipCapture)
     ShouldBe $widgetCalls.Count 0
     $widgetBody = Get-FunctionBody -Name Show-FloatingWidget
-    ShouldBeFalse ($widgetBody -match '\b(?:Invoke-SmartCapture|Invoke-FullScreenCapture|Invoke-WindowCapture)\b')
     $widgetServiceCalls = [regex]::Matches(
         $widgetBody, "&\s*\`$submitRequest\s+'(Smart|Full|Window)'")
     ShouldBe $widgetServiceCalls.Count 3
@@ -3005,13 +2777,6 @@ It 'routes function-owned capture ingress through exact Request-SnipCapture ASTs
         -CommandName Request-SnipCapture)
     ShouldBe $trayMenuCalls.Count 0
     $trayMenuBody = Get-FunctionBody -Name New-SnipTrayMenu
-    ShouldBeFalse ($trayMenuBody -match '\b(?:Invoke-SmartCapture|Invoke-FullScreenCapture|Invoke-WindowCapture)\b')
-
-    $delayCalls = @(Get-SnipCommandAsts -FunctionName Start-DelayedCapture `
-        -CommandName Request-SnipCapture)
-    ShouldBe $delayCalls.Count 1
-    ShouldBe (Get-SnipCommandParameterValue -Command $delayCalls[0] -Name Source) 'TrayDelay'
-    ShouldBeTrue (Test-SnipCommandParameter -Command $delayCalls[0] -Name Delay)
 
     $previewCalls = @(Get-SnipCommandAsts -FunctionName New-SnipRuntimeCaptureServices `
         -CommandName Request-SnipCapture)
@@ -4506,27 +4271,6 @@ It 'scales the blur radius as 2x strength with a floor of 2' {
 It 'reports the mode it was asked about' {
     ShouldBe (Get-SnipObscureMetrics -Mode Pixelate -StrokeWidth 3).Mode 'Pixelate'
     ShouldBe (Get-SnipObscureMetrics -StrokeWidth 3).Mode 'Blur'
-}
-
-Describe 'Get-SnipBlockAverage'
-It 'averages the channels of the pixels one mosaic block covers' {
-    $average = Get-SnipBlockAverage -Pixels @(
-        [pscustomobject]@{ R=0; G=0; B=0 }
-        [pscustomobject]@{ R=100; G=200; B=40 }
-        [pscustomobject]@{ R=200; G=100; B=80 })
-    ShouldBe $average.R 100
-    ShouldBe $average.G 100
-    ShouldBe $average.B 40
-    ShouldBe $average.Count 3
-}
-It 'rounds away from zero rather than to even' {
-    $average = Get-SnipBlockAverage -Pixels @(
-        [pscustomobject]@{ R=1; G=1; B=1 }
-        [pscustomobject]@{ R=2; G=2; B=2 })
-    ShouldBe $average.R 2
-}
-It 'has no answer for an empty block' {
-    ShouldBe (Get-SnipBlockAverage -Pixels @()) $null
 }
 
 Describe 'Process DPI awareness reporting'

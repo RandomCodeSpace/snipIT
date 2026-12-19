@@ -44,7 +44,6 @@ param([switch]$CoreOnly)
 # script's first line runs — which is exactly why we read the result back
 # instead of assuming it.
 
-$script:SnipDpiAwarenessRequested = $false
 $script:SnipDpiAwarenessGranted   = $false
 $script:SnipProcessDpiAwareness   = 'Unknown'
 $script:SnipThreadDpiAwareness    = 'Unknown'
@@ -129,7 +128,6 @@ public static class SnipDpiBootstrap {
 }
 '@
         }
-        $script:SnipDpiAwarenessRequested = $true
         $script:SnipDpiAwarenessGranted = [bool][SnipDpiBootstrap]::SetProcessDpiAwarenessContext(
             [SnipDpiBootstrap]::PerMonitorAwareV2)
     } catch {
@@ -649,36 +647,6 @@ function Get-ClampedAnnotationRect {
     $nw = [math]::Max(1, [math]::Min($BitmapWidth  - $nx, $Width))
     $nh = [math]::Max(1, [math]::Min($BitmapHeight - $ny, $Height))
     [pscustomobject]@{ X = $nx; Y = $ny; Width = $nw; Height = $nh }
-}
-
-function Get-ZoomCenteredOffset {
-    # Compute the scroll offset that keeps the content point currently under
-    # ($CursorX, $CursorY) anchored after a scale change (Ctrl+MouseWheel zoom).
-    # Content coords = viewport-offset + viewport-position; if the same image
-    # pixel should land on the same viewport pixel after scaling, the offset
-    # must shift by (OldOffset + Cursor) * NewScale/OldScale - Cursor.
-    # Result is clamped to [0, Content - Viewport].
-    param(
-        [Parameter(Mandatory)] [double]$CursorX,
-        [Parameter(Mandatory)] [double]$CursorY,
-        [Parameter(Mandatory)] [double]$OldScrollX,
-        [Parameter(Mandatory)] [double]$OldScrollY,
-        [Parameter(Mandatory)] [double]$OldScale,
-        [Parameter(Mandatory)] [double]$NewScale,
-        [Parameter(Mandatory)] [double]$ContentWidth,
-        [Parameter(Mandatory)] [double]$ContentHeight,
-        [Parameter(Mandatory)] [double]$ViewportWidth,
-        [Parameter(Mandatory)] [double]$ViewportHeight
-    )
-    if ($OldScale -le 0) { $OldScale = 1.0 }
-    $ratio = $NewScale / $OldScale
-    $newX = ($OldScrollX + $CursorX) * $ratio - $CursorX
-    $newY = ($OldScrollY + $CursorY) * $ratio - $CursorY
-    $maxX = [math]::Max(0.0, $ContentWidth  - $ViewportWidth)
-    $maxY = [math]::Max(0.0, $ContentHeight - $ViewportHeight)
-    $newX = [math]::Max(0.0, [math]::Min($maxX, $newX))
-    $newY = [math]::Max(0.0, [math]::Min($maxY, $newY))
-    [pscustomobject]@{ X = $newX; Y = $newY }
 }
 
 function Get-SnipZoomAnchoredOffset {
@@ -1442,28 +1410,6 @@ function Get-SnipObscureMetrics {
     }
 }
 
-# Reference block average for the Pixelate mosaic: the colour one output block
-# takes is the mean of the source pixels it covers.
-function Get-SnipBlockAverage {
-    [CmdletBinding()]
-    param([AllowNull()][AllowEmptyCollection()][object[]] $Pixels)
-
-    if ($null -eq $Pixels -or $Pixels.Count -eq 0) { return $null }
-    $red = 0L; $green = 0L; $blue = 0L
-    foreach ($pixel in $Pixels) {
-        $red += [long](Get-SnipRecordValue -InputObject $pixel -Name R -Required)
-        $green += [long](Get-SnipRecordValue -InputObject $pixel -Name G -Required)
-        $blue += [long](Get-SnipRecordValue -InputObject $pixel -Name B -Required)
-    }
-    $count = [double]$Pixels.Count
-    [pscustomobject][ordered]@{
-        R = [int][math]::Round($red / $count, 0, [MidpointRounding]::AwayFromZero)
-        G = [int][math]::Round($green / $count, 0, [MidpointRounding]::AwayFromZero)
-        B = [int][math]::Round($blue / $count, 0, [MidpointRounding]::AwayFromZero)
-        Count = [int]$Pixels.Count
-    }
-}
-
 function Find-SnipAnnotation {
     [CmdletBinding()]
     param(
@@ -1982,37 +1928,6 @@ function Resolve-WindowCaptureTarget {
         return $fallback
     }
     return $ForegroundHwnd
-}
-
-function Invoke-CaptureLoop {
-    # Pure orchestration for the capture/preview/"New snip" loop.
-    #
-    # Contract (important — this encodes the capture-ownership invariant):
-    # The preview window takes ownership of the capture it receives and
-    # disposes it on close. The loop therefore MUST call $CaptureFactory
-    # on every iteration to produce a fresh capture. A disposed capture
-    # is never passed back into $PreviewHandler.
-    #
-    # Parameters:
-    #   CaptureFactory   scriptblock () -> capture handle (or $null to abort the loop)
-    #   PreviewHandler   scriptblock ($capture) -> $true to loop again, $false to exit
-    #   MaxIterations    safety cap in case PreviewHandler always returns $true
-    #
-    # Returns the number of preview iterations actually run.
-    param(
-        [Parameter(Mandatory)] [scriptblock]$CaptureFactory,
-        [Parameter(Mandatory)] [scriptblock]$PreviewHandler,
-        [int]$MaxIterations = 32
-    )
-    $iterations = 0
-    while ($iterations -lt $MaxIterations) {
-        $capture = & $CaptureFactory
-        if ($null -eq $capture) { break }
-        $iterations++
-        $again = & $PreviewHandler $capture
-        if (-not $again) { break }
-    }
-    return $iterations
 }
 
 function Get-SnipContrastRatio {
@@ -3261,40 +3176,6 @@ function Get-SnipExportRectangle {
     $clamped
 }
 
-function ConvertTo-SnipCropLocalRect {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory)] $Rectangle,
-        [Parameter(Mandatory)] $Crop
-    )
-
-    if ($Rectangle.Width -le 0 -or $Rectangle.Height -le 0 -or
-        $Crop.Width -le 0 -or $Crop.Height -le 0) {
-        return $null
-    }
-
-    $intersectionLeft = [math]::Max([double]$Rectangle.X, [double]$Crop.X)
-    $intersectionTop = [math]::Max([double]$Rectangle.Y, [double]$Crop.Y)
-    $intersectionRight = [math]::Min(
-        [double]$Rectangle.X + [double]$Rectangle.Width,
-        [double]$Crop.X + [double]$Crop.Width
-    )
-    $intersectionBottom = [math]::Min(
-        [double]$Rectangle.Y + [double]$Rectangle.Height,
-        [double]$Crop.Y + [double]$Crop.Height
-    )
-    if ($intersectionRight -le $intersectionLeft -or $intersectionBottom -le $intersectionTop) {
-        return $null
-    }
-
-    [pscustomobject][ordered]@{
-        X = $intersectionLeft - [double]$Crop.X
-        Y = $intersectionTop - [double]$Crop.Y
-        Width = $intersectionRight - $intersectionLeft
-        Height = $intersectionBottom - $intersectionTop
-    }
-}
-
 function Resolve-PreviewKeyCommand {
     [CmdletBinding()]
     param(
@@ -4406,13 +4287,6 @@ $script:SnipEmbeddedXaml = [ordered]@{
     </Border>
 
     <Grid x:Name="HiddenLegacyControls" Visibility="Collapsed">
-      <StackPanel x:Name="DragHeader">
-        <TextBlock x:Name="BrandZoomText"/>
-      </StackPanel>
-      <Border x:Name="ActionsIsland"><StackPanel x:Name="ActionsPanel"/></Border>
-      <Border x:Name="ToolDock"><StackPanel x:Name="ToolPanel"/></Border>
-      <StackPanel x:Name="ColorBar"/>
-      <Button x:Name="ClearBtn"/>
       <Button x:Name="NewBtn"/>
       <ToggleButton x:Name="RectBtn"/>
       <ToggleButton x:Name="ArrowBtn"/>
@@ -5566,7 +5440,6 @@ function New-SnipPresentationState {
     [CmdletBinding()]
     param(
         [string]$ActiveTool = 'Select',
-        [AllowNull()][AllowEmptyCollection()] [string[]]$RecentTools = @('Highlight','ArrowLine'),
         [double]$ViewportWidth = 1200,
         [double]$ViewportHeight = 760,
         [string]$StatusKind = 'Idle',
@@ -5581,7 +5454,6 @@ function New-SnipPresentationState {
 
     [pscustomobject][ordered]@{
         ActiveTool = [string](Copy-SnipSemanticValue -Value $ActiveTool)
-        RecentTools = [string[]](Copy-SnipSemanticValue -Value @($RecentTools))
         ViewportWidth = [double]$ViewportWidth
         ViewportHeight = [double]$ViewportHeight
         StatusKind = [string](Copy-SnipSemanticValue -Value $StatusKind)
@@ -5609,28 +5481,6 @@ function Get-SnipPreviewCapabilities {
         Commands = [string[]]@(
             'CopyAndClose','CopyKeepOpen','Save','Close','NewSnip','Undo','Redo',
             'DeleteSelection','DuplicateSelection','ApplyCrop','ResetCrop','FocusCanvas')
-    }
-}
-
-function Get-SnipToolbarPresentation {
-    [CmdletBinding()]
-    param([Parameter(Mandatory)]$State)
-
-    $mode = 'Native'
-    $order = [string[]]@(
-        'Select','Highlight','RectangleEllipse','ArrowLine','Text','Pen','Steps',
-        'BlurPixelate','Crop','Undo','Redo')
-    $activeTool = if ([string]::IsNullOrWhiteSpace([string]$State.ActiveTool)) {
-        'Select'
-    } else {
-        [string]$State.ActiveTool
-    }
-    [pscustomobject][ordered]@{
-        Mode = $mode
-        Order = [string[]]$order
-        CheckedTool = $activeTool
-        MoreActive = $false
-        MoreTool = $null
     }
 }
 
@@ -5705,7 +5555,6 @@ function Get-SnipCommandPresentation {
 function Resolve-SnipPresentationKeyIntent {
     [CmdletBinding()]
     param(
-        [Parameter(Mandatory)]$State,
         [Parameter(Mandatory)][string]$FocusedRole,
         [Parameter(Mandatory)][hashtable]$EditorState,
         [Parameter(Mandatory)][string]$Key,
@@ -5751,28 +5600,16 @@ function Invoke-SnipPresentationIntent {
                 $effects.Add([pscustomobject][ordered]@{ Name='CancelDraft' })
             }
             $nextState.ActiveTool = $tool
-            if ($tool -in @('Highlight','ArrowLine','RectangleEllipse','Steps')) {
-                $recent = [Collections.Generic.List[string]]::new()
-                foreach ($candidate in @($tool) + @($nextState.RecentTools)) {
-                    if (-not $recent.Contains([string]$candidate)) {
-                        $recent.Add([string]$candidate)
-                    }
-                    if ($recent.Count -eq 2) { break }
-                }
-                $nextState.RecentTools = [string[]]$recent.ToArray()
-            }
             $effects.Add([pscustomobject][ordered]@{ Name='RefreshActiveChrome' })
             if ($tool -in @(
                 'Select','Crop','Pen','Highlight','ArrowLine','RectangleEllipse',
                 'Text','Steps','BlurPixelate')) {
                 $effects.Add([pscustomobject][ordered]@{ Name='RefreshPropertyIsland' })
             }
-            $effects.Add([pscustomobject][ordered]@{ Name='RefreshResponsiveChrome' })
         }
         'ResizeViewport' {
             $nextState.ViewportWidth = [double]$Intent.Width
             $nextState.ViewportHeight = [double]$Intent.Height
-            $effects.Add([pscustomobject][ordered]@{ Name='RefreshResponsiveChrome' })
             $effects.Add([pscustomobject][ordered]@{ Name='RefreshStatus' })
         }
         'SetStatus' {
@@ -5826,10 +5663,6 @@ if ($CoreOnly) { return }
 if (-not $IsWindows) { throw 'SnipIT full runtime requires Windows. Use -CoreOnly for portable development.' }
 
 $script:UndoStackMaxDepth = 100
-
-$script:DiagRingSize = 200
-
-$script:DiagRing     = New-Object System.Collections.Generic.Queue[string]
 
 $script:SnipITAppVersion = '0.2.0'
 
@@ -5978,8 +5811,6 @@ function Write-SnipDiag {
     $ts = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss.fff')
     $line = if ($ErrorRecord) { "[$ts] $Message :: $($ErrorRecord.Exception.Message)" }
             else              { "[$ts] $Message" }
-    $script:DiagRing.Enqueue($line)
-    while ($script:DiagRing.Count -gt $script:DiagRingSize) { [void]$script:DiagRing.Dequeue() }
 
     try {
         if ([string]::IsNullOrWhiteSpace($Path)) {
@@ -6000,8 +5831,6 @@ function Write-SnipDiag {
         # Diagnostics must never become a second application failure.
     }
 }
-
-function Get-SnipDiag { $script:DiagRing.ToArray() }
 
 function Read-SnipSettings {
     [CmdletBinding()]
@@ -6131,7 +5960,7 @@ function Save-SnipSettings {
 # drives the large ICO entry and the 48 px downscale; the simplified 32 px
 # variant drives the 32 / 24 / 16 px slots, where the master's fine detail
 # would collapse into mush. Both are the single source of the artwork:
-# Get-SnipITLogoBitmap / Get-SnipITLogoSmallBitmap decode them and the ICO
+# Get-SnipITLogoSource decodes them and the ICO
 # writer never touches the encoding.
 $script:SnipLogoPng256 = @'
 iVBORw0KGgoAAAANSUhEUgAAAQAAAAEACAYAAABccqhmAABPUUlEQVR42uyYu24TQRSG5+xys3FiSEOBRA8VDUpBweUBQOIJeAaECB0UiIqOmiJCVAiJCjoQ
@@ -6475,29 +6304,6 @@ function Get-SnipITLogoSource {
     }
 
     [pscustomobject]@{ Master = $master; MasterPng = $masterPng; Small = $small }
-}
-
-# Returns the 256x256 master bitmap. Caller owns it and must dispose it.
-function Get-SnipITLogoBitmap {
-    [CmdletBinding()]
-    [OutputType([System.Drawing.Bitmap])]
-    param()
-
-    $source = Get-SnipITLogoSource
-    if ($null -ne $source.Small) { $source.Small.Dispose() }
-    return $source.Master
-}
-
-# Returns the simplified 32x32 artwork used for the small ICO entries, or
-# $null when there is none (the master then covers every size).
-function Get-SnipITLogoSmallBitmap {
-    [CmdletBinding()]
-    [OutputType([System.Drawing.Bitmap])]
-    param()
-
-    $source = Get-SnipITLogoSource
-    $source.Master.Dispose()
-    return $source.Small
 }
 
 # Fallback mark, drawn at 256x256 so every downscaled ICO entry still has
@@ -8256,8 +8062,7 @@ public static class SnipPixels {
         }
     }
 
-    // Mosaic: every block takes the mean colour of the source pixels it covers,
-    // the same rule Get-SnipBlockAverage states portably.
+    // Mosaic: every block takes the mean colour of the source pixels it covers.
     public static void Pixelate(byte[] buffer, int width, int height, int stride, int block) {
         if (buffer == null || width <= 0 || height <= 0 || block <= 1) { return; }
         for (int blockTop = 0; blockTop < height; blockTop += block) {
@@ -10416,35 +10221,6 @@ function New-SnipRuntimeCaptureServices {
     }
 }
 
-function Invoke-SmartCapture {
-    Request-SnipCapture -Coordinator $script:CaptureCoordinator `
-        -Mode Smart -Source Legacy | Out-Null
-}
-
-function Invoke-FullScreenCapture {
-    Request-SnipCapture -Coordinator $script:CaptureCoordinator `
-        -Mode Full -Source Legacy | Out-Null
-}
-
-function Invoke-WindowCapture {
-    Request-SnipCapture -Coordinator $script:CaptureCoordinator `
-        -Mode Window -Source Legacy | Out-Null
-}
-
-function Start-DelayedCapture {
-    [CmdletBinding()]
-    param([int]$Seconds, [ValidateSet('smart','full','window')] [string]$Type)
-    $plural = if ($Seconds -ne 1) { 's' } else { '' }
-    try {
-        $script:tray.BalloonTipTitle = 'SnipIT'
-        $script:tray.BalloonTipText  = "Capturing ($Type) in $Seconds second$plural..."
-        $script:tray.ShowBalloonTip(1500)
-    } catch {}
-    Request-SnipCapture -Coordinator $script:CaptureCoordinator `
-        -Mode $Type -Delay ([timespan]::FromSeconds($Seconds)) -Source TrayDelay | Out-Null
-}
-
-$script:CurrentPreviewWindow = $null
 
 function New-SnipPreviewContext {
     [CmdletBinding()]
@@ -10593,8 +10369,6 @@ function New-SnipPreviewContext {
         EditorState = $null
         PropertyControls = [ordered]@{}
         PropertyBindings = [System.Collections.ArrayList]::new()
-        CropAspectMenuControl = $null
-        PropertyModeMenuControl = $null
         SelectCropPreset = $null
         ApplySplitSubtype = $null
         PlaceStep = $null
@@ -10603,12 +10377,9 @@ function New-SnipPreviewContext {
         CancelDraft = $null
         DeleteSelection = $null
         DuplicateSelection = $null
-        LastHitRoute = $null
         EditingProperty = $false
         ApplySelectionProperty = $null
-        ModeState = [pscustomobject]@{ Value = 'Wide' }
         ActivePropertyTool = 'Select'
-        RecentTools = [System.Collections.ArrayList]@('Highlight','ArrowLine')
         ToolMetadata = [ordered]@{
             Select=[pscustomobject]@{ Icon='↖'; DisplayName='Select' }
             Crop=[pscustomobject]@{ Icon='⌗'; DisplayName='Crop' }
@@ -10622,11 +10393,6 @@ function New-SnipPreviewContext {
             Color=[pscustomobject]@{ Icon='●'; DisplayName='Color' }
         }
         ToolControls = [ordered]@{}
-        ToolOrder = [System.Collections.ArrayList]::new()
-        MoreState = [pscustomobject]@{
-            IsActive=$false; Tool=$null; Name='More'; Icon='…'
-        }
-        StatusState = [pscustomobject]@{ Kind='Idle'; Text='' }
         SetStatus = $null
         ClearStatus = $null
         # Title block state: capture time, and an edit revision the last save
@@ -10638,7 +10404,6 @@ function New-SnipPreviewContext {
         # The editor's colour picker, so inspector swatches built before the
         # editor engine exists can still reach it at click time.
         PickColor = $null
-        ApplyResponsivePresentation = $null
         ApplyPropertyPresentation = $null
         PropertyState = [pscustomobject]@{
             Tool='Select'; Visible=[string[]]@(); Overflow=[string[]]@()
@@ -10646,7 +10411,6 @@ function New-SnipPreviewContext {
         }
         SplitControls = [ordered]@{}
         TransientMenus = [System.Collections.ArrayList]::new()
-        PropertyMenuControl = $null
         AnnotationMenuControl = $null
         CommandRouter = $null
         RoutePreviewKeyDown = $null
@@ -10852,85 +10616,6 @@ function Set-SnipPreviewMenuStyle {
     }
     $Menu.Tag = $lifecycle
     $Menu
-}
-
-function Connect-SnipPreviewMenuButton {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory)] [System.Windows.Controls.Button]$Button,
-        [Parameter(Mandatory)] [System.Windows.Controls.ContextMenu]$Menu,
-        [Parameter(Mandatory)] $Context,
-        [Parameter(Mandatory)] [string]$Name
-    )
-
-    Set-SnipPreviewMenuStyle -Menu $Menu -Context $Context | Out-Null
-    $Menu.PlacementTarget = $Button
-    $Button.ContextMenu = $Menu
-    [System.Windows.Automation.AutomationProperties]::SetItemStatus($Button, 'Collapsed')
-    $state = [pscustomobject]@{
-        IsExpanded=$false; MenuHandle=[IntPtr]::Zero; IsMenuWindowRegistered=$false
-        HandlersAttached=$false
-    }
-    $open = {
-        $Menu.PlacementTarget = $Button
-        $Menu.IsOpen = $true
-    }.GetNewClosure()
-    $close = {
-        if ($null -ne $Menu.Tag -and $null -ne $Menu.Tag.CloseNestedPopups) {
-            & $Menu.Tag.CloseNestedPopups
-        }
-        if ($Menu.IsOpen) { $Menu.IsOpen = $false }
-        if ($state.IsMenuWindowRegistered -and $state.MenuHandle -ne [IntPtr]::Zero) {
-            & $Context.UnregisterWindow $state.MenuHandle
-        }
-        $state.IsExpanded = $false
-        $state.MenuHandle = [IntPtr]::Zero
-        $state.IsMenuWindowRegistered = $false
-        [System.Windows.Automation.AutomationProperties]::SetItemStatus($Button, 'Collapsed')
-        try { $Button.Focus() | Out-Null } catch {}
-    }.GetNewClosure()
-    $openedHandler = {
-        $state.IsExpanded = $true
-        [System.Windows.Automation.AutomationProperties]::SetItemStatus($Button, 'Expanded')
-        $source = [System.Windows.PresentationSource]::FromVisual($Menu)
-        if ($source -is [System.Windows.Interop.HwndSource] -and
-            $source.Handle -ne [IntPtr]::Zero -and -not $state.IsMenuWindowRegistered) {
-            & $Context.RegisterWindow $source.Handle
-            $state.MenuHandle = $source.Handle
-            $state.IsMenuWindowRegistered = $true
-        }
-    }.GetNewClosure()
-    $closedHandler = { & $close }.GetNewClosure()
-    $buttonClickHandler = { & $open }.GetNewClosure()
-    $disconnect = $null
-    $windowClosedHandler = $null
-    $disconnect = {
-        & $close
-        if ($state.HandlersAttached) {
-            $Menu.Remove_Opened($openedHandler)
-            $Menu.Remove_Closed($closedHandler)
-            $Button.Remove_Click($buttonClickHandler)
-            if ($null -ne $Context.Window -and $null -ne $windowClosedHandler) {
-                $Context.Window.Remove_Closed($windowClosedHandler)
-            }
-            $state.HandlersAttached = $false
-        }
-        if ($null -ne $Menu.Tag -and $null -ne $Menu.Tag.Disconnect) {
-            & $Menu.Tag.Disconnect
-        }
-    }.GetNewClosure()
-    $windowClosedHandler = { & $disconnect }.GetNewClosure()
-    $Menu.Add_Opened($openedHandler)
-    $Menu.Add_Closed($closedHandler)
-    $Button.Add_Click($buttonClickHandler)
-    if ($null -ne $Context.Window) { $Context.Window.Add_Closed($windowClosedHandler) }
-    $state.HandlersAttached = $true
-    $control = [pscustomobject]@{
-        Name=$Name; State=$state; Menu=$Menu; Button=$Button
-        OpenOptions=$open; CloseOptions=$close; Disconnect=$disconnect
-    }
-    $Context.TransientMenus.Add($control) | Out-Null
-    $control
 }
 
 function Connect-SnipPreviewTransientContextMenu {
@@ -11389,15 +11074,6 @@ function Set-SnipPropertyIsland {
         }
     }
     $Context.PropertyBindings.Clear()
-    foreach ($controlName in @(
-        'PropertyMenuControl','CropAspectMenuControl','PropertyModeMenuControl')) {
-        $control = $Context.$controlName
-        if ($null -eq $control) { continue }
-        if ($null -ne $control.Disconnect) { & $control.Disconnect }
-        try { & $control.CloseOptions } catch {}
-        [void]$Context.TransientMenus.Remove($control)
-        $Context.$controlName = $null
-    }
     $Context.PropertyControls.Clear()
     $hasSelection = $null -ne $Context.SelectedAnnotationId
     [string[]]$visible = if ($Tool -eq 'Select' -and -not $hasSelection) {
@@ -12072,25 +11748,19 @@ function Set-SnipPreviewResponsiveMode {
     )
 
     $Context.PresentationState.ActiveTool = [string]$Context.ActiveTool
-    $Context.PresentationState.RecentTools = [string[]]@($Context.RecentTools)
     $result = Invoke-SnipPresentationIntent `
         -State $Context.PresentationState `
         -Intent ([pscustomobject]@{
             Type='ResizeViewport'; Width=$Width; Height=$Height
         })
     $Context.PresentationState = $result.State
-    $presentation = Get-SnipToolbarPresentation -State $Context.PresentationState
     foreach ($effect in @($result.Effects)) {
         switch ([string]$effect.Name) {
-            'RefreshResponsiveChrome' {
-                & $Context.ApplyResponsivePresentation $presentation | Out-Null
-            }
             'RefreshStatus' {
                 Set-SnipPreviewStatusPresentation -Context $Context
             }
         }
     }
-    [string]$Context.ModeState.Value
 }
 
 function Initialize-SnipPreviewAnnotations {
@@ -12467,24 +12137,6 @@ function New-SnipPreviewWindow {
         $toolRail.Children.Add($control) | Out-Null
     }
 
-    # Compatibility controls remain routable for existing editor internals but are
-    # deliberately absent from the visible presentation.
-    $color = & $newButton 'ColorToolBtn' 'Color' 'Annotation color'
-    $more = & $newButton 'MoreBtn' 'More' 'More tools'
-    foreach ($hiddenControl in @($color,$more)) {
-        $hiddenControl.Visibility = [System.Windows.Visibility]::Collapsed
-    }
-    $colorMenu = [System.Windows.Controls.ContextMenu]::new()
-    $colorMenuItems = [ordered]@{}
-    foreach ($colorName in @((Get-SnipMarkSwatches).Keys)) {
-        $colorItem = [System.Windows.Controls.MenuItem]::new()
-        $colorItem.Header = $colorName
-        [System.Windows.Automation.AutomationProperties]::SetName($colorItem, $colorName)
-        $colorMenu.Items.Add($colorItem) | Out-Null
-        $colorMenuItems[$colorName] = $colorItem
-    }
-    $colorMenuControl = Connect-SnipPreviewMenuButton `
-        -Button $color -Menu $colorMenu -Context $Context -Name Color
     $copyKeepOpenItem = [System.Windows.Controls.MenuItem]::new()
     $copyKeepOpenItem.Header = 'Copy and keep open'
     $copyMenu = [System.Windows.Controls.ContextMenu]::new()
@@ -12524,55 +12176,19 @@ function New-SnipPreviewWindow {
     $Context.ToolControls = [ordered]@{
         Select=$select; Crop=$crop; Pen=$pen; Highlight=$highlight; ArrowLine=$arrow
         RectangleEllipse=$rectangle; Text=$text; Steps=$steps; BlurPixelate=$privacy
-        Color=$color; More=$more; Undo=$undo; Redo=$redo
+        Undo=$undo; Redo=$redo
     }
-    $moreMenu = [System.Windows.Controls.ContextMenu]::new()
-    $moreMenuItems = [ordered]@{}
-    $moreColorMenuItems = [ordered]@{}
-    foreach ($toolSpec in @(
-        @('Highlight','Highlight'), @('ArrowLine','Arrow/Line'),
-        @('RectangleEllipse','Rectangle/Ellipse'), @('Steps','Steps'), @('Color','Color'))) {
-        $item = [System.Windows.Controls.MenuItem]::new()
-        $item.Header = $toolSpec[1]
-        [System.Windows.Automation.AutomationProperties]::SetName($item, $toolSpec[1])
-        if ($toolSpec[0] -eq 'Color') {
-            foreach ($colorName in @((Get-SnipMarkSwatches).Keys)) {
-                $colorItem = [System.Windows.Controls.MenuItem]::new()
-                $colorItem.Header = $colorName
-                [System.Windows.Automation.AutomationProperties]::SetName(
-                    $colorItem, $colorName)
-                $item.Items.Add($colorItem) | Out-Null
-                $moreColorMenuItems[$colorName] = $colorItem
-            }
-        }
-        $moreMenu.Items.Add($item) | Out-Null
-        $moreMenuItems[$toolSpec[0]] = $item
-    }
-    $moreMenu.PlacementTarget = $more
-    $moreMenuState = [pscustomobject]@{
-        IsExpanded=$false; MenuHandle=[IntPtr]::Zero; IsMenuWindowRegistered=$false
-        HandlersAttached=$false
-    }
-    $moreOpen = { }.GetNewClosure()
-    $moreClose = { }.GetNewClosure()
-    $moreIcon = [pscustomobject]@{ Text='' }
-    $moreName = [pscustomobject]@{ Text='' }
-    $moreIndicator = [pscustomobject]@{ Visibility=[System.Windows.Visibility]::Collapsed }
     $Context.Shell = [pscustomobject][ordered]@{
         Window=$window; StudioRoot=$window.FindName('StudioRoot'); Scroller=$window.FindName('Scroller')
         ImageHost=$window.FindName('ImageHost'); PreviewImage=$window.FindName('PreviewImage')
         AnnotationLayer=$window.FindName('AnnotationLayer')
         InteractionLayer=$window.FindName('InteractionLayer')
         SelectionLayer=$window.FindName('SelectionLayer')
-        HighlightLayer=$window.FindName('HighlightLayer'); BrandIsland=$actionBar
-        ActionsIsland=$actionBar; PropertyIsland=$window.FindName('PropertyIsland')
+        HighlightLayer=$window.FindName('HighlightLayer')
+        PropertyIsland=$window.FindName('PropertyIsland')
         ToolDock=$window.FindName('PreviewToolRail'); ViewportIsland=$window.FindName('ViewportIsland')
         StatusIsland=$window.FindName('StatusIsland'); ToolPanel=$toolRail
-        PropertyPanel=$window.FindName('PropertyPanel'); MoreButton=$more
-        MoreMenu=$moreMenu; MoreMenuItems=$moreMenuItems; MoreMenuState=$moreMenuState
-        MoreColorMenuItems=$moreColorMenuItems; CloseMoreMenu=$moreClose
-        MoreIcon=$moreIcon; MoreName=$moreName; MoreIndicator=$moreIndicator
-        ColorMenu=$colorMenu; ColorMenuItems=$colorMenuItems; ColorMenuControl=$colorMenuControl
+        PropertyPanel=$window.FindName('PropertyPanel')
         CoordinateText=$window.FindName('CoordinateText'); ZoomOutButton=$window.FindName('ZoomOutBtn')
         ZoomInButton=$window.FindName('ZoomInBtn'); StatusText=$window.FindName('StatusText')
         PreviewTopBar=$window.FindName('PreviewTopBar')
@@ -12590,23 +12206,6 @@ function New-SnipPreviewWindow {
         param([string]$Tool)
         & $setPropertyIslandPresentation -Context $Context -Tool $Tool | Out-Null
     }.GetNewClosure()
-    $Context.ApplyResponsivePresentation = {
-        param($Presentation = $null)
-        if ($null -eq $Presentation) {
-            $Presentation = Get-SnipToolbarPresentation `
-                -State $Context.PresentationState
-        }
-        $mode = 'Native'
-        $Context.ModeState.Value = 'Native'
-        $order = [string[]]@($Presentation.Order)
-        $Context.ToolOrder.Clear()
-        foreach ($name in $order) { $Context.ToolOrder.Add($name) | Out-Null }
-        $Context.MoreState.IsActive = $false
-        $Context.MoreState.Tool = $null
-        # The inspector is a fixed-width column, so a resize never changes
-        # what it shows: it is rebuilt on tool and selection changes only.
-        'Native'
-    }.GetNewClosure()
     $closeMenus = {
         foreach ($splitControl in @($Context.TransientMenus)) {
             if ($null -ne $splitControl -and $null -ne $splitControl.CloseOptions) {
@@ -12619,7 +12218,7 @@ function New-SnipPreviewWindow {
     }.GetNewClosure()
     $resolveCommand = {
         param([string]$FocusedRole,[hashtable]$EditorState,[string]$Key,$Modifiers)
-        Resolve-SnipPresentationKeyIntent -State $Context.PresentationState `
+        Resolve-SnipPresentationKeyIntent `
             -FocusedRole $FocusedRole -EditorState $EditorState `
             -Key $Key -Modifiers @($Modifiers)
     }.GetNewClosure()
@@ -12628,8 +12227,6 @@ function New-SnipPreviewWindow {
             -State $Context.PresentationState `
             -Intent ([pscustomobject]@{ Type='ClearStatus' })
         $Context.PresentationState = $result.State
-        $Context.StatusState.Kind = [string]$result.State.StatusKind
-        $Context.StatusState.Text = [string]$result.State.StatusText
         foreach ($effect in @($result.Effects)) {
             if ([string]$effect.Name -eq 'RefreshStatus') {
                 Set-SnipPreviewStatusPresentation -Context $Context
@@ -12646,8 +12243,6 @@ function New-SnipPreviewWindow {
             -State $Context.PresentationState `
             -Intent ([pscustomobject]@{ Type='SetStatus'; Kind=$Kind; Text=$Text })
         $Context.PresentationState = $result.State
-        $Context.StatusState.Kind = [string]$result.State.StatusKind
-        $Context.StatusState.Text = [string]$result.State.StatusText
         foreach ($effect in @($result.Effects)) {
             if ([string]$effect.Name -eq 'RefreshStatus') {
                 Set-SnipPreviewStatusPresentation -Context $Context
@@ -12803,7 +12398,6 @@ function Show-PreviewWindow {
     $arrowBtn       = $win.FindName('ArrowBtn')
     $textBtn        = $win.FindName('TextBtn')
     $imageHost      = $win.FindName('ImageHost')
-    $colorBar       = $win.FindName('ColorBar')
     $scroller       = $win.FindName('Scroller')
     $captureFrame   = $win.FindName('CaptureFrame')
     $zoomText       = $win.FindName('ZoomText')
@@ -13437,82 +13031,9 @@ function Show-PreviewWindow {
                 }
             }
         }
-        # Update the active swatch in-place instead of rebuilding the bar.
-        # Rebuilding would re-attach click handlers, and because $pickColor
-        # self-reference inside its own body resolves to $null (the closure
-        # captured it before assignment completed), the rebuilt handlers
-        # would carry a dead reference. Keep the original handlers alive.
-        $accentRingBrush = & $getSelectionBrush
-        foreach ($ring in $colorBar.Children) {
-            if ($ring.Tag -eq $Name) {
-                $ring.BorderBrush = $accentRingBrush
-            } else {
-                $ring.BorderBrush = [System.Windows.Media.Brushes]::Transparent
-            }
-        }
     }.GetNewClosure()
 
-    # Build color swatches.
-    # $pickColor is passed explicitly: `function script:` creates a new scope
-    # that does NOT inherit Show-PreviewWindow's locals for closure purposes,
-    # so a { & $pickColor ... }.GetNewClosure() inside this body would capture
-    # $null. Accept it as a parameter so the closure has a real reference.
-    function script:Build-ColorBar {
-        param([scriptblock]$pickColor)
-        $colorBar.Children.Clear()
-        # Circular swatches with a 2px accent outline ring on the active one.
-        # Fixed size (no jump) — the ring lives on an outer Border + padding.
-        # The ring is the cyan accent, straight off the stock Fluent key.
-        $accentRingBrush = & $getSelectionBrush
-        foreach ($name in @((Get-SnipMarkSwatches).Keys)) {
-            $rgb      = $palette[$name]
-            $isActive = ($state.ActiveColor -eq $name)
-
-            $ring = New-Object System.Windows.Controls.Border
-            $ring.Width  = 22
-            $ring.Height = 22
-            $ring.CornerRadius = New-Object System.Windows.CornerRadius 11
-            $ring.Margin = New-Object System.Windows.Thickness 3, 0, 3, 0
-            $ring.Padding = New-Object System.Windows.Thickness 2
-            if ($isActive) {
-                $ring.BorderBrush = $accentRingBrush
-                $ring.BorderThickness = New-Object System.Windows.Thickness 2
-            } else {
-                $ring.BorderBrush = [System.Windows.Media.Brushes]::Transparent
-                $ring.BorderThickness = New-Object System.Windows.Thickness 2
-            }
-            $ring.Cursor = [System.Windows.Input.Cursors]::Hand
-            # Non-focusable so clicking a swatch while a text box is open
-            # doesn't steal keyboard focus (which would fire LostFocus →
-            # commit the text in the OLD color before we can update it).
-            $ring.Focusable = $false
-            $ring.ToolTip = $name
-            $ring.Tag = $name
-
-            $dot = New-Object System.Windows.Controls.Border
-            $dot.Width  = 14
-            $dot.Height = 14
-            $dot.CornerRadius = New-Object System.Windows.CornerRadius 7
-            $dot.Background = New-Object System.Windows.Media.SolidColorBrush(
-                (To-WpfColor 255 $rgb.R $rgb.G $rgb.B))
-            $ring.Child = $dot
-
-            $ring.Add_MouseLeftButtonDown({ & $pickColor $this.Tag }.GetNewClosure())
-            [void]$colorBar.Children.Add($ring)
-        }
-    }
-    Build-ColorBar $pickColor
     $previewContext.PickColor = $pickColor
-    foreach ($colorName in @((Get-SnipMarkSwatches).Keys)) {
-        $selectedColor = $colorName
-        $studioShell.ColorMenuItems[$colorName].Add_Click({
-            & $pickColor $selectedColor
-        }.GetNewClosure())
-        $studioShell.MoreColorMenuItems[$colorName].Add_Click({
-            & $pickColor $selectedColor
-            & $studioShell.CloseMoreMenu
-        }.GetNewClosure())
-    }
 
     # Tool toggle interlock — at most one tool active. No tool = pan (Hand) mode.
     $tools = @($highlightBtn, $rectBtn, $arrowBtn, $textBtn)
@@ -13546,9 +13067,8 @@ function Show-PreviewWindow {
     $invokeCopy = $null
     $invokeSave = $null
     $invokeNewSnip = $null
-    $focusCanvas = { $highlightLayer.Focus() | Out-Null }.GetNewClosure()
     $platformActions = [pscustomobject]@{
-        Copy=$null; Save=$null; NewSnip=$null; FocusCanvas=$focusCanvas
+        Copy=$null; Save=$null; NewSnip=$null
     }
     $applyPresentationEffect = {
         param($Effect)
@@ -13598,20 +13118,14 @@ function Show-PreviewWindow {
                 & $previewContext.ApplyPropertyPresentation `
                     ([string]$previewContext.PresentationState.ActiveTool)
             }
-            'RefreshResponsiveChrome' {
-                & $previewContext.ApplyResponsivePresentation | Out-Null
-            }
             'Copy' { & $platformActions.Copy ([bool]$Effect.CloseAfter) | Out-Null }
             'Save' { & $platformActions.Save }
             'Close' { & $previewContext.CommandRouter.CloseAction }
             'NewSnip' { & $platformActions.NewSnip }
-            'FocusCanvas' { & $platformActions.FocusCanvas }
         }
     }.GetNewClosure()
     $setStudioTool = {
         param([string]$Tool)
-        $previewContext.PresentationState.RecentTools =
-            [string[]]@($previewContext.RecentTools)
         $result = Invoke-SnipPresentationIntent `
             -State $previewContext.PresentationState `
             -Intent ([pscustomobject]@{ Type='ActivateTool'; Tool=$Tool })
@@ -13621,10 +13135,6 @@ function Show-PreviewWindow {
         $previewContext.PresentationState = $result.State
         $previewContext.ActiveTool = [string]$result.State.ActiveTool
         $state.ActiveStudioTool = [string]$result.State.ActiveTool
-        $previewContext.RecentTools.Clear()
-        foreach ($recentTool in @($result.State.RecentTools)) {
-            $previewContext.RecentTools.Add([string]$recentTool) | Out-Null
-        }
         foreach ($effect in @($result.Effects | Where-Object Name -ne 'CancelDraft')) {
             & $applyPresentationEffect $effect
         }
@@ -13726,12 +13236,6 @@ function Show-PreviewWindow {
             if ([string]$previewContext.ActiveTool -eq $toggleTool) {
                 $this.IsChecked = $true
             }
-        }.GetNewClosure())
-    }
-    foreach ($toolName in @('Highlight','ArrowLine','RectangleEllipse','Steps')) {
-        $selectedTool = $toolName
-        $studioShell.MoreMenuItems[$toolName].Add_Click({
-            & $setStudioTool $selectedTool
         }.GetNewClosure())
     }
     # ---- Named core helpers (closures so tests can drive them directly) ----
@@ -14349,7 +13853,6 @@ function Show-PreviewWindow {
         $handle = & $getResizeHandleAt $Point
         $selectedId = $previewContext.SelectedAnnotationId
         if ($null -eq $handle) {
-            $previewContext.LastHitRoute = 'Find-SnipAnnotation'
             $selectedId = Select-SnipAnnotation -Annotations $previewContext.Annotations `
                 -ImageX $Point.X -ImageY $Point.Y `
                 -Tolerance (6.0/[math]::Max(0.05,[double]$layoutScale.ScaleX))
@@ -14841,7 +14344,6 @@ function Show-PreviewWindow {
         param([double]$CanvasX, [double]$CanvasY)
         $hit = Find-SnipAnnotation -Annotations $state.Annotations `
             -ImageX $CanvasX -ImageY $CanvasY -Tolerance 6
-        $previewContext.LastHitRoute = 'Find-SnipAnnotation'
         if ($null -eq $hit) { return -1 }
         Get-PreviewAnnotationIndexById $hit.Id
     }
@@ -14938,84 +14440,12 @@ function Show-PreviewWindow {
     })
 
     # Toolbar buttons
-    $win.FindName('ClearBtn').Add_Click({
-        if ($state.Annotations.Count -eq 0) { return }
-        Snapshot-State
-        $state.Annotations.Clear()
-        & $setSelectedAnnotation $null | Out-Null
-        Render-Annotations
-    })
     $win.FindName('UndoBtn').Add_Click({ Do-Undo })
     $win.FindName('RedoBtn').Add_Click({ Do-Redo })
 
-    $toggleMaximize = {
-        $win.WindowState = if ($win.WindowState -eq [System.Windows.WindowState]::Maximized) {
-            [System.Windows.WindowState]::Normal
-        } else { [System.Windows.WindowState]::Maximized }
-    }.GetNewClosure()
-    $beginWindowDrag = {
-        if ($win.WindowState -eq [System.Windows.WindowState]::Maximized) {
-            $win.WindowState = [System.Windows.WindowState]::Normal
-        }
-        try { $win.DragMove() } catch {}
-    }.GetNewClosure()
-    $showSystemMenu = {
-        & $previewContext.CommandRouter.SystemMenuAction
-    }.GetNewClosure()
-    $resizeHitTest = {
-        param([double]$X,[double]$Y,[double]$Width,[double]$Height)
-        $left = $X -lt 6; $right = $X -ge ($Width - 6)
-        $top = $Y -lt 6; $bottom = $Y -ge ($Height - 6)
-        if ($top -and $left) { return 'TopLeft' }
-        if ($top -and $right) { return 'TopRight' }
-        if ($bottom -and $left) { return 'BottomLeft' }
-        if ($bottom -and $right) { return 'BottomRight' }
-        if ($top) { return 'Top' }; if ($bottom) { return 'Bottom' }
-        if ($left) { return 'Left' }; if ($right) { return 'Right' }
-        'Client'
-    }.GetNewClosure()
     $setResponsiveMode = {
         param([double]$Width,[double]$Height)
         Set-SnipPreviewResponsiveMode -Context $previewContext -Width $Width -Height $Height | Out-Null
-    }.GetNewClosure()
-    $setPropertyIsland = {
-        param([string]$Tool)
-        & $previewContext.ApplyPropertyPresentation $Tool
-    }.GetNewClosure()
-    $getIslandBounds = {
-        param([double]$Width,[double]$Height)
-        $win.Width = $Width; $win.Height = $Height
-        & $setResponsiveMode $Width $Height
-        $win.UpdateLayout()
-        $root = $studioShell.StudioRoot
-        $measurementHost = [System.Windows.Controls.Grid]::new()
-        $measurementHost.Width = $Width
-        $measurementHost.Height = $Height
-        $win.Content = $null
-        $win.UpdateLayout()
-        try {
-            $measurementHost.Children.Add($root) | Out-Null
-            $measurementHost.Measure([System.Windows.Size]::new($Width,$Height))
-            $measurementHost.Arrange([System.Windows.Rect]::new(0,0,$Width,$Height))
-            $measurementHost.UpdateLayout()
-            $result = @{}
-            foreach ($entry in ([ordered]@{
-                Brand=$studioShell.BrandIsland; Actions=$studioShell.ActionsIsland
-                Property=$studioShell.PropertyIsland; ToolDock=$studioShell.ToolDock
-                Viewport=$studioShell.ViewportIsland; Status=$studioShell.StatusIsland
-            }).GetEnumerator()) {
-                $origin = $entry.Value.TranslatePoint(
-                    [System.Windows.Point]::new(0,0), $root)
-                $result[$entry.Key] = [System.Windows.Rect]::new(
-                    $origin.X, $origin.Y, $entry.Value.ActualWidth,
-                    $entry.Value.ActualHeight)
-            }
-        } finally {
-            $measurementHost.Children.Remove($root)
-            $win.Content = $root
-            $win.UpdateLayout()
-        }
-        $result
     }.GetNewClosure()
     $responsiveSizeChanged = [System.Windows.SizeChangedEventHandler]{
         param($sender,$eventArgs)
@@ -15051,8 +14481,6 @@ function Show-PreviewWindow {
         $imageHost.UpdateLayout()
         try { $scroller.InvalidateScrollInfo() } catch {}
         if ($zoomText) { $zoomText.Text = '{0:P0}' -f $s }
-        $brandZoomText = $win.FindName('BrandZoomText')
-        if ($brandZoomText) { $brandZoomText.Text = '{0:P0}' -f $s }
         Render-PreviewInteraction
     }.GetNewClosure()
 
@@ -15755,7 +15183,6 @@ function Show-PreviewWindow {
         & $applyPresentationEffect ([pscustomobject]@{ Name='Close' })
     }.GetNewClosure())
 
-    $script:CurrentPreviewWindow = $win
     $previewHelper = New-Object System.Windows.Interop.WindowInteropHelper $win
     # SourceInitialized fires once the OS hwnd exists but before the window
     # paints. Register here so a window-capture triggered with the preview
@@ -15780,7 +15207,6 @@ function Show-PreviewWindow {
             $script:ActivePreviewContext = $null
         }
         try { Unregister-SelfWindowHandle -Hwnd $previewHelper.Handle } catch {}
-        $script:CurrentPreviewWindow = $null
         # Preview owns the original only after the transfer callback succeeds.
         # The one-shot guard protects exceptional close paths from re-disposal.
         if ($previewLifecycle.OwnershipAccepted -and -not $previewLifecycle.BitmapDisposed) {
@@ -15803,7 +15229,6 @@ function Show-PreviewWindow {
         $kit = @{
             Win            = $win
             Context        = $previewContext
-            ResponsiveMode = $previewContext.ModeState
             CommandRouter  = $previewContext.CommandRouter
             StudioRoot     = $studioShell.StudioRoot
             State          = $state
@@ -15815,29 +15240,18 @@ function Show-PreviewWindow {
             InteractionLayer = $interactionLayer
             SelectionLayer = $selectionLayer
             HighlightLayer = $highlightLayer
-            BrandIsland    = $studioShell.BrandIsland
-            ActionsIsland  = $studioShell.ActionsIsland
             PropertyIsland = $studioShell.PropertyIsland
             ToolDock       = $studioShell.ToolDock
             ViewportIsland = $studioShell.ViewportIsland
             StatusIsland   = $studioShell.StatusIsland
-            ActionOrder    = [string[]]@('CopyAndClose','Save','Pin','Close')
             SplitControls  = $previewContext.SplitControls
-            ToolOrder      = $previewContext.ToolOrder
-            MoreState      = $previewContext.MoreState
             PropertyState  = $previewContext.PropertyState
             SetResponsiveMode = $setResponsiveMode
-            SetPropertyIsland = $setPropertyIsland
             SetStudioTool   = $setStudioTool
             SyncPresentationCommandState = $syncPresentationCommandState
             SetSelectedAnnotation = $setSelectedAnnotation
             SetStatus       = $previewContext.SetStatus
             ClearStatus     = $previewContext.ClearStatus
-            GetIslandBounds = $getIslandBounds
-            ResizeHitTest  = $resizeHitTest
-            ToggleMaximize = $toggleMaximize
-            BeginWindowDrag = $beginWindowDrag
-            ShowSystemMenu = $showSystemMenu
             ZoomText       = $zoomText
             HighlightBtn   = $highlightBtn
             RectBtn        = $rectBtn
@@ -15856,22 +15270,17 @@ function Show-PreviewWindow {
             UpdateDraw     = $updateDraw
             FinishDraw     = $finishDraw
             PlaceStep      = $placeStep
-            ApplySplitSubtype = $applySplitSubtype
             GetToolProperties = $getToolProperties
             OpenText       = $openText
             HandleMouseDown = $handleMouseDown
-            HandleMouseMove = $handleMouseMove
-            HandleMouseUp = $handleMouseUp
             HandlePreviewKeyDown = $handlePreviewKeyDown
             BeginSelectGesture = $beginSelectGesture
             UpdateSelectGesture = $updateSelectGesture
             CompleteSelectGesture = $completeSelectGesture
-            CancelSelectGesture = $cancelSelectGesture
             BeginCropDraft = $beginCropDraft
             GetCropHandleAt = $getCropHandleAt
             UpdateCropDraft = $updateCropDraft
             ApplyCropDraft = $applyCropDraft
-            CancelCropDraft = $cancelCropDraft
             ResetCrop = $resetCrop
             PickColor       = $pickColor
             Render         = ${function:script:Render-Annotations}
@@ -15915,7 +15324,6 @@ function Show-PreviewWindow {
         $previewLifecycle.Result = 'Failed'
         try { $win.Close() } catch {}
     }
-    $script:CurrentPreviewWindow = $null
     return $previewLifecycle.Result
 }
 
@@ -17356,14 +16764,10 @@ function New-SnipTrayRenderer {
 # are 28 px, the shortcut sits right-aligned in tertiary ink, the icons are the
 # editor's 1.5 px line style drawn at the menu's own scale. High Contrast keeps
 # the stock renderer and the system colours, and draws no icons.
-# -ThemeMode is recorded on the menu's Tag for the suite (the tray rebuilds its
-# menu per open) but nothing is painted from it.
 function New-SnipTrayMenu {
     [CmdletBinding()]
     param(
-        [Parameter(Mandatory)] $Context,
-        [ValidateSet('Light','Dark')]
-        [string]$ThemeMode = 'Dark'
+        [Parameter(Mandatory)] $Context
     )
 
     foreach ($requiredService in 'SubmitRequest','OpenSettings','OpenAbout','Exit') {
@@ -17707,7 +17111,6 @@ function New-SnipTrayMenu {
     $rootWindowState = $dropDownLifecycles[0]
 
     $state = [pscustomobject]@{
-        ThemeMode = $ThemeMode
         OwnerDrawn = $false
         PrimaryOrder = [string[]]@('Smart','Full','Window','Display','Settings','About','Exit')
         Order = [string[]]@(
@@ -17801,8 +17204,6 @@ $hotkeyForm.StartPosition = 'Manual'
 $hotkeyForm.Location = New-Object System.Drawing.Point -2000, -2000
 
 $HOTKEY_SMART = 1
-
-$WM_HOTKEY = 0x0312
 
 if (-not ('HotkeyWindow' -as [type])) {
     $nativeWindowSrc = @'
