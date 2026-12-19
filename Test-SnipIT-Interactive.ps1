@@ -2387,13 +2387,13 @@ Describe 'Idle warm-up' {
             else { '?' }
         }
         Should-Be ($steps -join ',') ('Capture.Native,Capture.Layout,Capture.RemoteSession,' +
-            'Capture.Grab,Overlay.Class,Overlay.Session,Capture.Imaging,' +
+            'Overlay.Class,Overlay.Session,Capture.Imaging,' +
             'Theme.Icon,Theme.Fluent,Theme.Dictionary,Capture.Names')
-        # A capture that already ran paid for the grab and the overlay.
-        foreach ($index in 3, 4, 5) { Should-BeTrue ($text[$index] -match 'Test-SnipCaptureHasRun') }
+        # A capture that already ran paid for the overlay.
+        foreach ($index in 3, 4) { Should-BeTrue ($text[$index] -match 'Test-SnipCaptureHasRun') }
     }
 
-    It 'skips the grab and the overlay warm-up once a capture has run' {
+    It 'skips the overlay warm-up once a capture has run' {
         $saved = $script:CaptureCoordinator
         try {
             $script:CaptureCoordinator = $null
@@ -2427,7 +2427,7 @@ Describe 'Idle warm-up' {
             }
             Start-SnipIdleWarmup -Actions $wrapped
             & $drain
-            Should-Be ($ran -join ',') '0,1,2,3,4,5,6,7,8,9,10'
+            Should-Be ($ran -join ',') '0,1,2,3,4,5,6,7,8,9'
             Should-BeTrue ($script:SnipThemeDictionary -is [System.Windows.ResourceDictionary])
             Should-BeTrue $script:SnipDisplayTopologyCache.NamesResolved
             Should-BeTrue ($null -eq $script:SnipThemeWarmupWindow)
@@ -2443,6 +2443,59 @@ Describe 'Idle warm-up' {
             $script:SnipThemeDictionary = $savedTheme
             $script:SnipDisplayTopologyCache = $savedTopology
         }
+    }
+}
+
+Describe 'Idle warm-up never reads the screen' {
+    # A capture happens only when the user asks for one: a security or
+    # data-loss-prevention tool can see an unprompted screen grab, whatever is
+    # done with the copy. Warm-up steps swallow their own errors, so the stand-in
+    # records the call instead of relying on the throw to surface.
+    It 'runs every registered step without calling the screen-grab path' {
+        $savedCoordinator = $script:CaptureCoordinator
+        $savedTheme = $script:SnipThemeDictionary
+        $savedTopology = $script:SnipDisplayTopologyCache
+        $grabs = [System.Collections.Generic.List[string]]::new()
+        $script:SnipWarmupScreenGrabs = $grabs
+        try {
+            # No capture has run, so the steps a capture would skip run too.
+            $script:CaptureCoordinator = $null
+            $script:SnipThemeDictionary = $null
+            $script:SnipDisplayTopologyCache = $null
+            # Scoped to this It block, so nothing outside sees the stand-in.
+            function New-ScreenBitmap {
+                param([int]$X, [int]$Y, [int]$Width, [int]$Height)
+                $script:SnipWarmupScreenGrabs.Add("${Width}x$Height at $X,$Y")
+                throw 'the idle warm-up must never grab the screen'
+            }
+            $ran = 0
+            foreach ($action in $script:SnipIdleWarmupActions) { & $action; $ran++ }
+            Should-Be $ran $script:SnipIdleWarmupActions.Count
+            Should-Be ($grabs -join '; ') ''
+            Should-BeTrue ($script:SnipIdleWarmupActions.Count -ge 10)
+        } finally {
+            Remove-Variable SnipWarmupScreenGrabs -Scope Script -ErrorAction Ignore
+            $script:CaptureCoordinator = $savedCoordinator
+            $script:SnipThemeDictionary = $savedTheme
+            $script:SnipDisplayTopologyCache = $savedTopology
+        }
+    }
+
+    It 'keeps every warm-up step free of the screen-read APIs' {
+        # Also covers a step the run above cannot reach on this machine.
+        foreach ($name in 'Initialize-SnipCaptureWarmup', 'Initialize-SnipOverlayWarmup', 'Initialize-SnipThemeWarmup') {
+            $body = (Get-Command $name -CommandType Function).ScriptBlock.ToString()
+            Should-BeFalse ($body -match 'New-ScreenBitmap|CopyFromScreen|BitBlt|GetDC|GetWindowDC|PrintWindow')
+        }
+        $registered = ($script:SnipIdleWarmupActions | ForEach-Object { $_.ToString() }) -join "`n"
+        Should-BeFalse ($registered -match 'New-ScreenBitmap|CopyFromScreen|BitBlt|Grab')
+    }
+
+    It 'no longer offers a grab step' {
+        $names = (Get-Command Initialize-SnipCaptureWarmup).Parameters['Step'].Attributes |
+            Where-Object { $_ -is [System.Management.Automation.ValidateSetAttribute] } |
+            ForEach-Object { $_.ValidValues }
+        Should-Be ($names -join ',') 'Native,Layout,RemoteSession,Imaging,Names'
     }
 }
 
@@ -2867,7 +2920,7 @@ Describe 'Display topology cache' {
     It 'warms the capture path without throwing and leaves a named topology cached' {
         $script:SnipDisplayTopologyCache = $null
         $timings = Initialize-SnipCaptureWarmup
-        Should-Be (@($timings.PSObject.Properties.Name) -join ',') 'Native,Layout,RemoteSession,Grab,Imaging,Names'
+        Should-Be (@($timings.PSObject.Properties.Name) -join ',') 'Native,Layout,RemoteSession,Imaging,Names'
         foreach ($property in $timings.PSObject.Properties) { Should-BeTrue ($property.Value -ge 0) }
         Should-BeTrue $script:SnipDisplayTopologyCache.NamesResolved
         $cached = $script:SnipDisplayTopologyCache.Topology

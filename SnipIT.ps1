@@ -7736,13 +7736,13 @@ function Test-SnipCaptureHasRun {
 # to the editor with and the theme the editor and Settings are built on (the
 # overlay uses neither), and last the WMI monitor names, which only the tray's
 # Display menu and the widget show. Each step holds the UI thread for well
-# under 250 ms. The grab and the overlay steps are skipped once a capture has
-# run, since that paid for them.
+# under 250 ms. The overlay steps are skipped once a capture has run, since
+# that paid for them. Nothing here ever reads the screen: a capture happens
+# only when the user asks for one.
 $script:SnipIdleWarmupActions.AddRange([scriptblock[]]@(
     { [void](Initialize-SnipCaptureWarmup -Step Native) }
     { [void](Initialize-SnipCaptureWarmup -Step Layout) }
     { [void](Initialize-SnipCaptureWarmup -Step RemoteSession) }
-    { if (-not (Test-SnipCaptureHasRun)) { [void](Initialize-SnipCaptureWarmup -Step Grab) } }
     { if (-not (Test-SnipCaptureHasRun)) { [void](Initialize-SnipOverlayWarmup -Step Class) } }
     { if (-not (Test-SnipCaptureHasRun)) { [void](Initialize-SnipOverlayWarmup -Step Session) } }
     { [void](Initialize-SnipCaptureWarmup -Step Imaging) }
@@ -10011,16 +10011,17 @@ function Initialize-SnipCaptureWarmup {
     # Pays the one-time costs of the capture path ahead of the first capture,
     # so it is as fast as the fifth, in steps: the display-change watch and
     # the first DWM wait (Native), the display layout a capture reads
-    # (Layout), the remote-session probes (RemoteSession), a first full-size
-    # grab: GDI+ and the large allocations (Grab), the WPF imaging a capture
-    # is handed to the editor with (Imaging), and the WMI monitor names only
-    # the tray's Display menu and the widget show (Names). -Step runs the ones
+    # (Layout), the remote-session probes (RemoteSession), the WPF imaging a
+    # capture is handed to the editor with (Imaging), and the WMI monitor
+    # names only the tray's Display menu and the widget show (Names). None of
+    # them reads a pixel of the screen: grabbing it unasked, even to throw the
+    # copy away, is something a security tool can see. -Step runs the ones
     # named, in that order; the idle warm-up runs one per idle moment. Never
     # throws; returns the time each step took.
     [CmdletBinding()]
     param(
-        [ValidateSet('Native', 'Layout', 'RemoteSession', 'Grab', 'Imaging', 'Names')]
-        [string[]]$Step = @('Native', 'Layout', 'RemoteSession', 'Grab', 'Imaging', 'Names')
+        [ValidateSet('Native', 'Layout', 'RemoteSession', 'Imaging', 'Names')]
+        [string[]]$Step = @('Native', 'Layout', 'RemoteSession', 'Imaging', 'Names')
     )
 
     $steps = [ordered]@{
@@ -10031,11 +10032,6 @@ function Initialize-SnipCaptureWarmup {
         }
         Layout = { [void](Get-SnipDisplayTopology -SkipNameLookup) }
         RemoteSession = { [void](Test-SnipRemoteSession) }
-        Grab = {
-            $bounds = (Get-SnipDisplayTopology -SkipNameLookup).VirtualPhysicalBounds
-            (New-ScreenBitmap -X $bounds.X -Y $bounds.Y `
-                -Width $bounds.Width -Height $bounds.Height).Dispose()
-        }
         # The overlay no longer needs a BitmapSource; only the editor does, so
         # a small bitmap pays the one-time cost without a second full-size copy.
         Imaging = {
@@ -10071,7 +10067,8 @@ function Initialize-SnipOverlayNative {
 
 function Initialize-SnipOverlayWarmup {
     # Pays the native Smart overlay's one-time costs ahead of the first
-    # capture, in steps: the window class and the first z-order walk the hover
+    # capture without reading the screen (the session works on an in-memory
+    # bitmap and the window walk reads only window rectangles), in steps: the window class and the first z-order walk the hover
     # targets come from (Class), and a hidden, window-less session that copies,
     # darkens, drags and renders a small snapshot, which loads GDI+'s text and
     # imaging paths and the parallel row loops (Session). -Step runs the ones
