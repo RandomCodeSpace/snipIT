@@ -131,10 +131,78 @@ Describe 'Get-InstallPaths'
 It 'computes AppDir under LocalAppData and shortcut paths' {
     $p = Get-InstallPaths -LocalAppData '/tmp/lad' -DesktopDir '/tmp/d' -StartupDir '/tmp/s'
     ShouldBe $p.AppDir          (Join-Path '/tmp/lad' 'SnipIT')
-    ShouldBe $p.ScriptPath      (Join-Path (Join-Path '/tmp/lad' 'SnipIT') 'SnipIT.ps1')
+    ShouldBe $p.LegacyScriptPath (Join-Path (Join-Path '/tmp/lad' 'SnipIT') 'SnipIT.ps1')
     ShouldBe $p.Marker          (Join-Path (Join-Path '/tmp/lad' 'SnipIT') '.installed')
     ShouldBe $p.DesktopShortcut (Join-Path '/tmp/d' 'SnipIT.lnk')
     ShouldBe $p.StartupShortcut (Join-Path '/tmp/s' 'SnipIT.lnk')
+}
+
+It 'points the script path at the running script, not at the app folder' {
+    $running = [System.IO.Path]::GetFullPath((Join-Path ([IO.Path]::GetTempPath()) 'elsewhere/SnipIT.ps1'))
+    $p = Get-InstallPaths -LocalAppData '/tmp/lad' -DesktopDir '/tmp/d' -StartupDir '/tmp/s' `
+        -ScriptPath $running
+    ShouldBe $p.ScriptPath $running
+    ShouldBeTrue ($p.ScriptPath -ne $p.LegacyScriptPath)
+}
+It 'has no script path when there is no script file on disk' {
+    foreach ($none in $null, '') {
+        $p = Get-InstallPaths -LocalAppData '/tmp/lad' -ScriptPath $none
+        ShouldBe $p.ScriptPath $null
+    }
+}
+
+Describe 'Remove-SnipLegacyScriptCopy'
+function New-LegacyCopyCase {
+    $root = Join-Path ([IO.Path]::GetTempPath()) ('snipit-legacy-' + [guid]::NewGuid())
+    $paths = Get-InstallPaths -LocalAppData $root
+    New-Item -ItemType Directory -Force -Path $paths.AppDir | Out-Null
+    Set-Content -LiteralPath $paths.LegacyScriptPath -Value '# old copy'
+    [pscustomobject]@{ Root = $root; Paths = $paths; Log = [Collections.Generic.List[string]]::new() }
+}
+It 'deletes the old copy when another script is running, and logs one line' {
+    $case = New-LegacyCopyCase
+    try {
+        $other = Join-Path $case.Root 'Downloads/SnipIT.ps1'
+        $log = $case.Log
+        ShouldBeTrue (Remove-SnipLegacyScriptCopy -Paths $case.Paths -RunningScriptPath $other `
+            -Log { param($m) $log.Add($m) }.GetNewClosure())
+        ShouldBeFalse (Test-Path -LiteralPath $case.Paths.LegacyScriptPath)
+        ShouldBe $log.Count 1
+        # Idempotent: nothing left, nothing logged.
+        ShouldBeFalse (Remove-SnipLegacyScriptCopy -Paths $case.Paths -RunningScriptPath $other `
+            -Log { param($m) $log.Add($m) }.GetNewClosure())
+        ShouldBe $log.Count 1
+    } finally { Remove-Item -LiteralPath $case.Root -Recurse -Force -ErrorAction SilentlyContinue }
+}
+It 'leaves the file alone when it is the running script, whatever the casing' {
+    $case = New-LegacyCopyCase
+    try {
+        $log = $case.Log
+        $spelling = $case.Paths.LegacyScriptPath.ToUpperInvariant()
+        $same = if ($IsWindows) { $spelling } else { $case.Paths.LegacyScriptPath }
+        ShouldBeFalse (Remove-SnipLegacyScriptCopy -Paths $case.Paths -RunningScriptPath $same `
+            -Log { param($m) $log.Add($m) }.GetNewClosure())
+        ShouldBeTrue (Test-Path -LiteralPath $case.Paths.LegacyScriptPath)
+        ShouldBe $log.Count 0
+    } finally { Remove-Item -LiteralPath $case.Root -Recurse -Force -ErrorAction SilentlyContinue }
+}
+It 'keeps the old copy when there is no running script file to point shortcuts at' {
+    $case = New-LegacyCopyCase
+    try {
+        ShouldBeFalse (Remove-SnipLegacyScriptCopy -Paths $case.Paths -RunningScriptPath $null `
+            -Log { param($m) throw 'unexpected log' })
+        ShouldBeTrue (Test-Path -LiteralPath $case.Paths.LegacyScriptPath)
+    } finally { Remove-Item -LiteralPath $case.Root -Recurse -Force -ErrorAction SilentlyContinue }
+}
+It 'never throws when the delete fails' {
+    $case = New-LegacyCopyCase
+    try {
+        # A directory at the legacy path cannot be removed as a file.
+        Remove-Item -LiteralPath $case.Paths.LegacyScriptPath -Force
+        New-Item -ItemType Directory -Path $case.Paths.LegacyScriptPath | Out-Null
+        ShouldBeFalse (Remove-SnipLegacyScriptCopy -Paths $case.Paths `
+            -RunningScriptPath (Join-Path $case.Root 'x/SnipIT.ps1') -Log { param($m) throw 'log failed too' })
+    } finally { Remove-Item -LiteralPath $case.Root -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
 Describe 'Get-ShortcutArguments'

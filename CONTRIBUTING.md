@@ -8,7 +8,7 @@ Thanks for considering a contribution. snipIT is a Windows WPF application deliv
 git clone https://github.com/RandomCodeSpace/snipIT.git
 cd snipIT
 
-# Run the app
+# Run the app in place (never copied; the shortcuts it writes point at this file)
 pwsh -NoProfile -Sta -File ./SnipIT.ps1
 
 # Cross-platform tests: pure logic, presentation and display topology
@@ -18,7 +18,7 @@ pwsh -NoProfile -File ./Test-SnipIT.ps1
 pwsh -NoProfile -Sta -File ./Test-SnipIT-Interactive.ps1
 ```
 
-`SnipIT.ps1` is the single authoritative source — edit it directly. There is no build step, no code generation, and no companion source tree; every window's XAML is embedded in the script as a here-string. The portable suite dot-sources `SnipIT.ps1 -CoreOnly`, which loads the portable logic and returns before any Windows-only code loads.
+`SnipIT.ps1` runs from wherever it is stored: it is never copied, and `%LOCALAPPDATA%\SnipIT` holds only data (settings, logs, icon, shortcut stamps). `SnipIT.ps1` is the single authoritative source — edit it directly. There is no build step, no code generation, and no companion source tree; every window's XAML is embedded in the script as a here-string. The portable suite dot-sources `SnipIT.ps1 -CoreOnly`, which loads the portable logic and returns before any Windows-only code loads.
 
 ## Reporting
 

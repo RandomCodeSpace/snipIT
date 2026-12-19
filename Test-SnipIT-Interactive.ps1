@@ -1694,9 +1694,12 @@ Describe 'Startup shortcut synchronization' {
     $startup = Join-Path $root 'Startup'
     $pictures = Join-Path $root 'Pictures'
     New-Item -ItemType Directory -Force -Path $root, $desktop, $startup, $pictures | Out-Null
-    $paths = Get-InstallPaths -LocalAppData $root -DesktopDir $desktop -StartupDir $startup
+    $runningScript = Join-Path $root 'Downloads\SnipIT.ps1'
+    New-Item -ItemType Directory -Force -Path (Split-Path $runningScript -Parent) | Out-Null
+    Set-Content -LiteralPath $runningScript -Value '# test launcher'
+    $paths = Get-InstallPaths -LocalAppData $root -DesktopDir $desktop -StartupDir $startup `
+        -ScriptPath $runningScript
     New-Item -ItemType Directory -Force -Path $paths.AppDir | Out-Null
-    Set-Content -LiteralPath $paths.ScriptPath -Value '# test launcher'
 
     It 'creates the Startup shortcut when LaunchAtSignIn is enabled' {
         $settings = Get-SnipDefaultSettings -PicturesDir $pictures
@@ -1705,9 +1708,44 @@ Describe 'Startup shortcut synchronization' {
             Remove-Item Env:SNIPIT_TEST_MODE -ErrorAction SilentlyContinue
             Sync-SnipStartupShortcut -Settings $settings -Paths $paths
             Should-BeTrue (Test-Path -LiteralPath $paths.StartupShortcut)
+            # It launches the running script where it lives, and nothing is
+            # copied into the app folder.
+            $shell = New-Object -ComObject WScript.Shell
+            try {
+                $lnkObject = $shell.CreateShortcut($paths.StartupShortcut)
+                Should-Be $lnkObject.Arguments (Get-ShortcutArguments -ScriptPath $runningScript)
+                [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($lnkObject)
+            } finally {
+                [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($shell)
+            }
+            Should-BeFalse (Test-Path -LiteralPath $paths.LegacyScriptPath)
         } finally {
             $env:SNIPIT_TEST_MODE = $priorTestMode
         }
+    }
+
+    It 'writes no shortcut when there is no script file on disk' {
+        $noScript = Get-InstallPaths -LocalAppData $root -DesktopDir $desktop -StartupDir $startup
+        Remove-Item -LiteralPath $paths.StartupShortcut -Force -ErrorAction SilentlyContinue
+        $settings = Get-SnipDefaultSettings -PicturesDir $pictures
+        $priorTestMode = $env:SNIPIT_TEST_MODE
+        try {
+            Remove-Item Env:SNIPIT_TEST_MODE -ErrorAction SilentlyContinue
+            Sync-SnipStartupShortcut -Settings $settings -Paths $noScript
+            Write-SnipITShortcuts -Paths $noScript -IconPath $null
+            Should-BeFalse (Test-Path -LiteralPath $noScript.StartupShortcut)
+            Should-BeFalse (Test-Path -LiteralPath $noScript.DesktopShortcut)
+        } finally {
+            $env:SNIPIT_TEST_MODE = $priorTestMode
+        }
+    }
+
+    It 'installs by pointing shortcuts at the script, never by copying it' {
+        $copies = @((Get-Command Install-SnipIT).ScriptBlock.Ast.FindAll({
+            param($node) $node -is [System.Management.Automation.Language.CommandAst] -and
+                $node.GetCommandName() -in 'Copy-Item', 'Move-Item'
+        }, $true))
+        Should-Be $copies.Count 0
     }
 
     It 'removes the Startup shortcut when LaunchAtSignIn is disabled' {
@@ -1722,6 +1760,27 @@ Describe 'Startup shortcut synchronization' {
         } finally {
             $env:SNIPIT_TEST_MODE = $priorTestMode
         }
+    }
+
+    It 'uninstall clears the data folder but never the script running inside it' {
+        $inPlaceRoot = Join-Path $root 'uninstall'
+        $inPlace = Get-InstallPaths -LocalAppData $inPlaceRoot -DesktopDir $desktop -StartupDir $startup `
+            -ScriptPath (Join-Path (Join-Path $inPlaceRoot 'SnipIT') 'SnipIT.ps1')
+        New-Item -ItemType Directory -Force -Path (Join-Path $inPlace.AppDir 'logs') | Out-Null
+        Set-Content -LiteralPath $inPlace.ScriptPath -Value '# running here'
+        Set-Content -LiteralPath (Join-Path $inPlace.AppDir 'settings.json') -Value '{}'
+        Set-Content -LiteralPath $inPlace.DesktopShortcut -Value 'lnk'
+        $priorPaths = $script:InstallPaths; $priorHome = $script:AppHomeDir
+        try {
+            $script:InstallPaths = $inPlace; $script:AppHomeDir = $inPlace.AppDir
+            Uninstall-SnipIT
+        } finally {
+            $script:InstallPaths = $priorPaths; $script:AppHomeDir = $priorHome
+        }
+        Should-BeTrue (Test-Path -LiteralPath $inPlace.ScriptPath)
+        Should-BeFalse (Test-Path -LiteralPath (Join-Path $inPlace.AppDir 'settings.json'))
+        Should-BeFalse (Test-Path -LiteralPath (Join-Path $inPlace.AppDir 'logs'))
+        Should-BeFalse (Test-Path -LiteralPath $inPlace.DesktopShortcut)
     }
 
     It 'makes no shortcut writes in SNIPIT_TEST_MODE' {

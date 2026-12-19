@@ -19,6 +19,9 @@
 
     Only one instance runs per Windows session; a second launch reports that and exits.
 
+    The script runs from wherever it is stored and is never copied. The Desktop
+    and Startup shortcuts point at it; %LOCALAPPDATA%\SnipIT holds only data.
+
     Run with -CoreOnly to dot-source cross-platform logic/contracts (used by tests).
 #>
 param([switch]$CoreOnly)
@@ -2698,14 +2701,45 @@ function Get-InstallPaths {
     param(
         [string]$LocalAppData = $env:LOCALAPPDATA,
         [string]$DesktopDir,
-        [string]$StartupDir
+        [string]$StartupDir,
+        # The running script: the one place the shortcuts point at. It is never
+        # copied; $null (no file on disk) means there is nothing to point at.
+        [string]$ScriptPath
     )
     [pscustomobject]@{
         AppDir          = Join-Path $LocalAppData 'SnipIT'
-        ScriptPath      = Join-Path (Join-Path $LocalAppData 'SnipIT') 'SnipIT.ps1'
+        ScriptPath      = if ($ScriptPath) { [System.IO.Path]::GetFullPath($ScriptPath) } else { $null }
+        # Where earlier versions kept a copy of the script; only ever cleaned up.
+        LegacyScriptPath = Join-Path (Join-Path $LocalAppData 'SnipIT') 'SnipIT.ps1'
         Marker          = Join-Path (Join-Path $LocalAppData 'SnipIT') '.installed'
         DesktopShortcut = if ($DesktopDir) { Join-Path $DesktopDir 'SnipIT.lnk' } else { $null }
         StartupShortcut = if ($StartupDir) { Join-Path $StartupDir 'SnipIT.lnk' } else { $null }
+    }
+}
+
+# One-time cleanup of the copy earlier versions left in the app folder. Never
+# touches the running script, never runs without one (the shortcuts would be left
+# pointing at nothing), and never throws: a failed delete only costs a log line.
+function Remove-SnipLegacyScriptCopy {
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param(
+        [Parameter(Mandatory)] [object]$Paths,
+        [AllowNull()] [string]$RunningScriptPath,
+        [scriptblock]$Log = { param($message) Write-SnipDiag -Message $message }
+    )
+
+    try {
+        if ([string]::IsNullOrWhiteSpace($RunningScriptPath)) { return $false }
+        $legacy = [System.IO.Path]::GetFullPath([string]$Paths.LegacyScriptPath)
+        if (-not [System.IO.File]::Exists($legacy)) { return $false }
+        if ($legacy -ieq [System.IO.Path]::GetFullPath($RunningScriptPath)) { return $false }
+        [System.IO.File]::Delete($legacy)
+        & $Log "Removed the obsolete script copy: $legacy"
+        return $true
+    } catch {
+        try { & $Log "Obsolete script copy could not be removed: $($_.Exception.Message)" } catch {}
+        return $false
     }
 }
 
@@ -7746,7 +7780,7 @@ $desktopDir = [Environment]::GetFolderPath('Desktop')
 $startupDir = [Environment]::GetFolderPath('Startup')
 
 $script:InstallPaths = Get-InstallPaths -LocalAppData $env:LOCALAPPDATA `
-    -DesktopDir $desktopDir -StartupDir $startupDir
+    -DesktopDir $desktopDir -StartupDir $startupDir -ScriptPath $script:SnipInstallSourcePath
 
 $script:AppHomeDir = $script:InstallPaths.AppDir
 
@@ -8660,7 +8694,8 @@ function Write-SnipITShortcuts {
         [string]$IconPath
     )
 
-    if ([string]::IsNullOrWhiteSpace([string]$Paths.DesktopShortcut)) { return }
+    if ([string]::IsNullOrWhiteSpace([string]$Paths.DesktopShortcut) -or
+        [string]::IsNullOrWhiteSpace([string]$Paths.ScriptPath)) { return }
     Write-SnipITShortcut -Path $Paths.DesktopShortcut -AppDir $Paths.AppDir `
         -ScriptTarget $Paths.ScriptPath -IconPath $IconPath | Out-Null
 }
@@ -8775,8 +8810,10 @@ function Sync-SnipStartupShortcut {
         [Parameter(Mandatory)] [object]$Paths
     )
 
+    # No script file on disk means nothing for a shortcut to launch.
     if ($env:SNIPIT_TEST_MODE -or
-        [string]::IsNullOrWhiteSpace([string]$Paths.StartupShortcut)) {
+        [string]::IsNullOrWhiteSpace([string]$Paths.StartupShortcut) -or
+        [string]::IsNullOrWhiteSpace([string]$Paths.ScriptPath)) {
         return
     }
 
@@ -8796,21 +8833,20 @@ function Install-SnipIT {
 
     $appDir = $Paths.AppDir
     $marker = $Paths.Marker
-    $target = $Paths.ScriptPath
 
     $fresh = -not (Test-Path $marker)
     New-Item -ItemType Directory -Force -Path $appDir | Out-Null
 
-    # Copy the running script into the per-user app directory unless it is
-    # already the executing copy.
-    $runningFull = [System.IO.Path]::GetFullPath($script:SnipInstallSourcePath)
-    $targetFull  = [System.IO.Path]::GetFullPath($target)
-    if ($runningFull -ne $targetFull) {
-        Copy-Item -LiteralPath $script:SnipInstallSourcePath -Destination $target -Force
-    }
-
+    # The script is never copied: it runs where it is stored and the shortcuts
+    # point there. Only data lives in the app folder.
     $iconPath = Get-SnipITIconPath
-    Write-SnipITShortcuts -Paths $Paths -IconPath $iconPath
+    if ([string]::IsNullOrWhiteSpace([string]$Paths.ScriptPath)) {
+        Write-SnipDiag -Message 'No script file on disk: shortcuts were not written'
+    } else {
+        Write-SnipITShortcuts -Paths $Paths -IconPath $iconPath
+        # After the shortcuts are repointed, so none is left on the old copy.
+        [void](Remove-SnipLegacyScriptCopy -Paths $Paths -RunningScriptPath $Paths.ScriptPath)
+    }
 
     # Rewriting the .lnk above is not enough on its own: the shell caches icon
     # bitmaps per source module, and only SHCNE_ASSOCCHANGED drops the one it
@@ -8825,10 +8861,15 @@ function Uninstall-SnipIT {
     Remove-Item -Force -ErrorAction SilentlyContinue `
         $script:InstallPaths.DesktopShortcut,
         $script:InstallPaths.StartupShortcut
-    # Remove the app's user-scoped LocalAppData contents.
+    # Remove the app's user-scoped LocalAppData contents, but never the script
+    # itself (nor a folder holding it): it may be running from in here.
     if (Test-Path $script:AppHomeDir) {
-        Get-ChildItem -LiteralPath $script:AppHomeDir -Force |
-            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+        $running = [string]$script:InstallPaths.ScriptPath
+        Get-ChildItem -LiteralPath $script:AppHomeDir -Force | Where-Object {
+            -not $running -or ($running -ine $_.FullName -and
+                -not $running.StartsWith($_.FullName + [System.IO.Path]::DirectorySeparatorChar,
+                    [System.StringComparison]::OrdinalIgnoreCase))
+        } | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
     }
 }
 
@@ -17767,7 +17808,7 @@ $exitApplication = {
 
 $uninstallApplication = {
     $response = [System.Windows.Forms.MessageBox]::Show(
-        'Remove SnipIT shortcuts and AppData folder?',
+        'Remove SnipIT shortcuts and its AppData folder? The script file itself is not deleted.',
         'Uninstall SnipIT', 'YesNo', 'Warning')
     if ($response -eq 'Yes') {
         Set-SnipShuttingDown
