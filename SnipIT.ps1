@@ -2668,6 +2668,29 @@ function Get-SnipSnapshotCropRectangle {
     }
 }
 
+# -Bounds' X, Y, Width and Height as integers, or $null when one of them is
+# missing or is not a number. -AwayFromZero rounds halves up rather than to even.
+function ConvertTo-SnipPixelBounds {
+    [CmdletBinding()]
+    param([AllowNull()] $Bounds, [switch]$AwayFromZero)
+
+    if ($null -eq $Bounds) { return $null }
+    $values = [int[]]::new(4)
+    $names = 'X', 'Y', 'Width', 'Height'
+    for ($index = 0; $index -lt 4; $index++) {
+        $property = $Bounds.PSObject.Properties[$names[$index]]
+        if ($null -eq $property) { return $null }
+        try {
+            $values[$index] = if ($AwayFromZero) {
+                [int][math]::Round([double]$property.Value, 0, [MidpointRounding]::AwayFromZero)
+            } else { [int]$property.Value }
+        } catch { return $null }
+    }
+    [pscustomobject][ordered]@{
+        X = $values[0]; Y = $values[1]; Width = $values[2]; Height = $values[3]
+    }
+}
+
 function Test-CaptureRectValid {
     param(
         [Parameter(Mandatory)] [int]$Width,
@@ -9652,11 +9675,6 @@ $script:ActivePreviewContext = $null
 
 }
 
-function Get-VirtualScreenBounds {
-    $vs = [System.Windows.Forms.SystemInformation]::VirtualScreen
-    [pscustomobject]@{ X=$vs.X; Y=$vs.Y; Width=$vs.Width; Height=$vs.Height }
-}
-
 function Get-SnipPhysicalCursorPosition {
     # Returns $null rather than throwing: every caller has a sane answer for
     # "we do not know where the pointer is".
@@ -10554,39 +10572,12 @@ function Show-SmartOverlaySet {
         }
 
         if ($context.SurfaceResult -eq 'Completed') {
-            $validSelection = $null -ne $context.Selection
-            if ($validSelection) {
-                foreach ($propertyName in 'X','Y','Width','Height') {
-                    if ($null -eq $context.Selection.PSObject.Properties[$propertyName]) {
-                        $validSelection = $false
-                        break
-                    }
-                }
-            }
-            if ($validSelection) {
-                try {
-                    $selection = [pscustomobject][ordered]@{
-                        X = [int][math]::Round([double]$context.Selection.X, 0,
-                            [MidpointRounding]::AwayFromZero)
-                        Y = [int][math]::Round([double]$context.Selection.Y, 0,
-                            [MidpointRounding]::AwayFromZero)
-                        Width = [int][math]::Round([double]$context.Selection.Width, 0,
-                            [MidpointRounding]::AwayFromZero)
-                        Height = [int][math]::Round([double]$context.Selection.Height, 0,
-                            [MidpointRounding]::AwayFromZero)
-                    }
-                    $validSelection = Test-CaptureRectValid `
-                        -Width $selection.Width -Height $selection.Height
-                } catch {
-                    $validSelection = $false
-                }
-            }
-            if (-not $validSelection) {
+            $selection = ConvertTo-SnipPixelBounds -Bounds $context.Selection -AwayFromZero
+            if ($null -eq $selection -or -not (Test-CaptureRectValid `
+                    -Width $selection.Width -Height $selection.Height)) {
                 $context.SurfaceResult = 'UserCancelled'
                 $selection = $null
             }
-        } else {
-            $selection = $null
         }
         # Crop the frozen snapshot the user actually selected on. Re-grabbing
         # the live screen after the overlays close loses menus and tooltips
@@ -10677,8 +10668,8 @@ function New-SnipRuntimeCaptureServices {
             Show-SmartOverlay -OnSurfaceReady $onSurfaceReady `
                 -DisplayTopology $displayTopology
         },
-        [scriptblock]$GetMonitorDescriptors,
-        [scriptblock]$GetVirtualBounds = { Get-VirtualScreenBounds },
+        # Accepted and ignored: the topology carries the virtual bounds.
+        [scriptblock]$GetVirtualBounds,
         [scriptblock]$GetTopology,
         [scriptblock]$ResolveWindow = {
             $foreground = [Native]::GetForegroundWindow()
@@ -10688,6 +10679,7 @@ function New-SnipRuntimeCaptureServices {
             $trackerAvailable = $null -ne ('SnipForegroundTracker' -as [type])
             $fallback = if ($trackerAvailable) {
                 [SnipForegroundTracker]::GetLastExternalWindow()
+        $selection = $null
             } else { [IntPtr]::Zero }
             $foregroundIsSelf = $trackerAvailable -and
                 [SnipForegroundTracker]::IsOwnProcessWindow($foreground)
@@ -10738,40 +10730,16 @@ function New-SnipRuntimeCaptureServices {
     )
 
     $smartOverlayForCapture = $SmartOverlay
-    $getMonitorDescriptorsForCapture = $GetMonitorDescriptors
-    $getVirtualBoundsForCapture = $GetVirtualBounds
     $getTopologyForCapture = $GetTopology
     $resolveWindowForCapture = $ResolveWindow
     $hideWindowsForCapture = $HideWindows
     $restoreWindowsForCapture = $RestoreWindows
     $captureRectangleForCapture = $CaptureRectangle
     $notifyFailureForCapture = $NotifyFailure
-    $useInjectedDescriptors = $PSBoundParameters.ContainsKey('GetMonitorDescriptors')
-    $useCompatibilityVirtualBounds = $PSBoundParameters.ContainsKey('GetVirtualBounds') -and
-        -not $PSBoundParameters.ContainsKey('GetMonitorDescriptors') -and
-        -not $PSBoundParameters.ContainsKey('GetTopology')
     $resolveTopology = {
         if ($null -ne $getTopologyForCapture) {
             $output = @(& $getTopologyForCapture)
             $topology = if ($output.Count) { $output[-1] } else { $null }
-        } elseif ($useCompatibilityVirtualBounds) {
-            $boundsOutput = @(& $getVirtualBoundsForCapture)
-            $bounds = if ($boundsOutput.Count) { $boundsOutput[-1] } else { $null }
-            if ($null -eq $bounds) {
-                throw [InvalidOperationException]::new('Virtual screen bounds are unavailable.')
-            }
-            $topology = New-SnipDisplayTopology -MonitorDescriptors @(
-                [pscustomobject][ordered]@{
-                    Id='virtual-screen'; X=[int]$bounds.X; Y=[int]$bounds.Y
-                    Width=[int]$bounds.Width; Height=[int]$bounds.Height
-                    WorkX=[int]$bounds.X; WorkY=[int]$bounds.Y
-                    WorkWidth=[int]$bounds.Width; WorkHeight=[int]$bounds.Height
-                    DpiX=96.0; DpiY=96.0; IsPrimary=$true
-                }
-            )
-        } elseif ($useInjectedDescriptors) {
-            $descriptors = @(& $getMonitorDescriptorsForCapture)
-            $topology = New-SnipDisplayTopology -MonitorDescriptors $descriptors
         } else {
             $topology = Get-SnipDisplayTopology -SkipNameLookup
         }
@@ -10825,38 +10793,8 @@ function New-SnipRuntimeCaptureServices {
         # Foreground HWND and bounds are deliberately resolved for every fresh
         # Window request, immediately before that request's snapshot.
         $descriptor = & $resolveWindowForCapture
-        $validDescriptor = $null -ne $descriptor
-        $captureDescriptor = $null
-        if ($validDescriptor) {
-            foreach ($propertyName in 'X','Y','Width','Height') {
-                if ($null -eq $descriptor.PSObject.Properties[$propertyName]) {
-                    $validDescriptor = $false
-                    break
-                }
-            }
-        }
-        if ($validDescriptor) {
-            try {
-                $x = [int]$descriptor.X
-                $y = [int]$descriptor.Y
-                $width = [int]$descriptor.Width
-                $height = [int]$descriptor.Height
-                $validDescriptor = ($width -gt 0 -and $height -gt 0)
-                if ($validDescriptor) {
-                    $hwndProperty = $descriptor.PSObject.Properties['Hwnd']
-                    $captureDescriptor = [pscustomobject][ordered]@{
-                        Hwnd = if ($null -ne $hwndProperty) { $hwndProperty.Value } else { $null }
-                        X = $x
-                        Y = $y
-                        Width = $width
-                        Height = $height
-                    }
-                }
-            } catch {
-                $validDescriptor = $false
-            }
-        }
-        if (-not $validDescriptor) {
+        $bounds = ConvertTo-SnipPixelBounds -Bounds $descriptor
+        if ($null -eq $bounds -or $bounds.Width -le 0 -or $bounds.Height -le 0) {
             return (& $newCaptureFailure 'No capturable active window' `
                 'SnipIT.NoCapturableActiveWindow')
         }
@@ -10950,35 +10888,11 @@ function New-SnipRuntimeCaptureServices {
         }
 
         $selectionProperty = $overlayResult.PSObject.Properties['Selection']
-        $selection = if ($null -ne $selectionProperty) {
-            $selectionProperty.Value
-        } else {
-            $null
-        }
-        $validSelection = $null -ne $selection
-        if ($validSelection) {
-            foreach ($propertyName in 'X','Y','Width','Height') {
-                if ($null -eq $selection.PSObject.Properties[$propertyName]) {
-                    $validSelection = $false
-                    break
-                }
-            }
-        }
-        if ($validSelection) {
-            try {
-                $selectionBounds = [pscustomobject][ordered]@{
-                    X = [int]$selection.X
-                    Y = [int]$selection.Y
-                    Width = [int]$selection.Width
-                    Height = [int]$selection.Height
-                }
-                $validSelection = Test-CaptureRectValid `
-                    -Width $selectionBounds.Width -Height $selectionBounds.Height
-            } catch {
-                $validSelection = $false
-            }
-        }
-        if (-not $validSelection) {
+        $selectionBounds = if ($null -ne $selectionProperty) {
+            ConvertTo-SnipPixelBounds -Bounds $selectionProperty.Value
+        } else { $null }
+        if ($null -eq $selectionBounds -or -not (Test-CaptureRectValid `
+                -Width $selectionBounds.Width -Height $selectionBounds.Height)) {
             if ($null -ne $overlayBitmap) { try { $overlayBitmap.Dispose() } catch {} }
             return [pscustomobject][ordered]@{
                 Result='UserCancelled'; Bitmap=$null; ErrorRecord=$null
@@ -10994,6 +10908,14 @@ function New-SnipRuntimeCaptureServices {
                 DisplayTopology=$topology
             }
             return $overlayBitmap
+        }
+        $hwndProperty = $descriptor.PSObject.Properties['Hwnd']
+        $captureDescriptor = [pscustomobject][ordered]@{
+            Hwnd = if ($null -ne $hwndProperty) { $hwndProperty.Value } else { $null }
+            X = $bounds.X
+            Y = $bounds.Y
+            Width = $bounds.Width
+            Height = $bounds.Height
         }
 
         # An overlay that returns only physical geometry (no snapshot crop)
