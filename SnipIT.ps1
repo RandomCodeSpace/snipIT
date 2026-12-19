@@ -11660,8 +11660,9 @@ function New-SnipSegmentedControl {
 }
 
 # The inspector: the active tool's properties in one section on the right.
-# It is rebuilt from scratch on every tool change; per-tool values live in
-# Context.ToolProperties, so a rebuild always shows what the tool will draw.
+# Each section is built once per window and shown again on later tool changes
+# with its values refreshed; per-tool values live in Context.ToolProperties, so
+# a section always shows what the tool will draw.
 function Set-SnipPropertyIsland {
     [CmdletBinding()]
     param(
@@ -14096,24 +14097,36 @@ function Show-PreviewWindow {
             'NewSnip' { & $platformActions.NewSnip }
         }
     }.GetNewClosure()
+    $toolActivation = @{ Busy = $false; Tool = $null }
     $setStudioTool = {
         param([string]$Tool)
-        $result = Invoke-SnipPresentationIntent `
-            -State $previewContext.PresentationState `
-            -Intent ([pscustomobject]@{ Type='ActivateTool'; Tool=$Tool })
-        foreach ($effect in @($result.Effects | Where-Object Name -eq 'CancelDraft')) {
-            & $applyPresentationEffect $effect
+        # Checking a legacy tool toggle below raises its Checked handler, which
+        # asks for this same tool again while the outer call is still applying
+        # it; the outer call goes on to do all of that work anyway.
+        if ($toolActivation.Busy -and $toolActivation.Tool -eq $Tool) { return }
+        $outerActivation = @{ Busy = $toolActivation.Busy; Tool = $toolActivation.Tool }
+        $toolActivation.Busy = $true; $toolActivation.Tool = $Tool
+        try {
+            $result = Invoke-SnipPresentationIntent `
+                -State $previewContext.PresentationState `
+                -Intent ([pscustomobject]@{ Type='ActivateTool'; Tool=$Tool })
+            foreach ($effect in $result.Effects) {
+                if ([string]$effect.Name -eq 'CancelDraft') { & $applyPresentationEffect $effect }
+            }
+            $previewContext.PresentationState = $result.State
+            $previewContext.ActiveTool = [string]$result.State.ActiveTool
+            $state.ActiveStudioTool = [string]$result.State.ActiveTool
+            foreach ($effect in $result.Effects) {
+                if ([string]$effect.Name -ne 'CancelDraft') { & $applyPresentationEffect $effect }
+            }
+            # Pen/Steps/Blur/Crop are not in the legacy interlock, so their Checked
+            # events never reach the cursor updater; drive it from the one place
+            # every tool change lands.
+            & $updateCursor
+        } finally {
+            $toolActivation.Busy = $outerActivation.Busy
+            $toolActivation.Tool = $outerActivation.Tool
         }
-        $previewContext.PresentationState = $result.State
-        $previewContext.ActiveTool = [string]$result.State.ActiveTool
-        $state.ActiveStudioTool = [string]$result.State.ActiveTool
-        foreach ($effect in @($result.Effects | Where-Object Name -ne 'CancelDraft')) {
-            & $applyPresentationEffect $effect
-        }
-        # Pen/Steps/Blur/Crop are not in the legacy interlock, so their Checked
-        # events never reach the cursor updater; drive it from the one place
-        # every tool change lands.
-        & $updateCursor
     }.GetNewClosure()
     $highlightBtn.Add_Checked({ & $setStudioTool 'Highlight' }.GetNewClosure())
     $textBtn.Add_Checked({ & $setStudioTool 'Text' }.GetNewClosure())
