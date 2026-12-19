@@ -796,6 +796,1446 @@ public static class SnipCaptureNative {
 }
 '@
 
+# The Smart capture overlay's native half: window, input coalescing, hover,
+# dirty-region painting. Compiled with the rest of this region; the warm-up
+# and every capture reach it through Initialize-SnipOverlayNative.
+$script:SnipOverlayNativeSource = @'
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
+using System.Drawing.Text;
+using System.Runtime.InteropServices;
+using System.Threading.Tasks;
+
+// The Smart capture overlay, drawn with GDI. One opaque, borderless, topmost
+// window per monitor paints from two copies of the frozen snapshot -- one
+// darkened once per capture, one bright -- and repaints only what a move
+// changed. Everything here works in physical pixels.
+
+// Pure geometry: no window, no GDI. The suite drives these directly.
+public static class SnipOverlayGeometry
+{
+    // The loupe magnifies an odd-sized patch so one pixel sits dead centre,
+    // at a whole-number zoom so every magnified pixel is the same size.
+    public const int LoupeSource = 15;
+    public const int LoupeZoomDip = 8;
+    public const int LoupeBorderDip = 1;
+    public const int LoupeStripDip = 22;
+    public const int LoupeOffset = 24;
+    public const int LoupeFlipX = 14;
+    public const int LoupeFlipY = 10;
+    public const int ChipGapDip = 8;
+
+    // DIPs to whole physical pixels; anything visible keeps at least one pixel.
+    public static int Px(double dip, double scale)
+    {
+        int value = (int)Math.Round(dip * scale, MidpointRounding.AwayFromZero);
+        return (value < 1 && dip > 0) ? 1 : value;
+    }
+
+    public static Rectangle DragRectangle(Point anchor, Point current)
+    {
+        return Rectangle.FromLTRB(Math.Min(anchor.X, current.X), Math.Min(anchor.Y, current.Y),
+            Math.Max(anchor.X, current.X), Math.Max(anchor.Y, current.Y));
+    }
+
+    // Top-left of the magnified patch in snapshot pixels: centred on the
+    // pointer, clamped inside the snapshot.
+    public static Point LoupeSourceOrigin(Point pointer, Rectangle snapshot, int size)
+    {
+        int half = size / 2;
+        int x = Math.Max(0, Math.Min(snapshot.Width - size, pointer.X - snapshot.X - half));
+        int y = Math.Max(0, Math.Min(snapshot.Height - size, pointer.Y - snapshot.Y - half));
+        return new Point(x, y);
+    }
+
+    // The loupe's first choice, monitor-local: below right of the pointer,
+    // flipped to the other side of it on whichever axis would spill.
+    public static Point LoupeDefault(Point local, Size monitor, Size loupe)
+    {
+        int x = local.X + LoupeOffset;
+        int y = local.Y + LoupeOffset;
+        if (x + loupe.Width > monitor.Width) x = local.X - loupe.Width - LoupeFlipX;
+        if (y + loupe.Height > monitor.Height) y = local.Y - loupe.Height - LoupeFlipY;
+        return new Point(x, y);
+    }
+
+    // Places the loupe on its monitor (monitor-local pixels): the first of five
+    // spots around the pointer that overlaps nothing in -avoid, else the one
+    // that overlaps least, always clamped fully on the monitor.
+    public static Rectangle PlaceLoupe(Point local, Size monitor, Size loupe, Rectangle[] avoid, int avoidCount)
+    {
+        Point first = LoupeDefault(local, monitor, loupe);
+        Rectangle best = Rectangle.Empty;
+        long bestOverlap = long.MaxValue;
+        for (int i = 0; i < 5; i++)
+        {
+            int x, y;
+            switch (i)
+            {
+                case 0: x = first.X; y = first.Y; break;
+                case 1: x = local.X - loupe.Width - LoupeFlipX; y = local.Y - loupe.Height - LoupeFlipY; break;
+                case 2: x = local.X + LoupeOffset; y = local.Y - loupe.Height - LoupeFlipY; break;
+                case 3: x = local.X - loupe.Width - LoupeFlipX; y = local.Y + LoupeOffset; break;
+                default: x = local.X + LoupeOffset; y = local.Y + LoupeOffset; break;
+            }
+            x = Math.Max(0, Math.Min(monitor.Width - loupe.Width, x));
+            y = Math.Max(0, Math.Min(monitor.Height - loupe.Height, y));
+            var candidate = new Rectangle(x, y, loupe.Width, loupe.Height);
+            long overlap = 0;
+            for (int j = 0; j < avoidCount; j++)
+            {
+                Rectangle hit = Rectangle.Intersect(candidate, avoid[j]);
+                if (hit.Width > 0 && hit.Height > 0) overlap += (long)hit.Width * hit.Height;
+            }
+            if (overlap < bestOverlap)
+            {
+                bestOverlap = overlap;
+                best = candidate;
+                if (overlap == 0) break;
+            }
+        }
+        return best;
+    }
+
+    // The live size chip against the bottom-right corner of the selection on
+    // its monitor: below it, else above it, else tucked inside its bottom
+    // edge, right-aligned and always fully on the monitor. Edge: 0 below,
+    // 1 above, 2 inside.
+    public static Rectangle PlaceChip(Rectangle part, Size chip, Size monitor, int gap, out int edge)
+    {
+        int bottom = part.Bottom;
+        int below = bottom + gap;
+        int above = part.Y - chip.Height - gap;
+        int y = below;
+        edge = 0;
+        if (below + chip.Height > monitor.Height)
+        {
+            if (above >= 0) { y = above; edge = 1; }
+            else { y = bottom - chip.Height - gap; edge = 2; }
+        }
+        int x = part.Right - chip.Width;
+        int maxX = Math.Max(0, monitor.Width - chip.Width);
+        int maxY = Math.Max(0, monitor.Height - chip.Height);
+        return new Rectangle(Math.Max(0, Math.Min(maxX, x)), Math.Max(0, Math.Min(maxY, y)), chip.Width, chip.Height);
+    }
+
+    public static string ChipText(int width, int height)
+    {
+        return width.ToString(System.Globalization.CultureInfo.InvariantCulture) + " \u00D7 " +
+            height.ToString(System.Globalization.CultureInfo.InvariantCulture);
+    }
+
+    public static string Hex(int r, int g, int b)
+    {
+        return "#" + (r & 0xFF).ToString("X2") + (g & 0xFF).ToString("X2") + (b & 0xFF).ToString("X2");
+    }
+
+    // Appends the parts of a not covered by b (at most four) to buffer.
+    public static int Subtract(Rectangle a, Rectangle b, Rectangle[] buffer, int count)
+    {
+        if (a.Width <= 0 || a.Height <= 0) return count;
+        Rectangle hit = Rectangle.Intersect(a, b);
+        if (hit.Width <= 0 || hit.Height <= 0) { buffer[count++] = a; return count; }
+        if (hit.Top > a.Top) buffer[count++] = Rectangle.FromLTRB(a.Left, a.Top, a.Right, hit.Top);
+        if (hit.Bottom < a.Bottom) buffer[count++] = Rectangle.FromLTRB(a.Left, hit.Bottom, a.Right, a.Bottom);
+        if (hit.Left > a.Left) buffer[count++] = Rectangle.FromLTRB(a.Left, hit.Top, hit.Left, hit.Bottom);
+        if (hit.Right < a.Right) buffer[count++] = Rectangle.FromLTRB(hit.Right, hit.Top, a.Right, hit.Bottom);
+        return count;
+    }
+
+    // Appends the four strips of the band from -outside pixels outside r to
+    // -inside pixels inside it: what a marquee on r paints.
+    public static int Ring(Rectangle r, int outside, int inside, Rectangle[] buffer, int count)
+    {
+        if (r.Width <= 0 || r.Height <= 0) return count;
+        Rectangle o = Rectangle.Inflate(r, outside, outside);
+        int top = Math.Min(o.Bottom, r.Top + inside);
+        int bottom = Math.Max(top, r.Bottom - inside);
+        buffer[count++] = Rectangle.FromLTRB(o.Left, o.Top, o.Right, top);
+        if (bottom < o.Bottom) buffer[count++] = Rectangle.FromLTRB(o.Left, bottom, o.Right, o.Bottom);
+        if (bottom > top)
+        {
+            int left = Math.Min(o.Right, r.Left + inside);
+            int right = Math.Max(left, r.Right - inside);
+            buffer[count++] = Rectangle.FromLTRB(o.Left, top, left, bottom);
+            if (right < o.Right) buffer[count++] = Rectangle.FromLTRB(right, top, o.Right, bottom);
+        }
+        return count;
+    }
+
+    // What one move invalidates on one monitor, monitor-local pixels: the old
+    // and new marquee bands, the cut-out that appeared or vanished, the old
+    // and new guides, chip, loupe and hint wherever each changed.
+    public static int Dirty(SnipOverlayVisual old, SnipOverlayVisual now, int outside, int inside, Rectangle[] buffer)
+    {
+        int count = 0;
+        if (old.Marquee != now.Marquee)
+        {
+            count = Ring(old.Marquee, outside, inside, buffer, count);
+            count = Ring(now.Marquee, outside, inside, buffer, count);
+        }
+        if (old.Cutout != now.Cutout || old.Fill != now.Fill)
+        {
+            count = Subtract(old.Cutout, now.Cutout, buffer, count);
+            count = Subtract(now.Cutout, old.Cutout, buffer, count);
+            if (old.Fill != now.Fill) { if (!old.Marquee.IsEmpty) buffer[count++] = old.Marquee; if (!now.Marquee.IsEmpty) buffer[count++] = now.Marquee; }
+        }
+        if (old.GuideH != now.GuideH) { count = Add(old.GuideH, buffer, count); count = Add(now.GuideH, buffer, count); }
+        if (old.GuideV != now.GuideV) { count = Add(old.GuideV, buffer, count); count = Add(now.GuideV, buffer, count); }
+        if (old.Chip != now.Chip || old.ChipVersion != now.ChipVersion) { count = Add(old.Chip, buffer, count); count = Add(now.Chip, buffer, count); }
+        if (old.Loupe != now.Loupe || old.LoupeVersion != now.LoupeVersion) { count = Add(old.Loupe, buffer, count); count = Add(now.Loupe, buffer, count); }
+        if (old.Hint != now.Hint) { count = Add(old.Hint, buffer, count); count = Add(now.Hint, buffer, count); }
+        return count;
+    }
+
+    static int Add(Rectangle r, Rectangle[] buffer, int count)
+    {
+        if (r.Width > 0 && r.Height > 0) buffer[count++] = r;
+        return count;
+    }
+}
+
+// What one monitor shows, monitor-local pixels. Empty means not shown.
+public struct SnipOverlayVisual
+{
+    public bool Focused;
+    public bool Fill;          // High Contrast: the selection is a solid highlight
+    public Rectangle Marquee;  // the outlined region (hovered window or selection)
+    public Rectangle Cutout;   // undimmed region
+    public Rectangle GuideH, GuideV;
+    public Rectangle Chip, Loupe, Hint;
+    public int ChipVersion, LoupeVersion;
+}
+
+// Coalesces pointer input onto a fixed 30 Hz grid. A frame is due once the
+// next slot has come; each frame moves the slot one interval on, so steady
+// input renders exactly every interval rather than interval-plus-latency, and
+// a pause restarts the grid at the next input.
+public sealed class SnipFrameGate
+{
+    public double IntervalMs = 1000.0 / 30.0;
+    public bool Pending;
+    double nextSlot = double.NegativeInfinity;
+
+    // Milliseconds until the pending frame is due: 0 now, -1 nothing pending.
+    public double Due(double nowMs)
+    {
+        if (!Pending) return -1;
+        return nowMs >= nextSlot ? 0 : nextSlot - nowMs;
+    }
+
+    public double Input(double nowMs)
+    {
+        Pending = true;
+        return Due(nowMs);
+    }
+
+    public void Rendered(double nowMs)
+    {
+        Pending = false;
+        nextSlot = (double.IsNegativeInfinity(nextSlot) || nowMs - nextSlot >= IntervalMs)
+            ? nowMs + IntervalMs : nextSlot + IntervalMs;
+    }
+}
+
+public sealed class SnipOverlayWindowEntry
+{
+    public IntPtr Hwnd;
+    public Rectangle Bounds;
+}
+
+// One 32 bpp top-down DIB section with a memory DC and a GDI+ view of the
+// same memory, so GDI blits and GDI+ text share one buffer with no copy.
+sealed class SnipDib : IDisposable
+{
+    public int Width, Height;
+    public IntPtr Bits, Hbitmap, Dc, Old;
+    public Bitmap View;
+    public Graphics Graphics;
+
+    public SnipDib(int width, int height, bool premultiplied)
+    {
+        Width = Math.Max(1, width);
+        Height = Math.Max(1, height);
+        var info = new SnipOverlayNative.BITMAPINFOHEADER();
+        info.biSize = Marshal.SizeOf(typeof(SnipOverlayNative.BITMAPINFOHEADER));
+        info.biWidth = Width;
+        info.biHeight = -Height;
+        info.biPlanes = 1;
+        info.biBitCount = 32;
+        Hbitmap = SnipOverlayNative.CreateDIBSection(IntPtr.Zero, ref info, 0, out Bits, IntPtr.Zero, 0);
+        if (Hbitmap == IntPtr.Zero) throw SnipOverlayNative.Failure(Marshal.GetLastWin32Error(), "CreateDIBSection failed");
+        Dc = SnipOverlayNative.CreateCompatibleDC(IntPtr.Zero);
+        Old = SnipOverlayNative.SelectObject(Dc, Hbitmap);
+        View = new Bitmap(Width, Height, Width * 4,
+            premultiplied ? PixelFormat.Format32bppPArgb : PixelFormat.Format32bppRgb, Bits);
+    }
+
+    public Graphics Draw()
+    {
+        if (Graphics == null) Graphics = Graphics.FromImage(View);
+        return Graphics;
+    }
+
+    public void Dispose()
+    {
+        if (Graphics != null) { Graphics.Dispose(); Graphics = null; }
+        if (View != null) { View.Dispose(); View = null; }
+        if (Dc != IntPtr.Zero) { SnipOverlayNative.SelectObject(Dc, Old); SnipOverlayNative.DeleteDC(Dc); Dc = IntPtr.Zero; }
+        if (Hbitmap != IntPtr.Zero) { SnipOverlayNative.DeleteObject(Hbitmap); Hbitmap = IntPtr.Zero; }
+    }
+}
+
+// One monitor's overlay window and what it currently shows.
+public sealed class SnipOverlayWindow
+{
+    public int Index;
+    public string Id;
+    public Rectangle Bounds;   // global physical pixels
+    public double Scale;
+    public IntPtr Hwnd;
+    public bool Created, Closed, Painted;
+    public SnipOverlayVisual Visual;
+    public Rectangle SelectionPart, HoverPart;  // monitor-local
+    public string ChipText = "";
+    public int ChipEdge = -1;
+    public int PaintCount;
+    public long PaintedPixels;
+    internal SnipDib HintDib;
+    internal int Keyline, Stroke, Guide;
+}
+
+public sealed class SnipOverlaySession : IDisposable
+{
+    public const int FocusedLevel = 154;    // x 0.6: the #66000000 scrim
+    public const int UnfocusedLevel = 128;  // x 0.5: the #80000000 scrim
+    const int GuideAlpha = 140;             // 0.55
+    const int KeylineAlpha = 204;           // #CC000000
+    const int GridAlpha = 56;               // 0.22
+    public const int FrameTimer = 1, LoupeTimer = 2;  // WM_TIMER ids on the first window
+    public const string HintMessage = "Drag a region or click a window", HintKey = "Esc", HintAction = "cancel";
+
+    public readonly Rectangle Virtual;
+    public readonly bool Remote, HighContrast, HasPixels;
+    public readonly SnipOverlayWindow[] Windows;
+    public int LoupePauseMs = 150;
+
+    // Darkroom colours as ARGB: Accent, OnAccent, Chrome, Line, Ink, Ink2,
+    // Ink3, Raised, Mat; High Contrast window and highlight fills.
+    readonly Color accent, onAccent, chrome, line, ink, ink2, ink3, raised, mat, hcWindow, hcHighlight;
+
+    SnipDib bright, dark, chipDib, loupeDib, black1, accent1;
+    IntPtr accentBrush, windowBrush, highlightBrush;
+    IntPtr[] hitHandles = new IntPtr[0];
+    Rectangle[] hitRects = new Rectangle[0];
+    readonly Stopwatch clock = Stopwatch.StartNew();
+    readonly Rectangle[] dirty = new Rectangle[64];
+    readonly Rectangle[] avoid = new Rectangle[4];
+    byte[] regionBuffer = new byte[4096];
+    double loupeScale, chipScale;
+    int chipVersion, loupeVersion;
+    bool loupeHeld, frameTimerArmed;
+    IntPtr timerHwnd;
+    Point lastFramePointer = new Point(int.MinValue, int.MinValue);
+    bool lastFrameDragging;
+    bool darkened;
+    int painted;
+
+    // Pointer and selection state, global physical pixels.
+    public Point Pointer;
+    public bool Dragging;
+    public Point Anchor;
+    public Rectangle Selection;
+    public IntPtr HoverHwnd;
+    public Rectangle Hover;
+    public int FocusIndex = -1;
+    public int ChipIndex = -1;
+    public string LoupeCoordinates = "";
+    public string LoupeHex = "";
+    public Color LoupePixel = Color.Empty;
+    public bool Closing;
+    public DateTime LastInputUtc = DateTime.UtcNow;
+    public readonly SnipFrameGate Gate = new SnipFrameGate();
+
+    // Measurements for the suite and the benchmarks.
+    public int FrameCount;
+    public long FrameTicks, PaintTicks;
+    public long ScanPixels;
+
+    // Seams. PointerSource replaces GetCursorPos; the actions run the
+    // PowerShell side of a click, a cancel and a window close.
+    public Func<Point> PointerSource;
+    public Action<int> MouseDown;
+    public Action MouseUp;
+    public Action Cancel;
+    public Action CloseRequested;
+    public Action<Exception> Faulted;
+    public event Action FirstPaintCompleted;
+    public Exception Fault;
+
+    public SnipOverlaySession(Bitmap snapshot, Rectangle virtualBounds, string[] ids, Rectangle[] bounds,
+        double[] scales, bool remote, bool highContrast, int[] palette)
+    {
+        Virtual = virtualBounds;
+        Remote = remote;
+        HighContrast = highContrast;
+        accent = Color.FromArgb(palette[0]); onAccent = Color.FromArgb(palette[1]);
+        chrome = Color.FromArgb(palette[2]); line = Color.FromArgb(palette[3]);
+        ink = Color.FromArgb(palette[4]); ink2 = Color.FromArgb(palette[5]);
+        ink3 = Color.FromArgb(palette[6]); raised = Color.FromArgb(palette[7]);
+        mat = Color.FromArgb(palette[8]); hcWindow = Color.FromArgb(palette[9]);
+        hcHighlight = Color.FromArgb(palette[10]);
+        Windows = new SnipOverlayWindow[bounds.Length];
+        for (int i = 0; i < bounds.Length; i++)
+        {
+            double scale = scales[i] > 0 ? scales[i] : 1.0;
+            Windows[i] = new SnipOverlayWindow
+            {
+                Index = i, Id = ids[i], Bounds = bounds[i], Scale = scale,
+                Keyline = SnipOverlayGeometry.Px(1, scale),
+                Stroke = SnipOverlayGeometry.Px(2, scale),
+                Guide = SnipOverlayGeometry.Px(1, scale)
+            };
+        }
+        try
+        {
+            bright = new SnipDib(virtualBounds.Width, virtualBounds.Height, false);
+            dark = new SnipDib(virtualBounds.Width, virtualBounds.Height, false);
+            if (snapshot != null) { CopySnapshot(snapshot); HasPixels = true; }
+            black1 = Solid(Color.Black);
+            accent1 = Solid(accent);
+            accentBrush = SnipOverlayNative.CreateSolidBrush(ColorRef(accent));
+            windowBrush = SnipOverlayNative.CreateSolidBrush(ColorRef(hcWindow));
+            highlightBrush = SnipOverlayNative.CreateSolidBrush(ColorRef(hcHighlight));
+        }
+        catch { Dispose(); throw; }
+    }
+
+    static int ColorRef(Color c) { return c.R | (c.G << 8) | (c.B << 16); }
+
+    static SnipDib Solid(Color c)
+    {
+        var dib = new SnipDib(1, 1, false);
+        Marshal.WriteInt32(dib.Bits, c.ToArgb());
+        return dib;
+    }
+
+    public double NowMs { get { return clock.Elapsed.TotalMilliseconds; } }
+
+    // ---- snapshot -----------------------------------------------------------
+
+    unsafe void CopySnapshot(Bitmap snapshot)
+    {
+        int width = Math.Min(snapshot.Width, Virtual.Width);
+        int height = Math.Min(snapshot.Height, Virtual.Height);
+        BitmapData data = snapshot.LockBits(new Rectangle(0, 0, width, height),
+            ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+        try
+        {
+            byte* source = (byte*)data.Scan0;
+            int sourceStride = data.Stride;
+            uint* target = (uint*)bright.Bits;
+            int stride = Virtual.Width;
+            Parallel.For(0, height, y =>
+            {
+                uint* from = (uint*)(source + (long)y * sourceStride);
+                uint* to = target + (long)y * stride;
+                for (int x = 0; x < width; x++) to[x] = from[x] | 0xFF000000u;
+            });
+        }
+        finally { snapshot.UnlockBits(data); }
+    }
+
+    // Writes the dimmed copy of one monitor's part of the snapshot.
+    unsafe void Darken(SnipOverlayWindow window, int level)
+    {
+        if (!HasPixels || HighContrast) return;
+        Rectangle area = Rectangle.Intersect(new Rectangle(window.Bounds.X - Virtual.X,
+            window.Bounds.Y - Virtual.Y, window.Bounds.Width, window.Bounds.Height),
+            new Rectangle(0, 0, Virtual.Width, Virtual.Height));
+        if (area.Width <= 0 || area.Height <= 0) return;
+        uint* source = (uint*)bright.Bits;
+        uint* target = (uint*)dark.Bits;
+        int stride = Virtual.Width;
+        uint factor = (uint)level;
+        SnipOverlayNative.GdiFlush();
+        Parallel.For(area.Top, area.Bottom, y =>
+        {
+            uint* from = source + (long)y * stride;
+            uint* to = target + (long)y * stride;
+            for (int x = area.Left; x < area.Right; x++)
+            {
+                uint p = from[x];
+                to[x] = 0xFF000000u | ((((p & 0x00FF00FFu) * factor) >> 8) & 0x00FF00FFu) |
+                    ((((p & 0x0000FF00u) * factor) >> 8) & 0x0000FF00u);
+            }
+        });
+    }
+
+    public unsafe bool TryGetPixel(Point point, out Color color)
+    {
+        int x = point.X - Virtual.X, y = point.Y - Virtual.Y;
+        if (!HasPixels || x < 0 || y < 0 || x >= Virtual.Width || y >= Virtual.Height)
+        {
+            color = Color.Empty;
+            return false;
+        }
+        uint p = ((uint*)bright.Bits)[(long)y * Virtual.Width + x];
+        color = Color.FromArgb(255, (int)((p >> 16) & 0xFF), (int)((p >> 8) & 0xFF), (int)(p & 0xFF));
+        return true;
+    }
+
+    // A copy of one rectangle of the frozen snapshot (snapshot-local pixels).
+    public unsafe Bitmap Crop(Rectangle area)
+    {
+        area = Rectangle.Intersect(area, new Rectangle(0, 0, Virtual.Width, Virtual.Height));
+        if (area.Width <= 0 || area.Height <= 0) throw new ArgumentException("Crop is outside the snapshot.");
+        var crop = new Bitmap(area.Width, area.Height, PixelFormat.Format32bppArgb);
+        BitmapData data = crop.LockBits(new Rectangle(0, 0, area.Width, area.Height),
+            ImageLockMode.WriteOnly, PixelFormat.Format32bppArgb);
+        try
+        {
+            uint* source = (uint*)bright.Bits;
+            for (int y = 0; y < area.Height; y++)
+            {
+                Buffer.MemoryCopy(source + (long)(area.Y + y) * Virtual.Width + area.X,
+                    (byte*)data.Scan0 + (long)y * data.Stride, data.Stride, area.Width * 4L);
+            }
+        }
+        finally { crop.UnlockBits(data); }
+        return crop;
+    }
+
+    // ---- hit-testing ----------------------------------------------------------
+
+    // The top-level windows under the overlay, front to back, as they stood
+    // when the snapshot was taken: the hover highlight then matches the frozen
+    // picture, and each lookup is a scan of a short array.
+    public void SetWindowSnapshot(SnipOverlayWindowEntry[] entries)
+    {
+        int count = entries == null ? 0 : entries.Length;
+        hitHandles = new IntPtr[count];
+        hitRects = new Rectangle[count];
+        for (int i = 0; i < count; i++) { hitHandles[i] = entries[i].Hwnd; hitRects[i] = entries[i].Bounds; }
+    }
+
+    public int WindowSnapshotCount { get { return hitHandles.Length; } }
+
+    public int HitTest(Point point)
+    {
+        for (int i = 0; i < hitRects.Length; i++)
+            if (hitRects[i].Contains(point)) return i;
+        return -1;
+    }
+
+    // Top-level windows front to back, found the way the WPF overlay's hit
+    // test found them: WindowFromPoint, GetAncestor and a GetWindow walk.
+    public static SnipOverlayWindowEntry[] SnapshotWindows(IntPtr[] exclude)
+    {
+        var excluded = new HashSet<IntPtr>(exclude ?? new IntPtr[0]);
+        var list = new List<SnipOverlayWindowEntry>();
+        IntPtr hwnd = SnipOverlayNative.WindowFromPoint(new SnipOverlayNative.POINT());
+        if (hwnd != IntPtr.Zero) hwnd = SnipOverlayNative.GetAncestor(hwnd, 2);  // GA_ROOT
+        if (hwnd != IntPtr.Zero) hwnd = SnipOverlayNative.GetWindow(hwnd, 0);    // GW_HWNDFIRST
+        for (int guard = 0; hwnd != IntPtr.Zero && guard < 8192; guard++, hwnd = SnipOverlayNative.GetWindow(hwnd, 2))  // GW_HWNDNEXT
+        {
+            if (excluded.Contains(hwnd) || !SnipOverlayNative.IsWindowVisible(hwnd) || SnipOverlayNative.IsIconic(hwnd)) continue;
+            int cloaked = 0;
+            if (SnipOverlayNative.DwmGetWindowAttribute(hwnd, 14, out cloaked, 4) == 0 && cloaked != 0) continue;
+            SnipOverlayNative.RECT r;
+            if (SnipOverlayNative.DwmGetWindowAttribute(hwnd, 9, out r, 16) != 0 && !SnipOverlayNative.GetWindowRect(hwnd, out r)) continue;
+            if (r.Right <= r.Left || r.Bottom <= r.Top) continue;
+            list.Add(new SnipOverlayWindowEntry { Hwnd = hwnd, Bounds = Rectangle.FromLTRB(r.Left, r.Top, r.Right, r.Bottom) });
+        }
+        return list.ToArray();
+    }
+
+    // ---- windows --------------------------------------------------------------
+
+    public void CreateWindows()
+    {
+        SnipOverlayNative.EnsureClass();
+        foreach (var w in Windows)
+        {
+            if (w.Created) continue;
+            w.Hwnd = SnipOverlayNative.CreateWindowEx(0x00000008 | 0x00000080,  // TOPMOST | TOOLWINDOW
+                SnipOverlayNative.ClassName, "Smart capture overlay on " + w.Id,
+                unchecked((int)0x80000000),  // WS_POPUP
+                w.Bounds.X, w.Bounds.Y, w.Bounds.Width, w.Bounds.Height,
+                IntPtr.Zero, IntPtr.Zero, SnipOverlayNative.Instance, IntPtr.Zero);
+            if (w.Hwnd == IntPtr.Zero)
+                throw SnipOverlayNative.Failure(Marshal.GetLastWin32Error(), "CreateWindowEx failed for monitor '" + w.Id + "'.");
+            w.Created = true;
+            SnipOverlayNative.Register(w.Hwnd, this, w);
+            if (timerHwnd == IntPtr.Zero) timerHwnd = w.Hwnd;
+            if (w.HintDib == null) RenderHint(w);
+        }
+    }
+
+    // Shows every window without activating it, then activates one so Esc
+    // reaches the overlay, and paints each one synchronously.
+    public void Show(int activate)
+    {
+        foreach (var w in Windows)
+            if (w.Created && !w.Closed && w.Index != activate) SnipOverlayNative.ShowWindow(w.Hwnd, 8);  // SW_SHOWNA
+        if (activate >= 0 && activate < Windows.Length && Windows[activate].Created)
+        {
+            SnipOverlayNative.ShowWindow(Windows[activate].Hwnd, 5);  // SW_SHOW
+            SnipOverlayNative.SetForegroundWindow(Windows[activate].Hwnd);
+        }
+        foreach (var w in Windows)
+            if (w.Created && !w.Closed) SnipOverlayNative.UpdateWindow(w.Hwnd);
+    }
+
+    public void Close()
+    {
+        Closing = true;
+        if (timerHwnd != IntPtr.Zero)
+        {
+            SnipOverlayNative.KillTimer(timerHwnd, (IntPtr)FrameTimer);
+            SnipOverlayNative.KillTimer(timerHwnd, (IntPtr)LoupeTimer);
+        }
+        ReleasePointer();
+        foreach (var w in Windows)
+            if (w.Created && !w.Closed) SnipOverlayNative.DestroyWindow(w.Hwnd);
+    }
+
+    internal void Destroyed(SnipOverlayWindow w)
+    {
+        w.Closed = true;
+        SnipOverlayNative.Unregister(w.Hwnd);
+        // A window destroyed by anyone but Close still ends the whole set.
+        if (!Closing && CloseRequested != null) CloseRequested();
+    }
+
+    public void Dispose()
+    {
+        if (!Closing) Close();
+        foreach (var w in Windows) if (w.HintDib != null) { w.HintDib.Dispose(); w.HintDib = null; }
+        foreach (var d in new[] { bright, dark, chipDib, loupeDib, black1, accent1 }) if (d != null) d.Dispose();
+        bright = dark = chipDib = loupeDib = black1 = accent1 = null;
+        foreach (var b in new[] { accentBrush, windowBrush, highlightBrush }) if (b != IntPtr.Zero) SnipOverlayNative.DeleteObject(b);
+        accentBrush = windowBrush = highlightBrush = IntPtr.Zero;
+    }
+
+    // ---- input ----------------------------------------------------------------
+
+    public Point ReadPointer()
+    {
+        if (PointerSource != null) return PointerSource();
+        SnipOverlayNative.POINT p;
+        if (!SnipOverlayNative.GetCursorPos(out p)) throw SnipOverlayNative.Failure(Marshal.GetLastWin32Error(), "GetCursorPos failed.");
+        return new Point(p.X, p.Y);
+    }
+
+    // Records pointer input. Nothing is drawn here: a frame is due at most
+    // once per gate interval, now or from a one-shot timer.
+    public void QueueInput()
+    {
+        LastInputUtc = DateTime.UtcNow;
+        Gate.Pending = true;
+    }
+
+    public void PointerMoved()
+    {
+        LastInputUtc = DateTime.UtcNow;
+        double due = Gate.Input(NowMs);
+        if (due == 0) Frame();
+        else if (due > 0) ArmFrameTimer(due);
+    }
+
+    void ArmFrameTimer(double due)
+    {
+        if (frameTimerArmed || timerHwnd == IntPtr.Zero) return;
+        frameTimerArmed = true;
+        SnipOverlayNative.SetTimer(timerHwnd, (IntPtr)FrameTimer, (uint)Math.Max(1, Math.Ceiling(due)), IntPtr.Zero);
+    }
+
+    internal void Timer(int id)
+    {
+        SnipOverlayNative.KillTimer(timerHwnd, (IntPtr)id);
+        if (Closing) return;
+        if (id == FrameTimer)
+        {
+            frameTimerArmed = false;
+            double due = Gate.Due(NowMs);
+            if (due == 0) Frame();
+            else if (due > 0) ArmFrameTimer(due);
+        }
+        else if (id == LoupeTimer && loupeHeld)
+        {
+            loupeHeld = false;
+            Apply(true);
+        }
+    }
+
+    // Renders a pending frame now, whatever the gate says (the suite's tick).
+    public bool Flush()
+    {
+        if (!Gate.Pending) return false;
+        Frame();
+        return true;
+    }
+
+    // One frame: read the pointer, work out what every monitor shows, and
+    // invalidate only what changed. A frame on the same pixel and in the same
+    // drag state changes nothing and is dropped.
+    public void Frame()
+    {
+        long start = Stopwatch.GetTimestamp();
+        Gate.Rendered(NowMs);
+        if (Closing) return;
+        Point point = ReadPointer();
+        if (point == lastFramePointer && Dragging == lastFrameDragging) return;
+        bool moved = point != lastFramePointer;
+        lastFramePointer = point;
+        lastFrameDragging = Dragging;
+        Pointer = point;
+        if (Remote && moved)
+        {
+            // Remote sessions send every changed pixel: the loupe waits until
+            // the pointer rests instead of following it across the screen.
+            loupeHeld = true;
+            if (timerHwnd != IntPtr.Zero)
+                SnipOverlayNative.SetTimer(timerHwnd, (IntPtr)LoupeTimer, (uint)LoupePauseMs, IntPtr.Zero);
+        }
+        Apply(moved);
+        FrameCount++;
+        FrameTicks += Stopwatch.GetTimestamp() - start;
+    }
+
+    // Starts a drag at -point: settles the hover there first so a fast press
+    // commits the window actually under the pointer, and returns that window's
+    // bounds as the click candidate (empty when there is none).
+    public Rectangle BeginDrag(Point point)
+    {
+        LastInputUtc = DateTime.UtcNow;
+        Pointer = point;
+        int hit = HitTest(point);
+        Rectangle candidate = hit >= 0 ? hitRects[hit] : Rectangle.Empty;
+        Anchor = point;
+        Selection = new Rectangle(point, Size.Empty);
+        Dragging = true;
+        lastFramePointer = point;
+        lastFrameDragging = true;
+        Gate.Pending = false;
+        Apply(true);
+        FrameCount++;
+        return candidate;
+    }
+
+    public void EndDrag()
+    {
+        Dragging = false;
+        lastFrameDragging = false;
+        ReleasePointer();
+    }
+
+    // Gives up mouse capture only when one of this session's windows holds it.
+    void ReleasePointer()
+    {
+        IntPtr holder = SnipOverlayNative.GetCapture();
+        if (holder == IntPtr.Zero) return;
+        foreach (var w in Windows)
+            if (w.Created && w.Hwnd == holder) { SnipOverlayNative.ReleaseCapture(); return; }
+    }
+
+    // The first frame, before the windows are shown.
+    public void Start(Point point)
+    {
+        foreach (var w in Windows) if (w.HintDib == null) RenderHint(w);
+        Pointer = point;
+        lastFramePointer = point;
+        Apply(true);
+    }
+
+    int MonitorAt(Point point)
+    {
+        for (int i = 0; i < Windows.Length; i++) if (Windows[i].Bounds.Contains(point)) return i;
+        return -1;
+    }
+
+    // ---- state ------------------------------------------------------------------
+
+    void Apply(bool pointerChanged)
+    {
+        Point p = Pointer;
+        if (Dragging)
+        {
+            Selection = SnipOverlayGeometry.DragRectangle(Anchor, p);
+            HoverHwnd = IntPtr.Zero;
+            Hover = Rectangle.Empty;
+        }
+        else
+        {
+            int hit = HitTest(p);
+            HoverHwnd = hit >= 0 ? hitHandles[hit] : IntPtr.Zero;
+            Hover = hit >= 0 ? hitRects[hit] : Rectangle.Empty;
+        }
+
+        int focus = MonitorAt(p);
+        if (!darkened)
+        {
+            foreach (var w in Windows) Darken(w, w.Index == focus ? FocusedLevel : UnfocusedLevel);
+            darkened = true;
+            FocusIndex = focus;
+        }
+        else if (focus != FocusIndex)
+        {
+            if (FocusIndex >= 0) Darken(Windows[FocusIndex], UnfocusedLevel);
+            if (focus >= 0) Darken(Windows[focus], FocusedLevel);
+            FocusIndex = focus;
+        }
+
+        // The chip belongs to the monitor under the pointer while that monitor
+        // holds part of the selection, else to the one holding the most of it.
+        ChipIndex = -1;
+        if (Dragging && Selection.Width > 0 && Selection.Height > 0)
+        {
+            long largest = 0;
+            foreach (var w in Windows)
+            {
+                Rectangle part = Rectangle.Intersect(Selection, w.Bounds);
+                if (part.Width <= 0 || part.Height <= 0) continue;
+                if (w.Index == focus) { ChipIndex = w.Index; break; }
+                long area = (long)part.Width * part.Height;
+                if (area > largest) { largest = area; ChipIndex = w.Index; }
+            }
+        }
+
+        foreach (var w in Windows)
+        {
+            var now = new SnipOverlayVisual();
+            Point origin = w.Bounds.Location;
+            now.Focused = w.Index == focus;
+            Rectangle sel = Dragging ? Local(Rectangle.Intersect(Selection, w.Bounds), origin) : Rectangle.Empty;
+            Rectangle hov = !Dragging && !Hover.IsEmpty ? Local(Rectangle.Intersect(Hover, w.Bounds), origin) : Rectangle.Empty;
+            w.SelectionPart = sel;
+            w.HoverPart = hov;
+            now.Marquee = Dragging ? sel : hov;
+            now.Cutout = Dragging ? (Remote ? Rectangle.Empty : sel) : hov;
+            now.Fill = HighContrast && Dragging && !sel.IsEmpty;
+            if (!Remote)
+            {
+                if (p.Y >= w.Bounds.Top && p.Y < w.Bounds.Bottom)
+                    now.GuideH = new Rectangle(0, p.Y - origin.Y, w.Bounds.Width, w.Guide);
+                if (p.X >= w.Bounds.Left && p.X < w.Bounds.Right)
+                    now.GuideV = new Rectangle(p.X - origin.X, 0, w.Guide, w.Bounds.Height);
+            }
+            if (!Dragging && now.Focused && w.HintDib != null)
+                now.Hint = new Rectangle((w.Bounds.Width - w.HintDib.Width) / 2,
+                    w.Bounds.Height - SnipOverlayGeometry.Px(24, w.Scale) - w.HintDib.Height,
+                    w.HintDib.Width, w.HintDib.Height);
+
+            if (w.Index == ChipIndex)
+            {
+                string text = SnipOverlayGeometry.ChipText(Selection.Width, Selection.Height);
+                if (text != w.ChipText || chipScale != w.Scale || chipDib == null)
+                {
+                    RenderChip(w, text);
+                    w.ChipText = text;
+                    chipVersion++;
+                }
+                int edge;
+                now.Chip = SnipOverlayGeometry.PlaceChip(sel, chipSize, w.Bounds.Size,
+                    SnipOverlayGeometry.Px(SnipOverlayGeometry.ChipGapDip, w.Scale), out edge);
+                now.ChipVersion = chipVersion;
+                w.ChipEdge = edge;
+            }
+            else { w.ChipText = ""; w.ChipEdge = -1; }
+
+            if (now.Focused && !(Remote && loupeHeld))
+            {
+                int avoidCount = 0;
+                if (Dragging && Selection.Width > 0 && Selection.Height > 0) avoid[avoidCount++] = Local(Selection, origin);
+                if (!now.Chip.IsEmpty) avoid[avoidCount++] = now.Chip;
+                if (!now.Hint.IsEmpty) avoid[avoidCount++] = now.Hint;
+                Size size = LoupeSize(w.Scale);
+                now.Loupe = SnipOverlayGeometry.PlaceLoupe(new Point(p.X - origin.X, p.Y - origin.Y),
+                    w.Bounds.Size, size, avoid, avoidCount);
+                if (pointerChanged || loupeScale != w.Scale || w.Visual.Loupe.IsEmpty)
+                {
+                    RenderLoupe(w);
+                    loupeVersion++;
+                }
+                now.LoupeVersion = loupeVersion;
+            }
+
+            Invalidate(w, now);
+            w.Visual = now;
+        }
+    }
+
+    static Rectangle Local(Rectangle r, Point origin)
+    {
+        if (r.Width <= 0 || r.Height <= 0) return Rectangle.Empty;
+        r.Offset(-origin.X, -origin.Y);
+        return r;
+    }
+
+    void Invalidate(SnipOverlayWindow w, SnipOverlayVisual now)
+    {
+        if (!w.Created || w.Closed) return;
+        if (w.Visual.Focused != now.Focused && !HighContrast)
+        {
+            SnipOverlayNative.InvalidateRect(w.Hwnd, IntPtr.Zero, false);
+            return;
+        }
+        int count = SnipOverlayGeometry.Dirty(w.Visual, now, w.Keyline, w.Stroke, dirty);
+        for (int i = 0; i < count; i++)
+        {
+            var r = new SnipOverlayNative.RECT { Left = dirty[i].Left, Top = dirty[i].Top, Right = dirty[i].Right, Bottom = dirty[i].Bottom };
+            SnipOverlayNative.InvalidateRect(w.Hwnd, ref r, false);
+        }
+    }
+
+    // ---- painting ---------------------------------------------------------------
+
+    internal void Paint(SnipOverlayWindow w)
+    {
+        long start = Stopwatch.GetTimestamp();
+        IntPtr region = SnipOverlayNative.CreateRectRgn(0, 0, 0, 0);
+        try
+        {
+            SnipOverlayNative.GetUpdateRgn(w.Hwnd, region, false);
+            SnipOverlayNative.PAINTSTRUCT ps;
+            IntPtr hdc = SnipOverlayNative.BeginPaint(w.Hwnd, out ps);
+            try
+            {
+                int size = SnipOverlayNative.GetRegionData(region, 0, null);
+                if (size > regionBuffer.Length) regionBuffer = new byte[size];
+                int count = 0;
+                if (size > 32 && SnipOverlayNative.GetRegionData(region, size, regionBuffer) != 0)
+                    count = BitConverter.ToInt32(regionBuffer, 8);
+                if (count == 0)
+                {
+                    PaintArea(w, hdc, Rectangle.FromLTRB(ps.rcPaint.Left, ps.rcPaint.Top, ps.rcPaint.Right, ps.rcPaint.Bottom));
+                }
+                for (int i = 0; i < count; i++)
+                {
+                    int at = 32 + i * 16;
+                    PaintArea(w, hdc, Rectangle.FromLTRB(BitConverter.ToInt32(regionBuffer, at),
+                        BitConverter.ToInt32(regionBuffer, at + 4), BitConverter.ToInt32(regionBuffer, at + 8),
+                        BitConverter.ToInt32(regionBuffer, at + 12)));
+                }
+            }
+            finally { SnipOverlayNative.EndPaint(w.Hwnd, ref ps); }
+        }
+        finally { SnipOverlayNative.DeleteObject(region); }
+        w.PaintCount++;
+        PaintTicks += Stopwatch.GetTimestamp() - start;
+        if (!w.Painted)
+        {
+            w.Painted = true;
+            if (++painted == Windows.Length)
+            {
+                var handler = FirstPaintCompleted;
+                if (handler != null) handler();
+            }
+        }
+    }
+
+    // Draws one monitor whole into a bitmap, exactly as its window paints.
+    public Bitmap Render(int index)
+    {
+        var w = Windows[index];
+        using (var target = new SnipDib(w.Bounds.Width, w.Bounds.Height, false))
+        {
+            PaintArea(w, target.Dc, new Rectangle(0, 0, w.Bounds.Width, w.Bounds.Height));
+            SnipOverlayNative.GdiFlush();
+            var copy = new Bitmap(w.Bounds.Width, w.Bounds.Height, PixelFormat.Format32bppArgb);
+            using (var g = Graphics.FromImage(copy))
+            {
+                g.CompositingMode = CompositingMode.SourceCopy;
+                g.DrawImageUnscaled(target.View, 0, 0);
+            }
+            return copy;
+        }
+    }
+
+    void PaintArea(SnipOverlayWindow w, IntPtr hdc, Rectangle r)
+    {
+        if (r.Width <= 0 || r.Height <= 0) return;
+        w.PaintedPixels += (long)r.Width * r.Height;
+        int ox = w.Bounds.X - Virtual.X, oy = w.Bounds.Y - Virtual.Y;
+        var v = w.Visual;
+        if (HighContrast) Fill(hdc, r, windowBrush);
+        else SnipOverlayNative.BitBlt(hdc, r.X, r.Y, r.Width, r.Height, dark.Dc, r.X + ox, r.Y + oy, 0x00CC0020);
+        Rectangle cut = Rectangle.Intersect(r, v.Cutout);
+        if (cut.Width > 0 && cut.Height > 0)
+            SnipOverlayNative.BitBlt(hdc, cut.X, cut.Y, cut.Width, cut.Height, bright.Dc, cut.X + ox, cut.Y + oy, 0x00CC0020);
+        if (v.Fill) Fill(hdc, Rectangle.Intersect(r, v.Marquee), highlightBrush);
+        Blend(hdc, r, v.GuideH, accent1, GuideAlpha);
+        Blend(hdc, r, v.GuideV, accent1, GuideAlpha);
+        if (!v.Marquee.IsEmpty)
+        {
+            int count = SnipOverlayGeometry.Ring(v.Marquee, w.Keyline, 0, dirty, 0);
+            for (int i = 0; i < count; i++) Blend(hdc, r, dirty[i], black1, KeylineAlpha);
+            count = SnipOverlayGeometry.Ring(v.Marquee, 0, w.Stroke, dirty, 0);
+            for (int i = 0; i < count; i++) Fill(hdc, Rectangle.Intersect(r, dirty[i]), accentBrush);
+        }
+        Overlay(hdc, r, v.Chip, chipDib);
+        Overlay(hdc, r, v.Loupe, loupeDib);
+        Overlay(hdc, r, v.Hint, w.HintDib);
+    }
+
+    static void Fill(IntPtr hdc, Rectangle r, IntPtr brush)
+    {
+        if (r.Width <= 0 || r.Height <= 0) return;
+        var rect = new SnipOverlayNative.RECT { Left = r.Left, Top = r.Top, Right = r.Right, Bottom = r.Bottom };
+        SnipOverlayNative.FillRect(hdc, ref rect, brush);
+    }
+
+    static void Blend(IntPtr hdc, Rectangle clip, Rectangle area, SnipDib colour, int alpha)
+    {
+        Rectangle r = Rectangle.Intersect(clip, area);
+        if (r.Width <= 0 || r.Height <= 0) return;
+        SnipOverlayNative.AlphaBlend(hdc, r.X, r.Y, r.Width, r.Height, colour.Dc, 0, 0, 1, 1, alpha << 16);
+    }
+
+    static void Overlay(IntPtr hdc, Rectangle clip, Rectangle area, SnipDib image)
+    {
+        if (image == null) return;
+        Rectangle r = Rectangle.Intersect(clip, area);
+        if (r.Width <= 0 || r.Height <= 0) return;
+        SnipOverlayNative.AlphaBlend(hdc, r.X, r.Y, r.Width, r.Height, image.Dc, r.X - area.X, r.Y - area.Y,
+            r.Width, r.Height, (255 << 16) | (1 << 24));
+    }
+
+    // ---- chrome: chip, loupe, hint ----------------------------------------------
+
+    Size chipSize;
+    readonly Dictionary<string, Font> fonts = new Dictionary<string, Font>();
+    readonly Dictionary<int, SolidBrush> brushes = new Dictionary<int, SolidBrush>();
+    readonly StringFormat typographic = MakeFormat();
+    Graphics measure;
+
+    static StringFormat MakeFormat()
+    {
+        var format = (StringFormat)StringFormat.GenericTypographic.Clone();
+        format.FormatFlags |= StringFormatFlags.MeasureTrailingSpaces | StringFormatFlags.NoWrap;
+        return format;
+    }
+
+    Font FontFor(string family, double pixels, FontStyle style)
+    {
+        string key = family + "|" + pixels.ToString("0.###") + "|" + (int)style;
+        Font font;
+        if (!fonts.TryGetValue(key, out font))
+        {
+            font = new Font(family, (float)pixels, style, GraphicsUnit.Pixel);
+            fonts[key] = font;
+        }
+        return font;
+    }
+
+    SolidBrush BrushFor(Color c)
+    {
+        SolidBrush brush;
+        if (!brushes.TryGetValue(c.ToArgb(), out brush)) { brush = new SolidBrush(c); brushes[c.ToArgb()] = brush; }
+        return brush;
+    }
+
+    float TextWidth(string text, Font font)
+    {
+        if (measure == null) measure = Graphics.FromImage(new Bitmap(1, 1));
+        measure.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+        return measure.MeasureString(text, font, PointF.Empty, typographic).Width;
+    }
+
+    static GraphicsPath Rounded(float x, float y, float w, float h, float radius)
+    {
+        var path = new GraphicsPath();
+        float d = Math.Min(radius * 2, Math.Min(w, h));
+        if (d <= 0) { path.AddRectangle(new RectangleF(x, y, w, h)); return path; }
+        path.AddArc(x, y, d, d, 180, 90);
+        path.AddArc(x + w - d, y, d, d, 270, 90);
+        path.AddArc(x + w - d, y + h - d, d, d, 0, 90);
+        path.AddArc(x, y + h - d, d, d, 90, 90);
+        path.CloseFigure();
+        return path;
+    }
+
+    void FillRounded(Graphics g, Color c, float x, float y, float w, float h, float radius)
+    {
+        using (var path = Rounded(x, y, w, h, radius)) g.FillPath(BrushFor(c), path);
+    }
+
+    void Text(Graphics g, string text, Font font, Color c, float x, float top, float height)
+    {
+        float y = top + (height - font.GetHeight(g)) / 2f;
+        g.DrawString(text, font, BrushFor(c), x, y, typographic);
+    }
+
+    static SnipDib Ensure(SnipDib dib, int width, int height)
+    {
+        if (dib != null && dib.Width >= width && dib.Height >= height) return dib;
+        if (dib != null) dib.Dispose();
+        return new SnipDib(width, height, true);
+    }
+
+    static void Prepare(Graphics g, int width, int height)
+    {
+        g.ResetClip();
+        g.CompositingMode = CompositingMode.SourceCopy;
+        g.FillRectangle(Brushes.Transparent, 0, 0, width, height);
+        g.CompositingMode = CompositingMode.SourceOver;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+        g.PixelOffsetMode = PixelOffsetMode.Half;
+    }
+
+    // "572 x 224" in bold on a solid accent chip, 22 DIP tall, 7 DIP padding.
+    void RenderChip(SnipOverlayWindow w, string text)
+    {
+        double s = w.Scale;
+        Font font = FontFor("Segoe UI", 12 * s, FontStyle.Bold);
+        int height = SnipOverlayGeometry.Px(22, s);
+        int pad = SnipOverlayGeometry.Px(7, s);
+        int width = (int)Math.Ceiling(TextWidth(text, font)) + 2 * pad;
+        chipDib = Ensure(chipDib, Math.Max(width, SnipOverlayGeometry.Px(160, s)), height);
+        chipSize = new Size(width, height);
+        chipScale = s;
+        Graphics g = chipDib.Draw();
+        Prepare(g, chipDib.Width, chipDib.Height);
+        FillRounded(g, accent, 0, 0, width, height, (float)(4 * s));
+        Text(g, text, font, onAccent, pad, 0, height);
+        g.Flush(FlushIntention.Sync);
+    }
+
+    public Size LoupeSize(double s)
+    {
+        int border = SnipOverlayGeometry.Px(SnipOverlayGeometry.LoupeBorderDip, s);
+        int viewport = SnipOverlayGeometry.LoupeSource * SnipOverlayGeometry.Px(SnipOverlayGeometry.LoupeZoomDip, s);
+        return new Size(viewport + 2 * border, viewport + SnipOverlayGeometry.Px(SnipOverlayGeometry.LoupeStripDip, s) + 2 * border);
+    }
+
+    // The pixel loupe: 15 source pixels at 8x, nearest neighbour, a faint grid,
+    // the centre pixel ringed in accent over a dark keyline, and a readout
+    // strip with the coordinates, a swatch and the hex colour.
+    void RenderLoupe(SnipOverlayWindow w)
+    {
+        double s = w.Scale;
+        Size size = LoupeSize(s);
+        int border = SnipOverlayGeometry.Px(1, s);
+        int zoom = SnipOverlayGeometry.Px(SnipOverlayGeometry.LoupeZoomDip, s);
+        int viewport = SnipOverlayGeometry.LoupeSource * zoom;
+        int strip = SnipOverlayGeometry.Px(SnipOverlayGeometry.LoupeStripDip, s);
+        int t1 = SnipOverlayGeometry.Px(1, s), t2 = SnipOverlayGeometry.Px(2, s);
+        if (loupeScale != s && loupeDib != null) { loupeDib.Dispose(); loupeDib = null; }
+        loupeDib = Ensure(loupeDib, size.Width, size.Height);
+        loupeScale = s;
+        Graphics g = loupeDib.Draw();
+        Prepare(g, loupeDib.Width, loupeDib.Height);
+        FillRounded(g, line, 0, 0, size.Width, size.Height, (float)(6 * s));
+        FillRounded(g, chrome, border, border, size.Width - 2 * border, size.Height - 2 * border, (float)(5 * s));
+        using (var inner = Rounded(border, border, size.Width - 2 * border, size.Height - 2 * border, (float)(5 * s)))
+        {
+            g.SetClip(inner);
+            g.SmoothingMode = SmoothingMode.None;
+            Point source = SnipOverlayGeometry.LoupeSourceOrigin(Pointer,
+                new Rectangle(Virtual.X, Virtual.Y, Virtual.Width, Virtual.Height), SnipOverlayGeometry.LoupeSource);
+            g.InterpolationMode = InterpolationMode.NearestNeighbor;
+            g.CompositingMode = CompositingMode.SourceCopy;
+            g.DrawImage(bright.View, new Rectangle(border, border, viewport, viewport),
+                source.X, source.Y, SnipOverlayGeometry.LoupeSource, SnipOverlayGeometry.LoupeSource, GraphicsUnit.Pixel);
+            g.CompositingMode = CompositingMode.SourceOver;
+            g.PixelOffsetMode = PixelOffsetMode.None;
+            SolidBrush grid = BrushFor(Color.FromArgb(GridAlpha, mat));
+            for (int i = 1; i < SnipOverlayGeometry.LoupeSource; i++)
+            {
+                g.FillRectangle(grid, border + i * zoom, border, t1, viewport);
+                g.FillRectangle(grid, border, border + i * zoom, viewport, t1);
+            }
+            int centre = border + (SnipOverlayGeometry.LoupeSource / 2) * zoom;
+            var cell = new Rectangle(centre - t2, centre - t2, zoom + 2 * t2, zoom + 2 * t2);
+            FillRing(g, Rectangle.Inflate(cell, t1, t1), t1, Color.FromArgb(KeylineAlpha, 0, 0, 0));
+            FillRing(g, cell, t2, accent);
+
+            // Readout: coordinates left; swatch and hex right.
+            LoupeCoordinates = Pointer.X.ToString(System.Globalization.CultureInfo.InvariantCulture) + ", " +
+                Pointer.Y.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            Color pixel;
+            bool hasPixel = TryGetPixel(Pointer, out pixel);
+            LoupePixel = hasPixel ? pixel : Color.Empty;
+            LoupeHex = hasPixel ? SnipOverlayGeometry.Hex(pixel.R, pixel.G, pixel.B) : "";
+            Font font;
+            RectangleF[] layout = ReadoutLayout(LoupeCoordinates, LoupeHex, s, out font);
+            float top = border + viewport;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            Text(g, LoupeCoordinates, font, ink, layout[0].X, top, strip);
+            if (hasPixel)
+            {
+                RectangleF sw = layout[1];
+                float radius = (float)(2 * s * sw.Width / (10 * s));
+                FillRounded(g, ink3, sw.X, top + sw.Y, sw.Width, sw.Height, radius);
+                FillRounded(g, pixel, sw.X + t1, top + sw.Y + t1, sw.Width - 2 * t1, sw.Height - 2 * t1, Math.Max(0, radius - t1));
+                Text(g, LoupeHex, font, ink, layout[2].X, top, strip);
+            }
+            g.ResetClip();
+        }
+        g.Flush(FlushIntention.Sync);
+    }
+
+    // Where the readout strip puts its three parts, loupe-local X and
+    // strip-local Y: the coordinates 6 DIP in from the left, the hex 6 DIP in
+    // from the right, the 10 DIP swatch 6 DIP before the hex. A line too wide
+    // for the strip is scaled down whole, gaps included, as a Viewbox would.
+    // [0] coordinates, [1] swatch, [2] hex (the last two empty without -hex).
+    public RectangleF[] ReadoutLayout(string coordinates, string hex, double s, out Font font)
+    {
+        Size size = LoupeSize(s);
+        int border = SnipOverlayGeometry.Px(1, s);
+        float strip = SnipOverlayGeometry.Px(SnipOverlayGeometry.LoupeStripDip, s);
+        bool hasHex = !string.IsNullOrEmpty(hex);
+        double margin = 6 * s, gap = 6 * s, swatch = 10 * s;
+        double available = size.Width - 2 * border - 2 * margin;
+        double fontPx = 11 * s;
+        font = FontFor("Segoe UI Semibold", fontPx, FontStyle.Regular);
+        double coordsWidth = TextWidth(coordinates, font);
+        double hexWidth = hasHex ? TextWidth(hex, font) : 0;
+        double need = coordsWidth + (hasHex ? gap + swatch + gap + hexWidth : 0);
+        if (need > available)
+        {
+            double k = available / need;
+            font = FontFor("Segoe UI Semibold", fontPx * k, FontStyle.Regular);
+            coordsWidth = TextWidth(coordinates, font);
+            hexWidth = hasHex ? TextWidth(hex, font) : 0;
+            gap *= k; swatch *= k;
+        }
+        float textHeight = font.GetHeight();
+        var result = new RectangleF[3];
+        result[0] = new RectangleF((float)(border + margin), (strip - textHeight) / 2f, (float)coordsWidth, textHeight);
+        if (hasHex)
+        {
+            float right = (float)(size.Width - border - margin);
+            float hexX = right - (float)hexWidth;
+            float swatchX = hexX - (float)gap - (float)swatch;
+            result[1] = new RectangleF(swatchX, (strip - (float)swatch) / 2f, (float)swatch, (float)swatch);
+            result[2] = new RectangleF(hexX, (strip - textHeight) / 2f, (float)hexWidth, textHeight);
+        }
+        return result;
+    }
+
+    void FillRing(Graphics g, Rectangle r, int thickness, Color c)
+    {
+        SolidBrush brush = BrushFor(c);
+        g.FillRectangle(brush, r.X, r.Y, r.Width, thickness);
+        g.FillRectangle(brush, r.X, r.Bottom - thickness, r.Width, thickness);
+        g.FillRectangle(brush, r.X, r.Y + thickness, thickness, r.Height - 2 * thickness);
+        g.FillRectangle(brush, r.Right - thickness, r.Y + thickness, thickness, r.Height - 2 * thickness);
+    }
+
+    // The instruction pill: "Drag a region or click a window  [Esc] cancel",
+    // 32 DIP tall on the chrome with a line border, drawn once per window.
+    void RenderHint(SnipOverlayWindow w)
+    {
+        double s = w.Scale;
+        Font text = FontFor("Segoe UI", 12 * s, FontStyle.Regular);
+        Font key = FontFor("Segoe UI Semibold", 11 * s, FontStyle.Regular);
+        const string message = HintMessage, keyText = HintKey, cancel = HintAction;
+        int border = SnipOverlayGeometry.Px(1, s);
+        int height = SnipOverlayGeometry.Px(32, s);
+        double pad = 12 * s;
+        double messageWidth = TextWidth(message, text), keyWidth = TextWidth(keyText, key), cancelWidth = TextWidth(cancel, text);
+        double keyPadX = 5 * s;
+        double keyBoxWidth = keyWidth + 2 * keyPadX + 2 * border;
+        double keyBoxHeight = key.GetHeight() + 1 * s + 2 * border;
+        double width = 2 * border + pad + messageWidth + 12 * s + keyBoxWidth + 6 * s + cancelWidth + pad;
+        int pixelWidth = (int)Math.Ceiling(width);
+        var dib = new SnipDib(pixelWidth, height, true);
+        Graphics g = dib.Draw();
+        Prepare(g, dib.Width, dib.Height);
+        FillRounded(g, line, 0, 0, pixelWidth, height, (float)(6 * s));
+        FillRounded(g, chrome, border, border, pixelWidth - 2 * border, height - 2 * border, (float)(5 * s));
+        float x = (float)(border + pad);
+        Text(g, message, text, ink, x, 0, height);
+        x += (float)(messageWidth + 12 * s);
+        float keyTop = (float)((height - keyBoxHeight) / 2);
+        FillRounded(g, line, x, keyTop, (float)keyBoxWidth, (float)keyBoxHeight, (float)(3 * s));
+        FillRounded(g, raised, x + border, keyTop + border, (float)keyBoxWidth - 2 * border, (float)keyBoxHeight - 2 * border, (float)(2 * s));
+        Text(g, keyText, key, ink, x + border + (float)keyPadX, keyTop, (float)(keyBoxHeight - 1 * s));
+        x += (float)(keyBoxWidth + 6 * s);
+        Text(g, cancel, text, ink2, x, 0, height);
+        g.Flush(FlushIntention.Sync);
+        if (w.HintDib != null) w.HintDib.Dispose();
+        w.HintDib = dib;
+    }
+}
+
+public static class SnipOverlayNative
+{
+    public const string ClassName = "SnipIT.SmartOverlay";
+    public static readonly IntPtr Instance = GetModuleHandle(null);
+    static WndProcDelegate wndProc;
+    static bool registered;
+    static readonly Dictionary<IntPtr, KeyValuePair<SnipOverlaySession, SnipOverlayWindow>> map =
+        new Dictionary<IntPtr, KeyValuePair<SnipOverlaySession, SnipOverlayWindow>>();
+
+    internal static Exception Failure(int error, string message)
+    {
+        return new InvalidOperationException(message + " (Win32 error " + error + ")");
+    }
+
+    public static void EnsureClass()
+    {
+        if (registered) return;
+        wndProc = WndProc;
+        var wc = new WNDCLASSEX
+        {
+            cbSize = Marshal.SizeOf(typeof(WNDCLASSEX)),
+            lpfnWndProc = Marshal.GetFunctionPointerForDelegate(wndProc),
+            hInstance = Instance,
+            hCursor = LoadCursor(IntPtr.Zero, (IntPtr)32515),  // IDC_CROSS
+            lpszClassName = ClassName
+        };
+        if (RegisterClassEx(ref wc) == 0)
+        {
+            int error = Marshal.GetLastWin32Error();
+            if (error != 1410) throw SnipOverlayNative.Failure(error, "RegisterClassEx failed.");  // already registered
+        }
+        registered = true;
+    }
+
+    internal static void Register(IntPtr hwnd, SnipOverlaySession session, SnipOverlayWindow window)
+    {
+        map[hwnd] = new KeyValuePair<SnipOverlaySession, SnipOverlayWindow>(session, window);
+    }
+
+    internal static void Unregister(IntPtr hwnd) { map.Remove(hwnd); }
+
+    static IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam)
+    {
+        KeyValuePair<SnipOverlaySession, SnipOverlayWindow> entry;
+        if (!map.TryGetValue(hwnd, out entry)) return DefWindowProc(hwnd, msg, wParam, lParam);
+        SnipOverlaySession session = entry.Key;
+        SnipOverlayWindow window = entry.Value;
+        try
+        {
+            switch (msg)
+            {
+                case 0x0014: return (IntPtr)1;  // WM_ERASEBKGND: every pixel is painted
+                case 0x000F: session.Paint(window); return IntPtr.Zero;  // WM_PAINT
+                case 0x0200: session.PointerMoved(); return IntPtr.Zero;  // WM_MOUSEMOVE
+                case 0x0201:  // WM_LBUTTONDOWN
+                    SetCapture(hwnd);
+                    if (session.MouseDown != null && !session.Closing) session.MouseDown(window.Index);
+                    return IntPtr.Zero;
+                case 0x0202:  // WM_LBUTTONUP
+                    try { if (session.MouseUp != null && !session.Closing) session.MouseUp(); }
+                    finally { if (GetCapture() == hwnd) ReleaseCapture(); }
+                    return IntPtr.Zero;
+                case 0x0204:  // WM_RBUTTONDOWN
+                    if (session.Cancel != null && !session.Closing) session.Cancel();
+                    return IntPtr.Zero;
+                case 0x0100:  // WM_KEYDOWN
+                    session.LastInputUtc = DateTime.UtcNow;
+                    if (wParam.ToInt64() == 0x1B && session.Cancel != null && !session.Closing) session.Cancel();
+                    return IntPtr.Zero;
+                case 0x0113: session.Timer((int)wParam.ToInt64()); return IntPtr.Zero;  // WM_TIMER
+                case 0x0010:  // WM_CLOSE: any one overlay closing cancels them all
+                    if (session.Closing) return DefWindowProc(hwnd, msg, wParam, lParam);
+                    if (session.CloseRequested != null) session.CloseRequested(); else session.Close();
+                    return IntPtr.Zero;
+                case 0x02E0: return IntPtr.Zero;  // WM_DPICHANGED: the window keeps its physical bounds
+                case 0x0002: session.Destroyed(window); break;  // WM_DESTROY
+            }
+        }
+        catch (Exception ex)
+        {
+            if (session.Fault == null) session.Fault = ex;
+            try { if (session.Faulted != null) session.Faulted(ex); else session.Close(); } catch { }
+            return IntPtr.Zero;
+        }
+        return DefWindowProc(hwnd, msg, wParam, lParam);
+    }
+
+    delegate IntPtr WndProcDelegate(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam);
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct WNDCLASSEX
+    {
+        public int cbSize, style;
+        public IntPtr lpfnWndProc;
+        public int cbClsExtra, cbWndExtra;
+        public IntPtr hInstance, hIcon, hCursor, hbrBackground;
+        public string lpszMenuName, lpszClassName;
+        public IntPtr hIconSm;
+    }
+
+    [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
+    [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X, Y; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct PAINTSTRUCT
+    {
+        public IntPtr hdc;
+        public bool fErase;
+        public RECT rcPaint;
+        public bool fRestore, fIncUpdate;
+        [MarshalAs(UnmanagedType.ByValArray, SizeConst = 32)] public byte[] rgbReserved;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct BITMAPINFOHEADER
+    {
+        public int biSize, biWidth, biHeight;
+        public short biPlanes, biBitCount;
+        public int biCompression, biSizeImage, biXPelsPerMeter, biYPelsPerMeter, biClrUsed, biClrImportant;
+    }
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern ushort RegisterClassEx(ref WNDCLASSEX wc);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern IntPtr CreateWindowEx(int exStyle, string className, string title, int style,
+        int x, int y, int width, int height, IntPtr parent, IntPtr menu, IntPtr instance, IntPtr param);
+    [DllImport("user32.dll")] static extern IntPtr DefWindowProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam);
+    [DllImport("user32.dll")] public static extern bool DestroyWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hwnd, int command);
+    [DllImport("user32.dll")] public static extern bool UpdateWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] public static extern bool InvalidateRect(IntPtr hwnd, ref RECT rect, bool erase);
+    [DllImport("user32.dll")] public static extern bool InvalidateRect(IntPtr hwnd, IntPtr rect, bool erase);
+    [DllImport("user32.dll")] public static extern int GetUpdateRgn(IntPtr hwnd, IntPtr region, bool erase);
+    [DllImport("user32.dll")] public static extern IntPtr BeginPaint(IntPtr hwnd, out PAINTSTRUCT ps);
+    [DllImport("user32.dll")] public static extern bool EndPaint(IntPtr hwnd, ref PAINTSTRUCT ps);
+    [DllImport("user32.dll")] public static extern int FillRect(IntPtr hdc, ref RECT rect, IntPtr brush);
+    [DllImport("user32.dll")] public static extern IntPtr SetTimer(IntPtr hwnd, IntPtr id, uint ms, IntPtr callback);
+    [DllImport("user32.dll")] public static extern bool KillTimer(IntPtr hwnd, IntPtr id);
+    [DllImport("user32.dll")] public static extern IntPtr SetCapture(IntPtr hwnd);
+    [DllImport("user32.dll")] public static extern IntPtr GetCapture();
+    [DllImport("user32.dll")] public static extern bool ReleaseCapture();
+    [DllImport("user32.dll", SetLastError = true)] public static extern bool GetCursorPos(out POINT point);
+    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hwnd, out RECT rect);
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hwnd);
+    [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hwnd);
+    [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(POINT point);
+    [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
+    [DllImport("user32.dll")] public static extern IntPtr GetWindow(IntPtr hwnd, uint command);
+    [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam);
+    [DllImport("user32.dll")] static extern IntPtr LoadCursor(IntPtr instance, IntPtr name);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern IntPtr GetModuleHandle(string name);
+    [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr hwnd, int attribute, out RECT value, int size);
+    [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr hwnd, int attribute, out int value, int size);
+    [DllImport("gdi32.dll", SetLastError = true)]
+    public static extern IntPtr CreateDIBSection(IntPtr hdc, ref BITMAPINFOHEADER info, int usage, out IntPtr bits, IntPtr section, int offset);
+    [DllImport("gdi32.dll")] public static extern IntPtr CreateCompatibleDC(IntPtr hdc);
+    [DllImport("gdi32.dll")] public static extern IntPtr SelectObject(IntPtr hdc, IntPtr obj);
+    [DllImport("gdi32.dll")] public static extern bool DeleteDC(IntPtr hdc);
+    [DllImport("gdi32.dll")] public static extern bool DeleteObject(IntPtr obj);
+    [DllImport("gdi32.dll")] public static extern IntPtr CreateSolidBrush(int colorRef);
+    [DllImport("gdi32.dll")] public static extern IntPtr CreateRectRgn(int left, int top, int right, int bottom);
+    [DllImport("gdi32.dll")] public static extern int GetRegionData(IntPtr region, int size, byte[] data);
+    [DllImport("gdi32.dll")] public static extern bool BitBlt(IntPtr hdc, int x, int y, int w, int h, IntPtr src, int sx, int sy, int rop);
+    [DllImport("gdi32.dll")] public static extern bool GdiFlush();
+    [DllImport("msimg32.dll")]
+    public static extern bool AlphaBlend(IntPtr hdc, int x, int y, int w, int h, IntPtr src, int sx, int sy, int sw, int sh, int blend);
+}
+'@
+
 $script:SnipNativeSources = @(
     $script:SnipDpiBootstrapSource
     $script:SnipConsoleHiderSource
@@ -805,6 +2245,7 @@ $script:SnipNativeSources = @(
     $script:SnipTrayPaintingSource
     $script:SnipHotkeyWindowSource
     $script:SnipCaptureNativeSource
+    $script:SnipOverlayNativeSource
 )
 
 # 'InMemory', 'Present' (already compiled in this process) or 'Failed', with the
@@ -848,7 +2289,9 @@ function Get-SnipNativeReferencePath {
         # any reference is named it no longer adds the ones List<T> and
         # Interlocked need (SnipCaptureNative).
         'ref\System.Runtime', 'ref\System.Collections',
-        'ref\System.Runtime.InteropServices', 'ref\System.Threading') {
+        'ref\System.Runtime.InteropServices', 'ref\System.Threading',
+        # Parallel.For in the native overlay's snapshot copy (SnipOverlaySession).
+        'ref\System.Threading.Tasks.Parallel') {
         $path = Join-Path $PSHOME "$name.dll"
         if ([System.IO.File]::Exists($path)) { $path }
     }
@@ -864,8 +2307,11 @@ function Import-SnipNativeAssembly {
 
     if ($null -ne ('SnipDpiBootstrap' -as [type])) { return 'Present' }
     try {
+        # -unsafe: the native overlay copies and darkens snapshot rows through
+        # pointers (SnipOverlaySession).
         Add-Type -TypeDefinition (Get-SnipNativeSource) `
-            -ReferencedAssemblies @(Get-SnipNativeReferencePath) -ErrorAction Stop
+            -ReferencedAssemblies @(Get-SnipNativeReferencePath) `
+            -CompilerOptions '-unsafe' -ErrorAction Stop
         'InMemory'
     } catch {
         $script:SnipNativeCompileError = $_.Exception.Message
@@ -8597,1465 +10043,15 @@ function Initialize-SnipCaptureWarmup {
     [pscustomobject]$timings
 }
 
-# The Smart capture overlay's native half: window, input coalescing, hover,
-# dirty-region painting. Compiled on first use by Initialize-SnipOverlayNative.
-$script:SnipOverlayNativeSource = @'
-using System;
-using System.Collections.Generic;
-using System.Diagnostics;
-using System.Drawing;
-using System.Drawing.Drawing2D;
-using System.Drawing.Imaging;
-using System.Drawing.Text;
-using System.Runtime.InteropServices;
-using System.Threading.Tasks;
-
-// The Smart capture overlay, drawn with GDI. One opaque, borderless, topmost
-// window per monitor paints from two copies of the frozen snapshot -- one
-// darkened once per capture, one bright -- and repaints only what a move
-// changed. Everything here works in physical pixels.
-
-// Pure geometry: no window, no GDI. The suite drives these directly.
-public static class SnipOverlayGeometry
-{
-    // The loupe magnifies an odd-sized patch so one pixel sits dead centre,
-    // at a whole-number zoom so every magnified pixel is the same size.
-    public const int LoupeSource = 15;
-    public const int LoupeZoomDip = 8;
-    public const int LoupeBorderDip = 1;
-    public const int LoupeStripDip = 22;
-    public const int LoupeOffset = 24;
-    public const int LoupeFlipX = 14;
-    public const int LoupeFlipY = 10;
-    public const int ChipGapDip = 8;
-
-    // DIPs to whole physical pixels; anything visible keeps at least one pixel.
-    public static int Px(double dip, double scale)
-    {
-        int value = (int)Math.Round(dip * scale, MidpointRounding.AwayFromZero);
-        return (value < 1 && dip > 0) ? 1 : value;
-    }
-
-    public static Rectangle DragRectangle(Point anchor, Point current)
-    {
-        return Rectangle.FromLTRB(Math.Min(anchor.X, current.X), Math.Min(anchor.Y, current.Y),
-            Math.Max(anchor.X, current.X), Math.Max(anchor.Y, current.Y));
-    }
-
-    // Top-left of the magnified patch in snapshot pixels: centred on the
-    // pointer, clamped inside the snapshot.
-    public static Point LoupeSourceOrigin(Point pointer, Rectangle snapshot, int size)
-    {
-        int half = size / 2;
-        int x = Math.Max(0, Math.Min(snapshot.Width - size, pointer.X - snapshot.X - half));
-        int y = Math.Max(0, Math.Min(snapshot.Height - size, pointer.Y - snapshot.Y - half));
-        return new Point(x, y);
-    }
-
-    // The loupe's first choice, monitor-local: below right of the pointer,
-    // flipped to the other side of it on whichever axis would spill.
-    public static Point LoupeDefault(Point local, Size monitor, Size loupe)
-    {
-        int x = local.X + LoupeOffset;
-        int y = local.Y + LoupeOffset;
-        if (x + loupe.Width > monitor.Width) x = local.X - loupe.Width - LoupeFlipX;
-        if (y + loupe.Height > monitor.Height) y = local.Y - loupe.Height - LoupeFlipY;
-        return new Point(x, y);
-    }
-
-    // Places the loupe on its monitor (monitor-local pixels): the first of five
-    // spots around the pointer that overlaps nothing in -avoid, else the one
-    // that overlaps least, always clamped fully on the monitor.
-    public static Rectangle PlaceLoupe(Point local, Size monitor, Size loupe, Rectangle[] avoid, int avoidCount)
-    {
-        Point first = LoupeDefault(local, monitor, loupe);
-        Rectangle best = Rectangle.Empty;
-        long bestOverlap = long.MaxValue;
-        for (int i = 0; i < 5; i++)
-        {
-            int x, y;
-            switch (i)
-            {
-                case 0: x = first.X; y = first.Y; break;
-                case 1: x = local.X - loupe.Width - LoupeFlipX; y = local.Y - loupe.Height - LoupeFlipY; break;
-                case 2: x = local.X + LoupeOffset; y = local.Y - loupe.Height - LoupeFlipY; break;
-                case 3: x = local.X - loupe.Width - LoupeFlipX; y = local.Y + LoupeOffset; break;
-                default: x = local.X + LoupeOffset; y = local.Y + LoupeOffset; break;
-            }
-            x = Math.Max(0, Math.Min(monitor.Width - loupe.Width, x));
-            y = Math.Max(0, Math.Min(monitor.Height - loupe.Height, y));
-            var candidate = new Rectangle(x, y, loupe.Width, loupe.Height);
-            long overlap = 0;
-            for (int j = 0; j < avoidCount; j++)
-            {
-                Rectangle hit = Rectangle.Intersect(candidate, avoid[j]);
-                if (hit.Width > 0 && hit.Height > 0) overlap += (long)hit.Width * hit.Height;
-            }
-            if (overlap < bestOverlap)
-            {
-                bestOverlap = overlap;
-                best = candidate;
-                if (overlap == 0) break;
-            }
-        }
-        return best;
-    }
-
-    // The live size chip against the bottom-right corner of the selection on
-    // its monitor: below it, else above it, else tucked inside its bottom
-    // edge, right-aligned and always fully on the monitor. Edge: 0 below,
-    // 1 above, 2 inside.
-    public static Rectangle PlaceChip(Rectangle part, Size chip, Size monitor, int gap, out int edge)
-    {
-        int bottom = part.Bottom;
-        int below = bottom + gap;
-        int above = part.Y - chip.Height - gap;
-        int y = below;
-        edge = 0;
-        if (below + chip.Height > monitor.Height)
-        {
-            if (above >= 0) { y = above; edge = 1; }
-            else { y = bottom - chip.Height - gap; edge = 2; }
-        }
-        int x = part.Right - chip.Width;
-        int maxX = Math.Max(0, monitor.Width - chip.Width);
-        int maxY = Math.Max(0, monitor.Height - chip.Height);
-        return new Rectangle(Math.Max(0, Math.Min(maxX, x)), Math.Max(0, Math.Min(maxY, y)), chip.Width, chip.Height);
-    }
-
-    public static string ChipText(int width, int height)
-    {
-        return width.ToString(System.Globalization.CultureInfo.InvariantCulture) + " \u00D7 " +
-            height.ToString(System.Globalization.CultureInfo.InvariantCulture);
-    }
-
-    public static string Hex(int r, int g, int b)
-    {
-        return "#" + (r & 0xFF).ToString("X2") + (g & 0xFF).ToString("X2") + (b & 0xFF).ToString("X2");
-    }
-
-    // Appends the parts of a not covered by b (at most four) to buffer.
-    public static int Subtract(Rectangle a, Rectangle b, Rectangle[] buffer, int count)
-    {
-        if (a.Width <= 0 || a.Height <= 0) return count;
-        Rectangle hit = Rectangle.Intersect(a, b);
-        if (hit.Width <= 0 || hit.Height <= 0) { buffer[count++] = a; return count; }
-        if (hit.Top > a.Top) buffer[count++] = Rectangle.FromLTRB(a.Left, a.Top, a.Right, hit.Top);
-        if (hit.Bottom < a.Bottom) buffer[count++] = Rectangle.FromLTRB(a.Left, hit.Bottom, a.Right, a.Bottom);
-        if (hit.Left > a.Left) buffer[count++] = Rectangle.FromLTRB(a.Left, hit.Top, hit.Left, hit.Bottom);
-        if (hit.Right < a.Right) buffer[count++] = Rectangle.FromLTRB(hit.Right, hit.Top, a.Right, hit.Bottom);
-        return count;
-    }
-
-    // Appends the four strips of the band from -outside pixels outside r to
-    // -inside pixels inside it: what a marquee on r paints.
-    public static int Ring(Rectangle r, int outside, int inside, Rectangle[] buffer, int count)
-    {
-        if (r.Width <= 0 || r.Height <= 0) return count;
-        Rectangle o = Rectangle.Inflate(r, outside, outside);
-        int top = Math.Min(o.Bottom, r.Top + inside);
-        int bottom = Math.Max(top, r.Bottom - inside);
-        buffer[count++] = Rectangle.FromLTRB(o.Left, o.Top, o.Right, top);
-        if (bottom < o.Bottom) buffer[count++] = Rectangle.FromLTRB(o.Left, bottom, o.Right, o.Bottom);
-        if (bottom > top)
-        {
-            int left = Math.Min(o.Right, r.Left + inside);
-            int right = Math.Max(left, r.Right - inside);
-            buffer[count++] = Rectangle.FromLTRB(o.Left, top, left, bottom);
-            if (right < o.Right) buffer[count++] = Rectangle.FromLTRB(right, top, o.Right, bottom);
-        }
-        return count;
-    }
-
-    // What one move invalidates on one monitor, monitor-local pixels: the old
-    // and new marquee bands, the cut-out that appeared or vanished, the old
-    // and new guides, chip, loupe and hint wherever each changed.
-    public static int Dirty(SnipOverlayVisual old, SnipOverlayVisual now, int outside, int inside, Rectangle[] buffer)
-    {
-        int count = 0;
-        if (old.Marquee != now.Marquee)
-        {
-            count = Ring(old.Marquee, outside, inside, buffer, count);
-            count = Ring(now.Marquee, outside, inside, buffer, count);
-        }
-        if (old.Cutout != now.Cutout || old.Fill != now.Fill)
-        {
-            count = Subtract(old.Cutout, now.Cutout, buffer, count);
-            count = Subtract(now.Cutout, old.Cutout, buffer, count);
-            if (old.Fill != now.Fill) { if (!old.Marquee.IsEmpty) buffer[count++] = old.Marquee; if (!now.Marquee.IsEmpty) buffer[count++] = now.Marquee; }
-        }
-        if (old.GuideH != now.GuideH) { count = Add(old.GuideH, buffer, count); count = Add(now.GuideH, buffer, count); }
-        if (old.GuideV != now.GuideV) { count = Add(old.GuideV, buffer, count); count = Add(now.GuideV, buffer, count); }
-        if (old.Chip != now.Chip || old.ChipVersion != now.ChipVersion) { count = Add(old.Chip, buffer, count); count = Add(now.Chip, buffer, count); }
-        if (old.Loupe != now.Loupe || old.LoupeVersion != now.LoupeVersion) { count = Add(old.Loupe, buffer, count); count = Add(now.Loupe, buffer, count); }
-        if (old.Hint != now.Hint) { count = Add(old.Hint, buffer, count); count = Add(now.Hint, buffer, count); }
-        return count;
-    }
-
-    static int Add(Rectangle r, Rectangle[] buffer, int count)
-    {
-        if (r.Width > 0 && r.Height > 0) buffer[count++] = r;
-        return count;
-    }
-}
-
-// What one monitor shows, monitor-local pixels. Empty means not shown.
-public struct SnipOverlayVisual
-{
-    public bool Focused;
-    public bool Fill;          // High Contrast: the selection is a solid highlight
-    public Rectangle Marquee;  // the outlined region (hovered window or selection)
-    public Rectangle Cutout;   // undimmed region
-    public Rectangle GuideH, GuideV;
-    public Rectangle Chip, Loupe, Hint;
-    public int ChipVersion, LoupeVersion;
-}
-
-// Coalesces pointer input onto a fixed 30 Hz grid. A frame is due once the
-// next slot has come; each frame moves the slot one interval on, so steady
-// input renders exactly every interval rather than interval-plus-latency, and
-// a pause restarts the grid at the next input.
-public sealed class SnipFrameGate
-{
-    public double IntervalMs = 1000.0 / 30.0;
-    public bool Pending;
-    double nextSlot = double.NegativeInfinity;
-
-    // Milliseconds until the pending frame is due: 0 now, -1 nothing pending.
-    public double Due(double nowMs)
-    {
-        if (!Pending) return -1;
-        return nowMs >= nextSlot ? 0 : nextSlot - nowMs;
-    }
-
-    public double Input(double nowMs)
-    {
-        Pending = true;
-        return Due(nowMs);
-    }
-
-    public void Rendered(double nowMs)
-    {
-        Pending = false;
-        nextSlot = (double.IsNegativeInfinity(nextSlot) || nowMs - nextSlot >= IntervalMs)
-            ? nowMs + IntervalMs : nextSlot + IntervalMs;
-    }
-}
-
-public sealed class SnipOverlayWindowEntry
-{
-    public IntPtr Hwnd;
-    public Rectangle Bounds;
-}
-
-// One 32 bpp top-down DIB section with a memory DC and a GDI+ view of the
-// same memory, so GDI blits and GDI+ text share one buffer with no copy.
-sealed class SnipDib : IDisposable
-{
-    public int Width, Height;
-    public IntPtr Bits, Hbitmap, Dc, Old;
-    public Bitmap View;
-    public Graphics Graphics;
-
-    public SnipDib(int width, int height, bool premultiplied)
-    {
-        Width = Math.Max(1, width);
-        Height = Math.Max(1, height);
-        var info = new SnipOverlayNative.BITMAPINFOHEADER();
-        info.biSize = Marshal.SizeOf(typeof(SnipOverlayNative.BITMAPINFOHEADER));
-        info.biWidth = Width;
-        info.biHeight = -Height;
-        info.biPlanes = 1;
-        info.biBitCount = 32;
-        Hbitmap = SnipOverlayNative.CreateDIBSection(IntPtr.Zero, ref info, 0, out Bits, IntPtr.Zero, 0);
-        if (Hbitmap == IntPtr.Zero) throw SnipOverlayNative.Failure(Marshal.GetLastWin32Error(), "CreateDIBSection failed");
-        Dc = SnipOverlayNative.CreateCompatibleDC(IntPtr.Zero);
-        Old = SnipOverlayNative.SelectObject(Dc, Hbitmap);
-        View = new Bitmap(Width, Height, Width * 4,
-            premultiplied ? PixelFormat.Format32bppPArgb : PixelFormat.Format32bppRgb, Bits);
-    }
-
-    public Graphics Draw()
-    {
-        if (Graphics == null) Graphics = Graphics.FromImage(View);
-        return Graphics;
-    }
-
-    public void Dispose()
-    {
-        if (Graphics != null) { Graphics.Dispose(); Graphics = null; }
-        if (View != null) { View.Dispose(); View = null; }
-        if (Dc != IntPtr.Zero) { SnipOverlayNative.SelectObject(Dc, Old); SnipOverlayNative.DeleteDC(Dc); Dc = IntPtr.Zero; }
-        if (Hbitmap != IntPtr.Zero) { SnipOverlayNative.DeleteObject(Hbitmap); Hbitmap = IntPtr.Zero; }
-    }
-}
-
-// One monitor's overlay window and what it currently shows.
-public sealed class SnipOverlayWindow
-{
-    public int Index;
-    public string Id;
-    public Rectangle Bounds;   // global physical pixels
-    public double Scale;
-    public IntPtr Hwnd;
-    public bool Created, Closed, Painted;
-    public SnipOverlayVisual Visual;
-    public Rectangle SelectionPart, HoverPart;  // monitor-local
-    public string ChipText = "";
-    public int ChipEdge = -1;
-    public int PaintCount;
-    public long PaintedPixels;
-    internal SnipDib HintDib;
-    internal int Keyline, Stroke, Guide;
-}
-
-public sealed class SnipOverlaySession : IDisposable
-{
-    public const int FocusedLevel = 154;    // x 0.6: the #66000000 scrim
-    public const int UnfocusedLevel = 128;  // x 0.5: the #80000000 scrim
-    const int GuideAlpha = 140;             // 0.55
-    const int KeylineAlpha = 204;           // #CC000000
-    const int GridAlpha = 56;               // 0.22
-    public const int FrameTimer = 1, LoupeTimer = 2;  // WM_TIMER ids on the first window
-    public const string HintMessage = "Drag a region or click a window", HintKey = "Esc", HintAction = "cancel";
-
-    public readonly Rectangle Virtual;
-    public readonly bool Remote, HighContrast, HasPixels;
-    public readonly SnipOverlayWindow[] Windows;
-    public int LoupePauseMs = 150;
-
-    // Darkroom colours as ARGB: Accent, OnAccent, Chrome, Line, Ink, Ink2,
-    // Ink3, Raised, Mat; High Contrast window and highlight fills.
-    readonly Color accent, onAccent, chrome, line, ink, ink2, ink3, raised, mat, hcWindow, hcHighlight;
-
-    SnipDib bright, dark, chipDib, loupeDib, black1, accent1;
-    IntPtr accentBrush, windowBrush, highlightBrush;
-    IntPtr[] hitHandles = new IntPtr[0];
-    Rectangle[] hitRects = new Rectangle[0];
-    readonly Stopwatch clock = Stopwatch.StartNew();
-    readonly Rectangle[] dirty = new Rectangle[64];
-    readonly Rectangle[] avoid = new Rectangle[4];
-    byte[] regionBuffer = new byte[4096];
-    double loupeScale, chipScale;
-    int chipVersion, loupeVersion;
-    bool loupeHeld, frameTimerArmed;
-    IntPtr timerHwnd;
-    Point lastFramePointer = new Point(int.MinValue, int.MinValue);
-    bool lastFrameDragging;
-    bool darkened;
-    int painted;
-
-    // Pointer and selection state, global physical pixels.
-    public Point Pointer;
-    public bool Dragging;
-    public Point Anchor;
-    public Rectangle Selection;
-    public IntPtr HoverHwnd;
-    public Rectangle Hover;
-    public int FocusIndex = -1;
-    public int ChipIndex = -1;
-    public string LoupeCoordinates = "";
-    public string LoupeHex = "";
-    public Color LoupePixel = Color.Empty;
-    public bool Closing;
-    public DateTime LastInputUtc = DateTime.UtcNow;
-    public readonly SnipFrameGate Gate = new SnipFrameGate();
-
-    // Measurements for the suite and the benchmarks.
-    public int FrameCount;
-    public long FrameTicks, PaintTicks;
-    public long ScanPixels;
-
-    // Seams. PointerSource replaces GetCursorPos; the actions run the
-    // PowerShell side of a click, a cancel and a window close.
-    public Func<Point> PointerSource;
-    public Action<int> MouseDown;
-    public Action MouseUp;
-    public Action Cancel;
-    public Action CloseRequested;
-    public Action<Exception> Faulted;
-    public event Action FirstPaintCompleted;
-    public Exception Fault;
-
-    public SnipOverlaySession(Bitmap snapshot, Rectangle virtualBounds, string[] ids, Rectangle[] bounds,
-        double[] scales, bool remote, bool highContrast, int[] palette)
-    {
-        Virtual = virtualBounds;
-        Remote = remote;
-        HighContrast = highContrast;
-        accent = Color.FromArgb(palette[0]); onAccent = Color.FromArgb(palette[1]);
-        chrome = Color.FromArgb(palette[2]); line = Color.FromArgb(palette[3]);
-        ink = Color.FromArgb(palette[4]); ink2 = Color.FromArgb(palette[5]);
-        ink3 = Color.FromArgb(palette[6]); raised = Color.FromArgb(palette[7]);
-        mat = Color.FromArgb(palette[8]); hcWindow = Color.FromArgb(palette[9]);
-        hcHighlight = Color.FromArgb(palette[10]);
-        Windows = new SnipOverlayWindow[bounds.Length];
-        for (int i = 0; i < bounds.Length; i++)
-        {
-            double scale = scales[i] > 0 ? scales[i] : 1.0;
-            Windows[i] = new SnipOverlayWindow
-            {
-                Index = i, Id = ids[i], Bounds = bounds[i], Scale = scale,
-                Keyline = SnipOverlayGeometry.Px(1, scale),
-                Stroke = SnipOverlayGeometry.Px(2, scale),
-                Guide = SnipOverlayGeometry.Px(1, scale)
-            };
-        }
-        try
-        {
-            bright = new SnipDib(virtualBounds.Width, virtualBounds.Height, false);
-            dark = new SnipDib(virtualBounds.Width, virtualBounds.Height, false);
-            if (snapshot != null) { CopySnapshot(snapshot); HasPixels = true; }
-            black1 = Solid(Color.Black);
-            accent1 = Solid(accent);
-            accentBrush = SnipOverlayNative.CreateSolidBrush(ColorRef(accent));
-            windowBrush = SnipOverlayNative.CreateSolidBrush(ColorRef(hcWindow));
-            highlightBrush = SnipOverlayNative.CreateSolidBrush(ColorRef(hcHighlight));
-        }
-        catch { Dispose(); throw; }
-    }
-
-    static int ColorRef(Color c) { return c.R | (c.G << 8) | (c.B << 16); }
-
-    static SnipDib Solid(Color c)
-    {
-        var dib = new SnipDib(1, 1, false);
-        Marshal.WriteInt32(dib.Bits, c.ToArgb());
-        return dib;
-    }
-
-    public double NowMs { get { return clock.Elapsed.TotalMilliseconds; } }
-
-    // ---- snapshot -----------------------------------------------------------
-
-    unsafe void CopySnapshot(Bitmap snapshot)
-    {
-        int width = Math.Min(snapshot.Width, Virtual.Width);
-        int height = Math.Min(snapshot.Height, Virtual.Height);
-        BitmapData data = snapshot.LockBits(new Rectangle(0, 0, width, height),
-            ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
-        try
-        {
-            byte* source = (byte*)data.Scan0;
-            int sourceStride = data.Stride;
-            uint* target = (uint*)bright.Bits;
-            int stride = Virtual.Width;
-            Parallel.For(0, height, y =>
-            {
-                uint* from = (uint*)(source + (long)y * sourceStride);
-                uint* to = target + (long)y * stride;
-                for (int x = 0; x < width; x++) to[x] = from[x] | 0xFF000000u;
-            });
-        }
-        finally { snapshot.UnlockBits(data); }
-    }
-
-    // Writes the dimmed copy of one monitor's part of the snapshot.
-    unsafe void Darken(SnipOverlayWindow window, int level)
-    {
-        if (!HasPixels || HighContrast) return;
-        Rectangle area = Rectangle.Intersect(new Rectangle(window.Bounds.X - Virtual.X,
-            window.Bounds.Y - Virtual.Y, window.Bounds.Width, window.Bounds.Height),
-            new Rectangle(0, 0, Virtual.Width, Virtual.Height));
-        if (area.Width <= 0 || area.Height <= 0) return;
-        uint* source = (uint*)bright.Bits;
-        uint* target = (uint*)dark.Bits;
-        int stride = Virtual.Width;
-        uint factor = (uint)level;
-        SnipOverlayNative.GdiFlush();
-        Parallel.For(area.Top, area.Bottom, y =>
-        {
-            uint* from = source + (long)y * stride;
-            uint* to = target + (long)y * stride;
-            for (int x = area.Left; x < area.Right; x++)
-            {
-                uint p = from[x];
-                to[x] = 0xFF000000u | ((((p & 0x00FF00FFu) * factor) >> 8) & 0x00FF00FFu) |
-                    ((((p & 0x0000FF00u) * factor) >> 8) & 0x0000FF00u);
-            }
-        });
-    }
-
-    public unsafe bool TryGetPixel(Point point, out Color color)
-    {
-        int x = point.X - Virtual.X, y = point.Y - Virtual.Y;
-        if (!HasPixels || x < 0 || y < 0 || x >= Virtual.Width || y >= Virtual.Height)
-        {
-            color = Color.Empty;
-            return false;
-        }
-        uint p = ((uint*)bright.Bits)[(long)y * Virtual.Width + x];
-        color = Color.FromArgb(255, (int)((p >> 16) & 0xFF), (int)((p >> 8) & 0xFF), (int)(p & 0xFF));
-        return true;
-    }
-
-    // A copy of one rectangle of the frozen snapshot (snapshot-local pixels).
-    public unsafe Bitmap Crop(Rectangle area)
-    {
-        area = Rectangle.Intersect(area, new Rectangle(0, 0, Virtual.Width, Virtual.Height));
-        if (area.Width <= 0 || area.Height <= 0) throw new ArgumentException("Crop is outside the snapshot.");
-        var crop = new Bitmap(area.Width, area.Height, PixelFormat.Format32bppArgb);
-        BitmapData data = crop.LockBits(new Rectangle(0, 0, area.Width, area.Height),
-            ImageLockMode.WriteOnly, PixelFormat.Format32bppArgb);
-        try
-        {
-            uint* source = (uint*)bright.Bits;
-            for (int y = 0; y < area.Height; y++)
-            {
-                Buffer.MemoryCopy(source + (long)(area.Y + y) * Virtual.Width + area.X,
-                    (byte*)data.Scan0 + (long)y * data.Stride, data.Stride, area.Width * 4L);
-            }
-        }
-        finally { crop.UnlockBits(data); }
-        return crop;
-    }
-
-    // ---- hit-testing ----------------------------------------------------------
-
-    // The top-level windows under the overlay, front to back, as they stood
-    // when the snapshot was taken: the hover highlight then matches the frozen
-    // picture, and each lookup is a scan of a short array.
-    public void SetWindowSnapshot(SnipOverlayWindowEntry[] entries)
-    {
-        int count = entries == null ? 0 : entries.Length;
-        hitHandles = new IntPtr[count];
-        hitRects = new Rectangle[count];
-        for (int i = 0; i < count; i++) { hitHandles[i] = entries[i].Hwnd; hitRects[i] = entries[i].Bounds; }
-    }
-
-    public int WindowSnapshotCount { get { return hitHandles.Length; } }
-
-    public int HitTest(Point point)
-    {
-        for (int i = 0; i < hitRects.Length; i++)
-            if (hitRects[i].Contains(point)) return i;
-        return -1;
-    }
-
-    // Top-level windows front to back, found the way the WPF overlay's hit
-    // test found them: WindowFromPoint, GetAncestor and a GetWindow walk.
-    public static SnipOverlayWindowEntry[] SnapshotWindows(IntPtr[] exclude)
-    {
-        var excluded = new HashSet<IntPtr>(exclude ?? new IntPtr[0]);
-        var list = new List<SnipOverlayWindowEntry>();
-        IntPtr hwnd = SnipOverlayNative.WindowFromPoint(new SnipOverlayNative.POINT());
-        if (hwnd != IntPtr.Zero) hwnd = SnipOverlayNative.GetAncestor(hwnd, 2);  // GA_ROOT
-        if (hwnd != IntPtr.Zero) hwnd = SnipOverlayNative.GetWindow(hwnd, 0);    // GW_HWNDFIRST
-        for (int guard = 0; hwnd != IntPtr.Zero && guard < 8192; guard++, hwnd = SnipOverlayNative.GetWindow(hwnd, 2))  // GW_HWNDNEXT
-        {
-            if (excluded.Contains(hwnd) || !SnipOverlayNative.IsWindowVisible(hwnd) || SnipOverlayNative.IsIconic(hwnd)) continue;
-            int cloaked = 0;
-            if (SnipOverlayNative.DwmGetWindowAttribute(hwnd, 14, out cloaked, 4) == 0 && cloaked != 0) continue;
-            SnipOverlayNative.RECT r;
-            if (SnipOverlayNative.DwmGetWindowAttribute(hwnd, 9, out r, 16) != 0 && !SnipOverlayNative.GetWindowRect(hwnd, out r)) continue;
-            if (r.Right <= r.Left || r.Bottom <= r.Top) continue;
-            list.Add(new SnipOverlayWindowEntry { Hwnd = hwnd, Bounds = Rectangle.FromLTRB(r.Left, r.Top, r.Right, r.Bottom) });
-        }
-        return list.ToArray();
-    }
-
-    // ---- windows --------------------------------------------------------------
-
-    public void CreateWindows()
-    {
-        SnipOverlayNative.EnsureClass();
-        foreach (var w in Windows)
-        {
-            if (w.Created) continue;
-            w.Hwnd = SnipOverlayNative.CreateWindowEx(0x00000008 | 0x00000080,  // TOPMOST | TOOLWINDOW
-                SnipOverlayNative.ClassName, "Smart capture overlay on " + w.Id,
-                unchecked((int)0x80000000),  // WS_POPUP
-                w.Bounds.X, w.Bounds.Y, w.Bounds.Width, w.Bounds.Height,
-                IntPtr.Zero, IntPtr.Zero, SnipOverlayNative.Instance, IntPtr.Zero);
-            if (w.Hwnd == IntPtr.Zero)
-                throw SnipOverlayNative.Failure(Marshal.GetLastWin32Error(), "CreateWindowEx failed for monitor '" + w.Id + "'.");
-            w.Created = true;
-            SnipOverlayNative.Register(w.Hwnd, this, w);
-            if (timerHwnd == IntPtr.Zero) timerHwnd = w.Hwnd;
-            if (w.HintDib == null) RenderHint(w);
-        }
-    }
-
-    // Shows every window without activating it, then activates one so Esc
-    // reaches the overlay, and paints each one synchronously.
-    public void Show(int activate)
-    {
-        foreach (var w in Windows)
-            if (w.Created && !w.Closed && w.Index != activate) SnipOverlayNative.ShowWindow(w.Hwnd, 8);  // SW_SHOWNA
-        if (activate >= 0 && activate < Windows.Length && Windows[activate].Created)
-        {
-            SnipOverlayNative.ShowWindow(Windows[activate].Hwnd, 5);  // SW_SHOW
-            SnipOverlayNative.SetForegroundWindow(Windows[activate].Hwnd);
-        }
-        foreach (var w in Windows)
-            if (w.Created && !w.Closed) SnipOverlayNative.UpdateWindow(w.Hwnd);
-    }
-
-    public void Close()
-    {
-        Closing = true;
-        if (timerHwnd != IntPtr.Zero)
-        {
-            SnipOverlayNative.KillTimer(timerHwnd, (IntPtr)FrameTimer);
-            SnipOverlayNative.KillTimer(timerHwnd, (IntPtr)LoupeTimer);
-        }
-        ReleasePointer();
-        foreach (var w in Windows)
-            if (w.Created && !w.Closed) SnipOverlayNative.DestroyWindow(w.Hwnd);
-    }
-
-    internal void Destroyed(SnipOverlayWindow w)
-    {
-        w.Closed = true;
-        SnipOverlayNative.Unregister(w.Hwnd);
-        // A window destroyed by anyone but Close still ends the whole set.
-        if (!Closing && CloseRequested != null) CloseRequested();
-    }
-
-    public void Dispose()
-    {
-        if (!Closing) Close();
-        foreach (var w in Windows) if (w.HintDib != null) { w.HintDib.Dispose(); w.HintDib = null; }
-        foreach (var d in new[] { bright, dark, chipDib, loupeDib, black1, accent1 }) if (d != null) d.Dispose();
-        bright = dark = chipDib = loupeDib = black1 = accent1 = null;
-        foreach (var b in new[] { accentBrush, windowBrush, highlightBrush }) if (b != IntPtr.Zero) SnipOverlayNative.DeleteObject(b);
-        accentBrush = windowBrush = highlightBrush = IntPtr.Zero;
-    }
-
-    // ---- input ----------------------------------------------------------------
-
-    public Point ReadPointer()
-    {
-        if (PointerSource != null) return PointerSource();
-        SnipOverlayNative.POINT p;
-        if (!SnipOverlayNative.GetCursorPos(out p)) throw SnipOverlayNative.Failure(Marshal.GetLastWin32Error(), "GetCursorPos failed.");
-        return new Point(p.X, p.Y);
-    }
-
-    // Records pointer input. Nothing is drawn here: a frame is due at most
-    // once per gate interval, now or from a one-shot timer.
-    public void QueueInput()
-    {
-        LastInputUtc = DateTime.UtcNow;
-        Gate.Pending = true;
-    }
-
-    public void PointerMoved()
-    {
-        LastInputUtc = DateTime.UtcNow;
-        double due = Gate.Input(NowMs);
-        if (due == 0) Frame();
-        else if (due > 0) ArmFrameTimer(due);
-    }
-
-    void ArmFrameTimer(double due)
-    {
-        if (frameTimerArmed || timerHwnd == IntPtr.Zero) return;
-        frameTimerArmed = true;
-        SnipOverlayNative.SetTimer(timerHwnd, (IntPtr)FrameTimer, (uint)Math.Max(1, Math.Ceiling(due)), IntPtr.Zero);
-    }
-
-    internal void Timer(int id)
-    {
-        SnipOverlayNative.KillTimer(timerHwnd, (IntPtr)id);
-        if (Closing) return;
-        if (id == FrameTimer)
-        {
-            frameTimerArmed = false;
-            double due = Gate.Due(NowMs);
-            if (due == 0) Frame();
-            else if (due > 0) ArmFrameTimer(due);
-        }
-        else if (id == LoupeTimer && loupeHeld)
-        {
-            loupeHeld = false;
-            Apply(true);
-        }
-    }
-
-    // Renders a pending frame now, whatever the gate says (the suite's tick).
-    public bool Flush()
-    {
-        if (!Gate.Pending) return false;
-        Frame();
-        return true;
-    }
-
-    // One frame: read the pointer, work out what every monitor shows, and
-    // invalidate only what changed. A frame on the same pixel and in the same
-    // drag state changes nothing and is dropped.
-    public void Frame()
-    {
-        long start = Stopwatch.GetTimestamp();
-        Gate.Rendered(NowMs);
-        if (Closing) return;
-        Point point = ReadPointer();
-        if (point == lastFramePointer && Dragging == lastFrameDragging) return;
-        bool moved = point != lastFramePointer;
-        lastFramePointer = point;
-        lastFrameDragging = Dragging;
-        Pointer = point;
-        if (Remote && moved)
-        {
-            // Remote sessions send every changed pixel: the loupe waits until
-            // the pointer rests instead of following it across the screen.
-            loupeHeld = true;
-            if (timerHwnd != IntPtr.Zero)
-                SnipOverlayNative.SetTimer(timerHwnd, (IntPtr)LoupeTimer, (uint)LoupePauseMs, IntPtr.Zero);
-        }
-        Apply(moved);
-        FrameCount++;
-        FrameTicks += Stopwatch.GetTimestamp() - start;
-    }
-
-    // Starts a drag at -point: settles the hover there first so a fast press
-    // commits the window actually under the pointer, and returns that window's
-    // bounds as the click candidate (empty when there is none).
-    public Rectangle BeginDrag(Point point)
-    {
-        LastInputUtc = DateTime.UtcNow;
-        Pointer = point;
-        int hit = HitTest(point);
-        Rectangle candidate = hit >= 0 ? hitRects[hit] : Rectangle.Empty;
-        Anchor = point;
-        Selection = new Rectangle(point, Size.Empty);
-        Dragging = true;
-        lastFramePointer = point;
-        lastFrameDragging = true;
-        Gate.Pending = false;
-        Apply(true);
-        FrameCount++;
-        return candidate;
-    }
-
-    public void EndDrag()
-    {
-        Dragging = false;
-        lastFrameDragging = false;
-        ReleasePointer();
-    }
-
-    // Gives up mouse capture only when one of this session's windows holds it.
-    void ReleasePointer()
-    {
-        IntPtr holder = SnipOverlayNative.GetCapture();
-        if (holder == IntPtr.Zero) return;
-        foreach (var w in Windows)
-            if (w.Created && w.Hwnd == holder) { SnipOverlayNative.ReleaseCapture(); return; }
-    }
-
-    // The first frame, before the windows are shown.
-    public void Start(Point point)
-    {
-        foreach (var w in Windows) if (w.HintDib == null) RenderHint(w);
-        Pointer = point;
-        lastFramePointer = point;
-        Apply(true);
-    }
-
-    int MonitorAt(Point point)
-    {
-        for (int i = 0; i < Windows.Length; i++) if (Windows[i].Bounds.Contains(point)) return i;
-        return -1;
-    }
-
-    // ---- state ------------------------------------------------------------------
-
-    void Apply(bool pointerChanged)
-    {
-        Point p = Pointer;
-        if (Dragging)
-        {
-            Selection = SnipOverlayGeometry.DragRectangle(Anchor, p);
-            HoverHwnd = IntPtr.Zero;
-            Hover = Rectangle.Empty;
-        }
-        else
-        {
-            int hit = HitTest(p);
-            HoverHwnd = hit >= 0 ? hitHandles[hit] : IntPtr.Zero;
-            Hover = hit >= 0 ? hitRects[hit] : Rectangle.Empty;
-        }
-
-        int focus = MonitorAt(p);
-        if (!darkened)
-        {
-            foreach (var w in Windows) Darken(w, w.Index == focus ? FocusedLevel : UnfocusedLevel);
-            darkened = true;
-            FocusIndex = focus;
-        }
-        else if (focus != FocusIndex)
-        {
-            if (FocusIndex >= 0) Darken(Windows[FocusIndex], UnfocusedLevel);
-            if (focus >= 0) Darken(Windows[focus], FocusedLevel);
-            FocusIndex = focus;
-        }
-
-        // The chip belongs to the monitor under the pointer while that monitor
-        // holds part of the selection, else to the one holding the most of it.
-        ChipIndex = -1;
-        if (Dragging && Selection.Width > 0 && Selection.Height > 0)
-        {
-            long largest = 0;
-            foreach (var w in Windows)
-            {
-                Rectangle part = Rectangle.Intersect(Selection, w.Bounds);
-                if (part.Width <= 0 || part.Height <= 0) continue;
-                if (w.Index == focus) { ChipIndex = w.Index; break; }
-                long area = (long)part.Width * part.Height;
-                if (area > largest) { largest = area; ChipIndex = w.Index; }
-            }
-        }
-
-        foreach (var w in Windows)
-        {
-            var now = new SnipOverlayVisual();
-            Point origin = w.Bounds.Location;
-            now.Focused = w.Index == focus;
-            Rectangle sel = Dragging ? Local(Rectangle.Intersect(Selection, w.Bounds), origin) : Rectangle.Empty;
-            Rectangle hov = !Dragging && !Hover.IsEmpty ? Local(Rectangle.Intersect(Hover, w.Bounds), origin) : Rectangle.Empty;
-            w.SelectionPart = sel;
-            w.HoverPart = hov;
-            now.Marquee = Dragging ? sel : hov;
-            now.Cutout = Dragging ? (Remote ? Rectangle.Empty : sel) : hov;
-            now.Fill = HighContrast && Dragging && !sel.IsEmpty;
-            if (!Remote)
-            {
-                if (p.Y >= w.Bounds.Top && p.Y < w.Bounds.Bottom)
-                    now.GuideH = new Rectangle(0, p.Y - origin.Y, w.Bounds.Width, w.Guide);
-                if (p.X >= w.Bounds.Left && p.X < w.Bounds.Right)
-                    now.GuideV = new Rectangle(p.X - origin.X, 0, w.Guide, w.Bounds.Height);
-            }
-            if (!Dragging && now.Focused && w.HintDib != null)
-                now.Hint = new Rectangle((w.Bounds.Width - w.HintDib.Width) / 2,
-                    w.Bounds.Height - SnipOverlayGeometry.Px(24, w.Scale) - w.HintDib.Height,
-                    w.HintDib.Width, w.HintDib.Height);
-
-            if (w.Index == ChipIndex)
-            {
-                string text = SnipOverlayGeometry.ChipText(Selection.Width, Selection.Height);
-                if (text != w.ChipText || chipScale != w.Scale || chipDib == null)
-                {
-                    RenderChip(w, text);
-                    w.ChipText = text;
-                    chipVersion++;
-                }
-                int edge;
-                now.Chip = SnipOverlayGeometry.PlaceChip(sel, chipSize, w.Bounds.Size,
-                    SnipOverlayGeometry.Px(SnipOverlayGeometry.ChipGapDip, w.Scale), out edge);
-                now.ChipVersion = chipVersion;
-                w.ChipEdge = edge;
-            }
-            else { w.ChipText = ""; w.ChipEdge = -1; }
-
-            if (now.Focused && !(Remote && loupeHeld))
-            {
-                int avoidCount = 0;
-                if (Dragging && Selection.Width > 0 && Selection.Height > 0) avoid[avoidCount++] = Local(Selection, origin);
-                if (!now.Chip.IsEmpty) avoid[avoidCount++] = now.Chip;
-                if (!now.Hint.IsEmpty) avoid[avoidCount++] = now.Hint;
-                Size size = LoupeSize(w.Scale);
-                now.Loupe = SnipOverlayGeometry.PlaceLoupe(new Point(p.X - origin.X, p.Y - origin.Y),
-                    w.Bounds.Size, size, avoid, avoidCount);
-                if (pointerChanged || loupeScale != w.Scale || w.Visual.Loupe.IsEmpty)
-                {
-                    RenderLoupe(w);
-                    loupeVersion++;
-                }
-                now.LoupeVersion = loupeVersion;
-            }
-
-            Invalidate(w, now);
-            w.Visual = now;
-        }
-    }
-
-    static Rectangle Local(Rectangle r, Point origin)
-    {
-        if (r.Width <= 0 || r.Height <= 0) return Rectangle.Empty;
-        r.Offset(-origin.X, -origin.Y);
-        return r;
-    }
-
-    void Invalidate(SnipOverlayWindow w, SnipOverlayVisual now)
-    {
-        if (!w.Created || w.Closed) return;
-        if (w.Visual.Focused != now.Focused && !HighContrast)
-        {
-            SnipOverlayNative.InvalidateRect(w.Hwnd, IntPtr.Zero, false);
-            return;
-        }
-        int count = SnipOverlayGeometry.Dirty(w.Visual, now, w.Keyline, w.Stroke, dirty);
-        for (int i = 0; i < count; i++)
-        {
-            var r = new SnipOverlayNative.RECT { Left = dirty[i].Left, Top = dirty[i].Top, Right = dirty[i].Right, Bottom = dirty[i].Bottom };
-            SnipOverlayNative.InvalidateRect(w.Hwnd, ref r, false);
-        }
-    }
-
-    // ---- painting ---------------------------------------------------------------
-
-    internal void Paint(SnipOverlayWindow w)
-    {
-        long start = Stopwatch.GetTimestamp();
-        IntPtr region = SnipOverlayNative.CreateRectRgn(0, 0, 0, 0);
-        try
-        {
-            SnipOverlayNative.GetUpdateRgn(w.Hwnd, region, false);
-            SnipOverlayNative.PAINTSTRUCT ps;
-            IntPtr hdc = SnipOverlayNative.BeginPaint(w.Hwnd, out ps);
-            try
-            {
-                int size = SnipOverlayNative.GetRegionData(region, 0, null);
-                if (size > regionBuffer.Length) regionBuffer = new byte[size];
-                int count = 0;
-                if (size > 32 && SnipOverlayNative.GetRegionData(region, size, regionBuffer) != 0)
-                    count = BitConverter.ToInt32(regionBuffer, 8);
-                if (count == 0)
-                {
-                    PaintArea(w, hdc, Rectangle.FromLTRB(ps.rcPaint.Left, ps.rcPaint.Top, ps.rcPaint.Right, ps.rcPaint.Bottom));
-                }
-                for (int i = 0; i < count; i++)
-                {
-                    int at = 32 + i * 16;
-                    PaintArea(w, hdc, Rectangle.FromLTRB(BitConverter.ToInt32(regionBuffer, at),
-                        BitConverter.ToInt32(regionBuffer, at + 4), BitConverter.ToInt32(regionBuffer, at + 8),
-                        BitConverter.ToInt32(regionBuffer, at + 12)));
-                }
-            }
-            finally { SnipOverlayNative.EndPaint(w.Hwnd, ref ps); }
-        }
-        finally { SnipOverlayNative.DeleteObject(region); }
-        w.PaintCount++;
-        PaintTicks += Stopwatch.GetTimestamp() - start;
-        if (!w.Painted)
-        {
-            w.Painted = true;
-            if (++painted == Windows.Length)
-            {
-                var handler = FirstPaintCompleted;
-                if (handler != null) handler();
-            }
-        }
-    }
-
-    // Draws one monitor whole into a bitmap, exactly as its window paints.
-    public Bitmap Render(int index)
-    {
-        var w = Windows[index];
-        using (var target = new SnipDib(w.Bounds.Width, w.Bounds.Height, false))
-        {
-            PaintArea(w, target.Dc, new Rectangle(0, 0, w.Bounds.Width, w.Bounds.Height));
-            SnipOverlayNative.GdiFlush();
-            var copy = new Bitmap(w.Bounds.Width, w.Bounds.Height, PixelFormat.Format32bppArgb);
-            using (var g = Graphics.FromImage(copy))
-            {
-                g.CompositingMode = CompositingMode.SourceCopy;
-                g.DrawImageUnscaled(target.View, 0, 0);
-            }
-            return copy;
-        }
-    }
-
-    void PaintArea(SnipOverlayWindow w, IntPtr hdc, Rectangle r)
-    {
-        if (r.Width <= 0 || r.Height <= 0) return;
-        w.PaintedPixels += (long)r.Width * r.Height;
-        int ox = w.Bounds.X - Virtual.X, oy = w.Bounds.Y - Virtual.Y;
-        var v = w.Visual;
-        if (HighContrast) Fill(hdc, r, windowBrush);
-        else SnipOverlayNative.BitBlt(hdc, r.X, r.Y, r.Width, r.Height, dark.Dc, r.X + ox, r.Y + oy, 0x00CC0020);
-        Rectangle cut = Rectangle.Intersect(r, v.Cutout);
-        if (cut.Width > 0 && cut.Height > 0)
-            SnipOverlayNative.BitBlt(hdc, cut.X, cut.Y, cut.Width, cut.Height, bright.Dc, cut.X + ox, cut.Y + oy, 0x00CC0020);
-        if (v.Fill) Fill(hdc, Rectangle.Intersect(r, v.Marquee), highlightBrush);
-        Blend(hdc, r, v.GuideH, accent1, GuideAlpha);
-        Blend(hdc, r, v.GuideV, accent1, GuideAlpha);
-        if (!v.Marquee.IsEmpty)
-        {
-            int count = SnipOverlayGeometry.Ring(v.Marquee, w.Keyline, 0, dirty, 0);
-            for (int i = 0; i < count; i++) Blend(hdc, r, dirty[i], black1, KeylineAlpha);
-            count = SnipOverlayGeometry.Ring(v.Marquee, 0, w.Stroke, dirty, 0);
-            for (int i = 0; i < count; i++) Fill(hdc, Rectangle.Intersect(r, dirty[i]), accentBrush);
-        }
-        Overlay(hdc, r, v.Chip, chipDib);
-        Overlay(hdc, r, v.Loupe, loupeDib);
-        Overlay(hdc, r, v.Hint, w.HintDib);
-    }
-
-    static void Fill(IntPtr hdc, Rectangle r, IntPtr brush)
-    {
-        if (r.Width <= 0 || r.Height <= 0) return;
-        var rect = new SnipOverlayNative.RECT { Left = r.Left, Top = r.Top, Right = r.Right, Bottom = r.Bottom };
-        SnipOverlayNative.FillRect(hdc, ref rect, brush);
-    }
-
-    static void Blend(IntPtr hdc, Rectangle clip, Rectangle area, SnipDib colour, int alpha)
-    {
-        Rectangle r = Rectangle.Intersect(clip, area);
-        if (r.Width <= 0 || r.Height <= 0) return;
-        SnipOverlayNative.AlphaBlend(hdc, r.X, r.Y, r.Width, r.Height, colour.Dc, 0, 0, 1, 1, alpha << 16);
-    }
-
-    static void Overlay(IntPtr hdc, Rectangle clip, Rectangle area, SnipDib image)
-    {
-        if (image == null) return;
-        Rectangle r = Rectangle.Intersect(clip, area);
-        if (r.Width <= 0 || r.Height <= 0) return;
-        SnipOverlayNative.AlphaBlend(hdc, r.X, r.Y, r.Width, r.Height, image.Dc, r.X - area.X, r.Y - area.Y,
-            r.Width, r.Height, (255 << 16) | (1 << 24));
-    }
-
-    // ---- chrome: chip, loupe, hint ----------------------------------------------
-
-    Size chipSize;
-    readonly Dictionary<string, Font> fonts = new Dictionary<string, Font>();
-    readonly Dictionary<int, SolidBrush> brushes = new Dictionary<int, SolidBrush>();
-    readonly StringFormat typographic = MakeFormat();
-    Graphics measure;
-
-    static StringFormat MakeFormat()
-    {
-        var format = (StringFormat)StringFormat.GenericTypographic.Clone();
-        format.FormatFlags |= StringFormatFlags.MeasureTrailingSpaces | StringFormatFlags.NoWrap;
-        return format;
-    }
-
-    Font FontFor(string family, double pixels, FontStyle style)
-    {
-        string key = family + "|" + pixels.ToString("0.###") + "|" + (int)style;
-        Font font;
-        if (!fonts.TryGetValue(key, out font))
-        {
-            font = new Font(family, (float)pixels, style, GraphicsUnit.Pixel);
-            fonts[key] = font;
-        }
-        return font;
-    }
-
-    SolidBrush BrushFor(Color c)
-    {
-        SolidBrush brush;
-        if (!brushes.TryGetValue(c.ToArgb(), out brush)) { brush = new SolidBrush(c); brushes[c.ToArgb()] = brush; }
-        return brush;
-    }
-
-    float TextWidth(string text, Font font)
-    {
-        if (measure == null) measure = Graphics.FromImage(new Bitmap(1, 1));
-        measure.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
-        return measure.MeasureString(text, font, PointF.Empty, typographic).Width;
-    }
-
-    static GraphicsPath Rounded(float x, float y, float w, float h, float radius)
-    {
-        var path = new GraphicsPath();
-        float d = Math.Min(radius * 2, Math.Min(w, h));
-        if (d <= 0) { path.AddRectangle(new RectangleF(x, y, w, h)); return path; }
-        path.AddArc(x, y, d, d, 180, 90);
-        path.AddArc(x + w - d, y, d, d, 270, 90);
-        path.AddArc(x + w - d, y + h - d, d, d, 0, 90);
-        path.AddArc(x, y + h - d, d, d, 90, 90);
-        path.CloseFigure();
-        return path;
-    }
-
-    void FillRounded(Graphics g, Color c, float x, float y, float w, float h, float radius)
-    {
-        using (var path = Rounded(x, y, w, h, radius)) g.FillPath(BrushFor(c), path);
-    }
-
-    void Text(Graphics g, string text, Font font, Color c, float x, float top, float height)
-    {
-        float y = top + (height - font.GetHeight(g)) / 2f;
-        g.DrawString(text, font, BrushFor(c), x, y, typographic);
-    }
-
-    static SnipDib Ensure(SnipDib dib, int width, int height)
-    {
-        if (dib != null && dib.Width >= width && dib.Height >= height) return dib;
-        if (dib != null) dib.Dispose();
-        return new SnipDib(width, height, true);
-    }
-
-    static void Prepare(Graphics g, int width, int height)
-    {
-        g.ResetClip();
-        g.CompositingMode = CompositingMode.SourceCopy;
-        g.FillRectangle(Brushes.Transparent, 0, 0, width, height);
-        g.CompositingMode = CompositingMode.SourceOver;
-        g.SmoothingMode = SmoothingMode.AntiAlias;
-        g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
-        g.PixelOffsetMode = PixelOffsetMode.Half;
-    }
-
-    // "572 x 224" in bold on a solid accent chip, 22 DIP tall, 7 DIP padding.
-    void RenderChip(SnipOverlayWindow w, string text)
-    {
-        double s = w.Scale;
-        Font font = FontFor("Segoe UI", 12 * s, FontStyle.Bold);
-        int height = SnipOverlayGeometry.Px(22, s);
-        int pad = SnipOverlayGeometry.Px(7, s);
-        int width = (int)Math.Ceiling(TextWidth(text, font)) + 2 * pad;
-        chipDib = Ensure(chipDib, Math.Max(width, SnipOverlayGeometry.Px(160, s)), height);
-        chipSize = new Size(width, height);
-        chipScale = s;
-        Graphics g = chipDib.Draw();
-        Prepare(g, chipDib.Width, chipDib.Height);
-        FillRounded(g, accent, 0, 0, width, height, (float)(4 * s));
-        Text(g, text, font, onAccent, pad, 0, height);
-        g.Flush(FlushIntention.Sync);
-    }
-
-    public Size LoupeSize(double s)
-    {
-        int border = SnipOverlayGeometry.Px(SnipOverlayGeometry.LoupeBorderDip, s);
-        int viewport = SnipOverlayGeometry.LoupeSource * SnipOverlayGeometry.Px(SnipOverlayGeometry.LoupeZoomDip, s);
-        return new Size(viewport + 2 * border, viewport + SnipOverlayGeometry.Px(SnipOverlayGeometry.LoupeStripDip, s) + 2 * border);
-    }
-
-    // The pixel loupe: 15 source pixels at 8x, nearest neighbour, a faint grid,
-    // the centre pixel ringed in accent over a dark keyline, and a readout
-    // strip with the coordinates, a swatch and the hex colour.
-    void RenderLoupe(SnipOverlayWindow w)
-    {
-        double s = w.Scale;
-        Size size = LoupeSize(s);
-        int border = SnipOverlayGeometry.Px(1, s);
-        int zoom = SnipOverlayGeometry.Px(SnipOverlayGeometry.LoupeZoomDip, s);
-        int viewport = SnipOverlayGeometry.LoupeSource * zoom;
-        int strip = SnipOverlayGeometry.Px(SnipOverlayGeometry.LoupeStripDip, s);
-        int t1 = SnipOverlayGeometry.Px(1, s), t2 = SnipOverlayGeometry.Px(2, s);
-        if (loupeScale != s && loupeDib != null) { loupeDib.Dispose(); loupeDib = null; }
-        loupeDib = Ensure(loupeDib, size.Width, size.Height);
-        loupeScale = s;
-        Graphics g = loupeDib.Draw();
-        Prepare(g, loupeDib.Width, loupeDib.Height);
-        FillRounded(g, line, 0, 0, size.Width, size.Height, (float)(6 * s));
-        FillRounded(g, chrome, border, border, size.Width - 2 * border, size.Height - 2 * border, (float)(5 * s));
-        using (var inner = Rounded(border, border, size.Width - 2 * border, size.Height - 2 * border, (float)(5 * s)))
-        {
-            g.SetClip(inner);
-            g.SmoothingMode = SmoothingMode.None;
-            Point source = SnipOverlayGeometry.LoupeSourceOrigin(Pointer,
-                new Rectangle(Virtual.X, Virtual.Y, Virtual.Width, Virtual.Height), SnipOverlayGeometry.LoupeSource);
-            g.InterpolationMode = InterpolationMode.NearestNeighbor;
-            g.CompositingMode = CompositingMode.SourceCopy;
-            g.DrawImage(bright.View, new Rectangle(border, border, viewport, viewport),
-                source.X, source.Y, SnipOverlayGeometry.LoupeSource, SnipOverlayGeometry.LoupeSource, GraphicsUnit.Pixel);
-            g.CompositingMode = CompositingMode.SourceOver;
-            g.PixelOffsetMode = PixelOffsetMode.None;
-            SolidBrush grid = BrushFor(Color.FromArgb(GridAlpha, mat));
-            for (int i = 1; i < SnipOverlayGeometry.LoupeSource; i++)
-            {
-                g.FillRectangle(grid, border + i * zoom, border, t1, viewport);
-                g.FillRectangle(grid, border, border + i * zoom, viewport, t1);
-            }
-            int centre = border + (SnipOverlayGeometry.LoupeSource / 2) * zoom;
-            var cell = new Rectangle(centre - t2, centre - t2, zoom + 2 * t2, zoom + 2 * t2);
-            FillRing(g, Rectangle.Inflate(cell, t1, t1), t1, Color.FromArgb(KeylineAlpha, 0, 0, 0));
-            FillRing(g, cell, t2, accent);
-
-            // Readout: coordinates left; swatch and hex right.
-            LoupeCoordinates = Pointer.X.ToString(System.Globalization.CultureInfo.InvariantCulture) + ", " +
-                Pointer.Y.ToString(System.Globalization.CultureInfo.InvariantCulture);
-            Color pixel;
-            bool hasPixel = TryGetPixel(Pointer, out pixel);
-            LoupePixel = hasPixel ? pixel : Color.Empty;
-            LoupeHex = hasPixel ? SnipOverlayGeometry.Hex(pixel.R, pixel.G, pixel.B) : "";
-            Font font;
-            RectangleF[] layout = ReadoutLayout(LoupeCoordinates, LoupeHex, s, out font);
-            float top = border + viewport;
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            Text(g, LoupeCoordinates, font, ink, layout[0].X, top, strip);
-            if (hasPixel)
-            {
-                RectangleF sw = layout[1];
-                float radius = (float)(2 * s * sw.Width / (10 * s));
-                FillRounded(g, ink3, sw.X, top + sw.Y, sw.Width, sw.Height, radius);
-                FillRounded(g, pixel, sw.X + t1, top + sw.Y + t1, sw.Width - 2 * t1, sw.Height - 2 * t1, Math.Max(0, radius - t1));
-                Text(g, LoupeHex, font, ink, layout[2].X, top, strip);
-            }
-            g.ResetClip();
-        }
-        g.Flush(FlushIntention.Sync);
-    }
-
-    // Where the readout strip puts its three parts, loupe-local X and
-    // strip-local Y: the coordinates 6 DIP in from the left, the hex 6 DIP in
-    // from the right, the 10 DIP swatch 6 DIP before the hex. A line too wide
-    // for the strip is scaled down whole, gaps included, as a Viewbox would.
-    // [0] coordinates, [1] swatch, [2] hex (the last two empty without -hex).
-    public RectangleF[] ReadoutLayout(string coordinates, string hex, double s, out Font font)
-    {
-        Size size = LoupeSize(s);
-        int border = SnipOverlayGeometry.Px(1, s);
-        float strip = SnipOverlayGeometry.Px(SnipOverlayGeometry.LoupeStripDip, s);
-        bool hasHex = !string.IsNullOrEmpty(hex);
-        double margin = 6 * s, gap = 6 * s, swatch = 10 * s;
-        double available = size.Width - 2 * border - 2 * margin;
-        double fontPx = 11 * s;
-        font = FontFor("Segoe UI Semibold", fontPx, FontStyle.Regular);
-        double coordsWidth = TextWidth(coordinates, font);
-        double hexWidth = hasHex ? TextWidth(hex, font) : 0;
-        double need = coordsWidth + (hasHex ? gap + swatch + gap + hexWidth : 0);
-        if (need > available)
-        {
-            double k = available / need;
-            font = FontFor("Segoe UI Semibold", fontPx * k, FontStyle.Regular);
-            coordsWidth = TextWidth(coordinates, font);
-            hexWidth = hasHex ? TextWidth(hex, font) : 0;
-            gap *= k; swatch *= k;
-        }
-        float textHeight = font.GetHeight();
-        var result = new RectangleF[3];
-        result[0] = new RectangleF((float)(border + margin), (strip - textHeight) / 2f, (float)coordsWidth, textHeight);
-        if (hasHex)
-        {
-            float right = (float)(size.Width - border - margin);
-            float hexX = right - (float)hexWidth;
-            float swatchX = hexX - (float)gap - (float)swatch;
-            result[1] = new RectangleF(swatchX, (strip - (float)swatch) / 2f, (float)swatch, (float)swatch);
-            result[2] = new RectangleF(hexX, (strip - textHeight) / 2f, (float)hexWidth, textHeight);
-        }
-        return result;
-    }
-
-    void FillRing(Graphics g, Rectangle r, int thickness, Color c)
-    {
-        SolidBrush brush = BrushFor(c);
-        g.FillRectangle(brush, r.X, r.Y, r.Width, thickness);
-        g.FillRectangle(brush, r.X, r.Bottom - thickness, r.Width, thickness);
-        g.FillRectangle(brush, r.X, r.Y + thickness, thickness, r.Height - 2 * thickness);
-        g.FillRectangle(brush, r.Right - thickness, r.Y + thickness, thickness, r.Height - 2 * thickness);
-    }
-
-    // The instruction pill: "Drag a region or click a window  [Esc] cancel",
-    // 32 DIP tall on the chrome with a line border, drawn once per window.
-    void RenderHint(SnipOverlayWindow w)
-    {
-        double s = w.Scale;
-        Font text = FontFor("Segoe UI", 12 * s, FontStyle.Regular);
-        Font key = FontFor("Segoe UI Semibold", 11 * s, FontStyle.Regular);
-        const string message = HintMessage, keyText = HintKey, cancel = HintAction;
-        int border = SnipOverlayGeometry.Px(1, s);
-        int height = SnipOverlayGeometry.Px(32, s);
-        double pad = 12 * s;
-        double messageWidth = TextWidth(message, text), keyWidth = TextWidth(keyText, key), cancelWidth = TextWidth(cancel, text);
-        double keyPadX = 5 * s;
-        double keyBoxWidth = keyWidth + 2 * keyPadX + 2 * border;
-        double keyBoxHeight = key.GetHeight() + 1 * s + 2 * border;
-        double width = 2 * border + pad + messageWidth + 12 * s + keyBoxWidth + 6 * s + cancelWidth + pad;
-        int pixelWidth = (int)Math.Ceiling(width);
-        var dib = new SnipDib(pixelWidth, height, true);
-        Graphics g = dib.Draw();
-        Prepare(g, dib.Width, dib.Height);
-        FillRounded(g, line, 0, 0, pixelWidth, height, (float)(6 * s));
-        FillRounded(g, chrome, border, border, pixelWidth - 2 * border, height - 2 * border, (float)(5 * s));
-        float x = (float)(border + pad);
-        Text(g, message, text, ink, x, 0, height);
-        x += (float)(messageWidth + 12 * s);
-        float keyTop = (float)((height - keyBoxHeight) / 2);
-        FillRounded(g, line, x, keyTop, (float)keyBoxWidth, (float)keyBoxHeight, (float)(3 * s));
-        FillRounded(g, raised, x + border, keyTop + border, (float)keyBoxWidth - 2 * border, (float)keyBoxHeight - 2 * border, (float)(2 * s));
-        Text(g, keyText, key, ink, x + border + (float)keyPadX, keyTop, (float)(keyBoxHeight - 1 * s));
-        x += (float)(keyBoxWidth + 6 * s);
-        Text(g, cancel, text, ink2, x, 0, height);
-        g.Flush(FlushIntention.Sync);
-        if (w.HintDib != null) w.HintDib.Dispose();
-        w.HintDib = dib;
-    }
-}
-
-public static class SnipOverlayNative
-{
-    public const string ClassName = "SnipIT.SmartOverlay";
-    public static readonly IntPtr Instance = GetModuleHandle(null);
-    static WndProcDelegate wndProc;
-    static bool registered;
-    static readonly Dictionary<IntPtr, KeyValuePair<SnipOverlaySession, SnipOverlayWindow>> map =
-        new Dictionary<IntPtr, KeyValuePair<SnipOverlaySession, SnipOverlayWindow>>();
-
-    internal static Exception Failure(int error, string message)
-    {
-        return new InvalidOperationException(message + " (Win32 error " + error + ")");
-    }
-
-    public static void EnsureClass()
-    {
-        if (registered) return;
-        wndProc = WndProc;
-        var wc = new WNDCLASSEX
-        {
-            cbSize = Marshal.SizeOf(typeof(WNDCLASSEX)),
-            lpfnWndProc = Marshal.GetFunctionPointerForDelegate(wndProc),
-            hInstance = Instance,
-            hCursor = LoadCursor(IntPtr.Zero, (IntPtr)32515),  // IDC_CROSS
-            lpszClassName = ClassName
-        };
-        if (RegisterClassEx(ref wc) == 0)
-        {
-            int error = Marshal.GetLastWin32Error();
-            if (error != 1410) throw SnipOverlayNative.Failure(error, "RegisterClassEx failed.");  // already registered
-        }
-        registered = true;
-    }
-
-    internal static void Register(IntPtr hwnd, SnipOverlaySession session, SnipOverlayWindow window)
-    {
-        map[hwnd] = new KeyValuePair<SnipOverlaySession, SnipOverlayWindow>(session, window);
-    }
-
-    internal static void Unregister(IntPtr hwnd) { map.Remove(hwnd); }
-
-    static IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam)
-    {
-        KeyValuePair<SnipOverlaySession, SnipOverlayWindow> entry;
-        if (!map.TryGetValue(hwnd, out entry)) return DefWindowProc(hwnd, msg, wParam, lParam);
-        SnipOverlaySession session = entry.Key;
-        SnipOverlayWindow window = entry.Value;
-        try
-        {
-            switch (msg)
-            {
-                case 0x0014: return (IntPtr)1;  // WM_ERASEBKGND: every pixel is painted
-                case 0x000F: session.Paint(window); return IntPtr.Zero;  // WM_PAINT
-                case 0x0200: session.PointerMoved(); return IntPtr.Zero;  // WM_MOUSEMOVE
-                case 0x0201:  // WM_LBUTTONDOWN
-                    SetCapture(hwnd);
-                    if (session.MouseDown != null && !session.Closing) session.MouseDown(window.Index);
-                    return IntPtr.Zero;
-                case 0x0202:  // WM_LBUTTONUP
-                    try { if (session.MouseUp != null && !session.Closing) session.MouseUp(); }
-                    finally { if (GetCapture() == hwnd) ReleaseCapture(); }
-                    return IntPtr.Zero;
-                case 0x0204:  // WM_RBUTTONDOWN
-                    if (session.Cancel != null && !session.Closing) session.Cancel();
-                    return IntPtr.Zero;
-                case 0x0100:  // WM_KEYDOWN
-                    session.LastInputUtc = DateTime.UtcNow;
-                    if (wParam.ToInt64() == 0x1B && session.Cancel != null && !session.Closing) session.Cancel();
-                    return IntPtr.Zero;
-                case 0x0113: session.Timer((int)wParam.ToInt64()); return IntPtr.Zero;  // WM_TIMER
-                case 0x0010:  // WM_CLOSE: any one overlay closing cancels them all
-                    if (session.Closing) return DefWindowProc(hwnd, msg, wParam, lParam);
-                    if (session.CloseRequested != null) session.CloseRequested(); else session.Close();
-                    return IntPtr.Zero;
-                case 0x02E0: return IntPtr.Zero;  // WM_DPICHANGED: the window keeps its physical bounds
-                case 0x0002: session.Destroyed(window); break;  // WM_DESTROY
-            }
-        }
-        catch (Exception ex)
-        {
-            if (session.Fault == null) session.Fault = ex;
-            try { if (session.Faulted != null) session.Faulted(ex); else session.Close(); } catch { }
-            return IntPtr.Zero;
-        }
-        return DefWindowProc(hwnd, msg, wParam, lParam);
-    }
-
-    delegate IntPtr WndProcDelegate(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam);
-
-    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-    struct WNDCLASSEX
-    {
-        public int cbSize, style;
-        public IntPtr lpfnWndProc;
-        public int cbClsExtra, cbWndExtra;
-        public IntPtr hInstance, hIcon, hCursor, hbrBackground;
-        public string lpszMenuName, lpszClassName;
-        public IntPtr hIconSm;
-    }
-
-    [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
-    [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X, Y; }
-
-    [StructLayout(LayoutKind.Sequential)]
-    public struct PAINTSTRUCT
-    {
-        public IntPtr hdc;
-        public bool fErase;
-        public RECT rcPaint;
-        public bool fRestore, fIncUpdate;
-        [MarshalAs(UnmanagedType.ByValArray, SizeConst = 32)] public byte[] rgbReserved;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    public struct BITMAPINFOHEADER
-    {
-        public int biSize, biWidth, biHeight;
-        public short biPlanes, biBitCount;
-        public int biCompression, biSizeImage, biXPelsPerMeter, biYPelsPerMeter, biClrUsed, biClrImportant;
-    }
-
-    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern ushort RegisterClassEx(ref WNDCLASSEX wc);
-    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    public static extern IntPtr CreateWindowEx(int exStyle, string className, string title, int style,
-        int x, int y, int width, int height, IntPtr parent, IntPtr menu, IntPtr instance, IntPtr param);
-    [DllImport("user32.dll")] static extern IntPtr DefWindowProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam);
-    [DllImport("user32.dll")] public static extern bool DestroyWindow(IntPtr hwnd);
-    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hwnd, int command);
-    [DllImport("user32.dll")] public static extern bool UpdateWindow(IntPtr hwnd);
-    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hwnd);
-    [DllImport("user32.dll")] public static extern bool InvalidateRect(IntPtr hwnd, ref RECT rect, bool erase);
-    [DllImport("user32.dll")] public static extern bool InvalidateRect(IntPtr hwnd, IntPtr rect, bool erase);
-    [DllImport("user32.dll")] public static extern int GetUpdateRgn(IntPtr hwnd, IntPtr region, bool erase);
-    [DllImport("user32.dll")] public static extern IntPtr BeginPaint(IntPtr hwnd, out PAINTSTRUCT ps);
-    [DllImport("user32.dll")] public static extern bool EndPaint(IntPtr hwnd, ref PAINTSTRUCT ps);
-    [DllImport("user32.dll")] public static extern int FillRect(IntPtr hdc, ref RECT rect, IntPtr brush);
-    [DllImport("user32.dll")] public static extern IntPtr SetTimer(IntPtr hwnd, IntPtr id, uint ms, IntPtr callback);
-    [DllImport("user32.dll")] public static extern bool KillTimer(IntPtr hwnd, IntPtr id);
-    [DllImport("user32.dll")] public static extern IntPtr SetCapture(IntPtr hwnd);
-    [DllImport("user32.dll")] public static extern IntPtr GetCapture();
-    [DllImport("user32.dll")] public static extern bool ReleaseCapture();
-    [DllImport("user32.dll", SetLastError = true)] public static extern bool GetCursorPos(out POINT point);
-    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hwnd, out RECT rect);
-    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hwnd);
-    [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hwnd);
-    [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(POINT point);
-    [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
-    [DllImport("user32.dll")] public static extern IntPtr GetWindow(IntPtr hwnd, uint command);
-    [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam);
-    [DllImport("user32.dll")] static extern IntPtr LoadCursor(IntPtr instance, IntPtr name);
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern IntPtr GetModuleHandle(string name);
-    [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr hwnd, int attribute, out RECT value, int size);
-    [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr hwnd, int attribute, out int value, int size);
-    [DllImport("gdi32.dll", SetLastError = true)]
-    public static extern IntPtr CreateDIBSection(IntPtr hdc, ref BITMAPINFOHEADER info, int usage, out IntPtr bits, IntPtr section, int offset);
-    [DllImport("gdi32.dll")] public static extern IntPtr CreateCompatibleDC(IntPtr hdc);
-    [DllImport("gdi32.dll")] public static extern IntPtr SelectObject(IntPtr hdc, IntPtr obj);
-    [DllImport("gdi32.dll")] public static extern bool DeleteDC(IntPtr hdc);
-    [DllImport("gdi32.dll")] public static extern bool DeleteObject(IntPtr obj);
-    [DllImport("gdi32.dll")] public static extern IntPtr CreateSolidBrush(int colorRef);
-    [DllImport("gdi32.dll")] public static extern IntPtr CreateRectRgn(int left, int top, int right, int bottom);
-    [DllImport("gdi32.dll")] public static extern int GetRegionData(IntPtr region, int size, byte[] data);
-    [DllImport("gdi32.dll")] public static extern bool BitBlt(IntPtr hdc, int x, int y, int w, int h, IntPtr src, int sx, int sy, int rop);
-    [DllImport("gdi32.dll")] public static extern bool GdiFlush();
-    [DllImport("msimg32.dll")]
-    public static extern bool AlphaBlend(IntPtr hdc, int x, int y, int w, int h, IntPtr src, int sx, int sy, int sw, int sh, int blend);
-}
-'@
-
 function Initialize-SnipOverlayNative {
-    # Compiles the native Smart overlay (the C# in $script:SnipOverlayNativeSource)
-    # the first time a capture needs it; later calls return at once.
+    # The native Smart overlay (the C# in $script:SnipOverlayNativeSource) is
+    # compiled with every other native type at load; this only confirms it is
+    # there, so a failed compile surfaces as one clear error at capture time.
     [CmdletBinding()]
     param()
 
     if ($null -ne ('SnipOverlaySession' -as [type])) { return }
-    $refs = @([System.Drawing.Bitmap].Assembly.Location, [System.Drawing.Color].Assembly.Location)
-    # .NET 9+ keeps Graphics in the private GDI+ assemblies; the compiler
-    # needs them, and the reference assemblies for the BCL types used here.
-    foreach ($privateAssembly in 'System.Private.Windows.GdiPlus', 'System.Private.Windows.Core') {
-        try { $refs += [System.Reflection.Assembly]::Load($privateAssembly).Location } catch {}
-    }
-    foreach ($name in 'System.Collections', 'System.Threading.Tasks.Parallel',
-        'System.ComponentModel.Primitives') {
-        $refs += Join-Path $PSHOME "ref\$name.dll"
-    }
-    $refs = $refs | Sort-Object -Unique
-    Add-Type -TypeDefinition $script:SnipOverlayNativeSource -ReferencedAssemblies $refs `
-        -CompilerOptions '-unsafe'
+    throw "SnipIT's native overlay is not compiled: $script:SnipNativeCompileError"
 }
 
 function Initialize-SnipOverlayWarmup {

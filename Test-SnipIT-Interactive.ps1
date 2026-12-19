@@ -3395,6 +3395,9 @@ Describe 'Per-monitor Smart overlay set' {
         Initialize-SnipOverlayWarmup
         Initialize-SnipOverlayWarmup
         Should-BeTrue ($null -ne ('SnipOverlaySession' -as [type]))
+        # Compiled with every other native type, not by a second Add-Type.
+        Should-BeTrue ([object]::ReferenceEquals([SnipOverlaySession].Assembly,
+            [SnipDpiBootstrap].Assembly))
     }
 
     It 'creates one registered HWND per monitor around one shared frozen session' {
