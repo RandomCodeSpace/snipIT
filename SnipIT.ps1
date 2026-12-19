@@ -2,7 +2,7 @@
 <#
     SnipIT — professional snipping tool for Windows 11
     Pure PowerShell 7.5+ on .NET 9. No admin. No external dependencies.
-    Last updated: 2026-12-19 15:31 UTC
+    Last updated: 2026-12-19 15:37 UTC
 
     Capture modes:
       Smart    Hover-highlight a window or drag a region, with a magnifier loupe
@@ -46,7 +46,11 @@ if (-not $CoreOnly -and $IsWindows) {
         $env:SNIPIT_RELAUNCHED = '1'
         try {
             # Quoted: Start-Process joins the arguments with spaces as they are.
-            Start-Process -FilePath ([Environment]::ProcessPath) -WindowStyle Hidden -ArgumentList @(
+            # A PowerShell installed as a .NET tool runs inside dotnet.exe, which cannot
+            # take these arguments, so its own pwsh.exe next to pwsh.dll is started instead.
+            $snipHost = [Environment]::ProcessPath
+            if ([IO.Path]::GetFileNameWithoutExtension($snipHost) -ne 'pwsh') { $snipHost = Join-Path $PSHOME 'pwsh.exe' }
+            Start-Process -FilePath $snipHost -WindowStyle Hidden -ArgumentList @(
                 '-Sta', '-NoProfile', '-WindowStyle', 'Hidden', '-File', "`"$entryPath`"")
         } finally { Remove-Item Env:SNIPIT_RELAUNCHED }
         return

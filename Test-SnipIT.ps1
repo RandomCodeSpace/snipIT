@@ -4247,7 +4247,17 @@ if ($IsWindows) {
     $guardDir = Join-Path ([IO.Path]::GetTempPath()) ("snipit-guard-" + [guid]::NewGuid().ToString('N'))
     $null = New-Item -ItemType Directory -Path $guardDir
     $guardScript = Join-Path $guardDir 'guard test.ps1'
+    # A PowerShell installed as a .NET tool runs inside dotnet.exe; its pwsh.exe is in $PSHOME.
     $guardPwsh = [Environment]::ProcessPath
+    if ([IO.Path]::GetFileNameWithoutExtension($guardPwsh) -ne 'pwsh') { $guardPwsh = Join-Path $PSHOME 'pwsh.exe' }
+    # Fails with the child's own output, so a CI failure explains itself.
+    function GuardCheck { param($Condition, $Out, [string]$What)
+        if (-not $Condition) {
+            $shown = "$Out".Trim()
+            if ($shown.Length -gt 1500) { $shown = $shown.Substring(0, 1500) + '...' }
+            throw "$What; child ($guardPwsh) printed: [$shown]"
+        }
+    }
     try {
         # Stub: records the call and the loop-guard variable it is made under. The
         # depth variable stops the loop test if the guard ever failed to stop it.
@@ -4255,7 +4265,7 @@ if ($IsWindows) {
 param([switch]$CoreOnly)
 function Start-Process {
     param($FilePath, $WindowStyle, $ArgumentList)
-    "RELAUNCH var=$env:SNIPIT_RELAUNCHED args=$($ArgumentList -join ' ')"
+    "RELAUNCH file=$FilePath var=$env:SNIPIT_RELAUNCHED args=$($ArgumentList -join ' ')"
     if ($env:SNIPIT_TEST_CHAIN) {
         $env:SNIPIT_TEST_DEPTH = [int]$env:SNIPIT_TEST_DEPTH + 1
         if ([int]$env:SNIPIT_TEST_DEPTH -gt 3) { throw 'relaunch loop' }
@@ -4290,34 +4300,35 @@ function Start-Process {
             It "relaunch=$($form.Relaunch) for $($form.Name)" {
                 $out = & $runGuard $form.Args
                 if ($form.Relaunch) {
-                    ShouldBeFalse ($out -match 'RAN')
-                    ShouldBeTrue ($out -match 'RELAUNCH var=1 args=-Sta -NoProfile -WindowStyle Hidden -File "[^"]*guard test\.ps1"')
+                    GuardCheck ($out -notmatch 'RAN') $out 'expected a relaunch and no run'
+                    GuardCheck ($out -match 'RELAUNCH file=[^\r\n]*?pwsh\.exe var=1 args=-Sta -NoProfile -WindowStyle Hidden -File "[^"]*guard test\.ps1"') $out 'expected a relaunch with pwsh.exe'
                 } else {
-                    ShouldBeTrue ($out -match 'RAN after=\[\]')
-                    ShouldBeFalse ($out -match 'RELAUNCH')
+                    GuardCheck ($out -match 'RAN after=\[\]') $out 'expected the script to run'
+                    GuardCheck ($out -notmatch 'RELAUNCH') $out 'expected no relaunch'
                 }
             }
         }
         It 'does not relaunch from & when SNIPIT_TEST_MODE is set' {
-            ShouldBeFalse ((& $runGuard @('-Command', "& $q") @{ SNIPIT_TEST_MODE = '1' }) -match 'RELAUNCH')
+            $out = & $runGuard @('-Command', "& $q") @{ SNIPIT_TEST_MODE = '1' }
+            GuardCheck ($out -match 'RAN' -and $out -notmatch 'RELAUNCH') $out 'expected a plain run'
         }
         It 'does not relaunch from & when the process is already the relaunch' {
-            ShouldBeFalse ((& $runGuard @('-Command', "& $q") @{ SNIPIT_RELAUNCHED = '1' }) -match 'RELAUNCH')
+            $out = & $runGuard @('-Command', "& $q") @{ SNIPIT_RELAUNCHED = '1' }
+            GuardCheck ($out -match 'RAN' -and $out -notmatch 'RELAUNCH') $out 'expected a plain run'
         }
         It 'clears the loop-guard variable in the parent once the relaunch is started' {
-            ShouldBeTrue ((& $runGuard @('-Command', "& $q; `"after=[`$env:SNIPIT_RELAUNCHED]`"")) -match 'after=\[\]\s*$')
+            $out = & $runGuard @('-Command', "& $q; `"after=[`$env:SNIPIT_RELAUNCHED]`"")
+            GuardCheck ($out -match 'RELAUNCH' -and $out -match 'after=\[\]\s*$') $out 'expected a relaunch and an empty variable after it'
         }
         It 'relaunches once, never in a loop, when the restart itself runs with the wrong scope' {
             # The stub starts the "child" as & again, the very case that triggered the relaunch.
             $out = & $runGuard @('-Command', "& $q") @{ SNIPIT_TEST_CHAIN = '1' }
-            ShouldBe ([regex]::Matches($out, 'RELAUNCH').Count) 1
-            ShouldBeFalse ($out -match 'relaunch loop')
+            GuardCheck ([regex]::Matches($out, 'RELAUNCH').Count -eq 1 -and $out -notmatch 'relaunch loop') $out 'expected exactly one relaunch'
         }
         It 'does not relaunch when there is no script path on disk' {
             $text = [scriptblock]::Create($stub + $guardText + "'RAN'")
             $out = (& $guardPwsh -NoProfile -Command "& { $text }" 2>&1 | Out-String)
-            ShouldBeTrue ($out -match 'RAN')
-            ShouldBeFalse ($out -match 'RELAUNCH')
+            GuardCheck ($out -match 'RAN' -and $out -notmatch 'RELAUNCH') $out 'expected a plain run'
         }
     } finally { Remove-Item -LiteralPath $guardDir -Recurse -Force -ErrorAction SilentlyContinue }
 }
