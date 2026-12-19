@@ -17710,38 +17710,37 @@ function New-SnipTrayMenu {
         -not [string]::IsNullOrWhiteSpace([string]$activeShortcutProperty.Value)) {
         [string]$activeShortcutProperty.Value
     } else { 'Unavailable' }
+    # One row of the menu, named -Key; its click handler, when it has one, is
+    # also kept in the menu's Handlers.
+    $addItem = {
+        param([string]$Key, [string]$Text, [scriptblock]$OnClick)
+        $item = [System.Windows.Forms.ToolStripMenuItem]::new($Text)
+        $item.Name = $Key
+        if ($null -ne $OnClick) {
+            $handler = [EventHandler]$OnClick
+            $item.Add_Click($handler)
+            $handlerList.Add($handler)
+        }
+        $items[$Key] = $item
+        [void]$menu.Items.Add($item)
+    }
 
+    & $addItem Smart 'Smart capture' {
+        param($sender,$eventArgs) & $submitRequest 'Smart' ([timespan]::Zero) | Out-Null
+    }.GetNewClosure()
     # The shortcut is its own right-aligned column, not part of the label; the
     # accessible name still carries it.
-    $items.Smart = [System.Windows.Forms.ToolStripMenuItem]::new('Smart capture')
-    $items.Smart.Name = 'Smart'
     $items.Smart.AccessibleName = "Smart capture ($activeShortcut)"
     if ($activeShortcut -ne 'Unavailable') { $items.Smart.ShortcutKeyDisplayString = $activeShortcut }
-    $smartClick = [EventHandler]{ param($sender,$eventArgs) & $submitRequest 'Smart' ([timespan]::Zero) | Out-Null }.GetNewClosure()
-    $items.Smart.Add_Click($smartClick); $handlerList.Add($smartClick)
-    [void]$menu.Items.Add($items.Smart)
-
-    $items.Full = [System.Windows.Forms.ToolStripMenuItem]::new('Full desktop')
-    $items.Full.Name = 'Full'
-    $fullClick = [EventHandler]{ param($sender,$eventArgs) & $submitRequest 'Full' ([timespan]::Zero) | Out-Null }.GetNewClosure()
-    $items.Full.Add_Click($fullClick); $handlerList.Add($fullClick)
-    [void]$menu.Items.Add($items.Full)
-
-    $items.Window = [System.Windows.Forms.ToolStripMenuItem]::new('Active window')
-    $items.Window.Name = 'Window'
-    $windowClick = [EventHandler]{ param($sender,$eventArgs) & $submitRequest 'Window' ([timespan]::Zero) | Out-Null }.GetNewClosure()
-    $items.Window.Add_Click($windowClick); $handlerList.Add($windowClick)
-    [void]$menu.Items.Add($items.Window)
-
-    $items.Display = [System.Windows.Forms.ToolStripMenuItem]::new('Display')
-    $items.Display.Name = 'Display'
-    [void]$menu.Items.Add($items.Display)
-    $topologyProviderProperty = $Context.PSObject.Properties['GetDisplayTopology']
-    $displayTopologyProvider = if ($null -ne $topologyProviderProperty -and
-        $topologyProviderProperty.Value -is [scriptblock]) {
-        $topologyProviderProperty.Value
-    } else {
-        { Get-SnipDisplayTopology }
+    & $addItem Full 'Full desktop' {
+        param($sender,$eventArgs) & $submitRequest 'Full' ([timespan]::Zero) | Out-Null
+    }.GetNewClosure()
+    & $addItem Window 'Active window' {
+        param($sender,$eventArgs) & $submitRequest 'Window' ([timespan]::Zero) | Out-Null
+    }.GetNewClosure()
+    & $addItem Display 'Display'
+    $displayTopologyProvider = Get-SnipContextService -Context $Context -Name GetDisplayTopology -Default {
+        Get-SnipDisplayTopology
     }
     $displayChildHandlers = [System.Collections.Generic.List[object]]::new()
     $clearDisplayItems = {
@@ -17797,8 +17796,7 @@ function New-SnipTrayMenu {
     $items.Separator1.Name = 'Separator1'
     [void]$menu.Items.Add($items.Separator1)
 
-    $items.Delay = [System.Windows.Forms.ToolStripMenuItem]::new('Delay capture')
-    $items.Delay.Name = 'Delay'
+    & $addItem Delay 'Delay capture'
     foreach ($delaySpec in @(
         [pscustomobject]@{ Text='Smart in 3 seconds'; Mode='Smart'; Seconds=3 },
         [pscustomobject]@{ Text='Smart in 5 seconds'; Mode='Smart'; Seconds=5 },
@@ -17815,70 +17813,41 @@ function New-SnipTrayMenu {
         $handlerList.Add($delayClick)
         [void]$items.Delay.DropDownItems.Add($delayItem)
     }
-    [void]$menu.Items.Add($items.Delay)
 
-    $items.Settings = [System.Windows.Forms.ToolStripMenuItem]::new('Settings')
-    $items.Settings.Name = 'Settings'
-    $settingsClick = [EventHandler]{ param($sender,$eventArgs) & $openSettings | Out-Null }.GetNewClosure()
-    $items.Settings.Add_Click($settingsClick); $handlerList.Add($settingsClick)
-    [void]$menu.Items.Add($items.Settings)
-
-    $items.Widget = [System.Windows.Forms.ToolStripMenuItem]::new('Edge-reveal widget')
-    $items.Widget.Name = 'Widget'
-    $items.Widget.CheckOnClick = $true
-    $items.Widget.Checked = [bool]$Context.Settings.WidgetVisible
-    $toggleWidgetProperty = $Context.PSObject.Properties['SetWidgetVisible']
-    $widgetClick = [EventHandler]{
+    & $addItem Settings 'Settings' {
+        param($sender,$eventArgs) & $openSettings | Out-Null
+    }.GetNewClosure()
+    $setWidgetVisible = Get-SnipContextService -Context $Context -Name SetWidgetVisible
+    & $addItem Widget 'Edge-reveal widget' {
         param($sender,$eventArgs)
         $visible = [bool]$sender.Checked
-        if ($null -ne $toggleWidgetProperty -and $toggleWidgetProperty.Value -is [scriptblock]) {
-            & $toggleWidgetProperty.Value $visible | Out-Null
+        if ($null -ne $setWidgetVisible) {
+            & $setWidgetVisible $visible | Out-Null
         } else {
             $Context.Settings.WidgetVisible = $visible
         }
     }.GetNewClosure()
-    $items.Widget.Add_Click($widgetClick); $handlerList.Add($widgetClick)
-    [void]$menu.Items.Add($items.Widget)
-
-    $items.OpenFolder = [System.Windows.Forms.ToolStripMenuItem]::new('Open snips folder')
-    $items.OpenFolder.Name = 'OpenFolder'
-    $openFolderProperty = $Context.PSObject.Properties['OpenFolder']
-    $openFolderClick = [EventHandler]{
-        param($sender,$eventArgs)
-        if ($null -ne $openFolderProperty -and $openFolderProperty.Value -is [scriptblock]) {
-            & $openFolderProperty.Value | Out-Null
-        }
+    $items.Widget.CheckOnClick = $true
+    $items.Widget.Checked = [bool]$Context.Settings.WidgetVisible
+    $openFolder = Get-SnipContextService -Context $Context -Name OpenFolder
+    & $addItem OpenFolder 'Open snips folder' {
+        param($sender,$eventArgs) if ($null -ne $openFolder) { & $openFolder | Out-Null }
     }.GetNewClosure()
-    $items.OpenFolder.Add_Click($openFolderClick); $handlerList.Add($openFolderClick)
-    [void]$menu.Items.Add($items.OpenFolder)
 
     $items.Separator2 = [System.Windows.Forms.ToolStripSeparator]::new()
     $items.Separator2.Name = 'Separator2'
     [void]$menu.Items.Add($items.Separator2)
 
-    $items.About = [System.Windows.Forms.ToolStripMenuItem]::new('About SnipIT')
-    $items.About.Name = 'About'
-    $aboutClick = [EventHandler]{ param($sender,$eventArgs) & $openAbout | Out-Null }.GetNewClosure()
-    $items.About.Add_Click($aboutClick); $handlerList.Add($aboutClick)
-    [void]$menu.Items.Add($items.About)
-
-    $items.Uninstall = [System.Windows.Forms.ToolStripMenuItem]::new('Uninstall')
-    $items.Uninstall.Name = 'Uninstall'
-    $uninstallProperty = $Context.PSObject.Properties['Uninstall']
-    $uninstallClick = [EventHandler]{
-        param($sender,$eventArgs)
-        if ($null -ne $uninstallProperty -and $uninstallProperty.Value -is [scriptblock]) {
-            & $uninstallProperty.Value | Out-Null
-        }
+    & $addItem About 'About SnipIT' {
+        param($sender,$eventArgs) & $openAbout | Out-Null
     }.GetNewClosure()
-    $items.Uninstall.Add_Click($uninstallClick); $handlerList.Add($uninstallClick)
-    [void]$menu.Items.Add($items.Uninstall)
-
-    $items.Exit = [System.Windows.Forms.ToolStripMenuItem]::new('Exit')
-    $items.Exit.Name = 'Exit'
-    $exitClick = [EventHandler]{ param($sender,$eventArgs) & $exitApplication | Out-Null }.GetNewClosure()
-    $items.Exit.Add_Click($exitClick); $handlerList.Add($exitClick)
-    [void]$menu.Items.Add($items.Exit)
+    $uninstall = Get-SnipContextService -Context $Context -Name Uninstall
+    & $addItem Uninstall 'Uninstall' {
+        param($sender,$eventArgs) if ($null -ne $uninstall) { & $uninstall | Out-Null }
+    }.GetNewClosure()
+    & $addItem Exit 'Exit' {
+        param($sender,$eventArgs) & $exitApplication | Out-Null
+    }.GetNewClosure()
 
     # Line icons and 28 px rows. The bitmaps belong to the menu and are released
     # with it (the Disposed handler below).
@@ -17904,12 +17873,8 @@ function New-SnipTrayMenu {
         }
     }
 
-    $registerWindowProperty = $Context.PSObject.Properties['RegisterWindow']
-    $unregisterWindowProperty = $Context.PSObject.Properties['UnregisterWindow']
-    $registerMenuWindow = if ($null -ne $registerWindowProperty -and
-        $registerWindowProperty.Value -is [scriptblock]) { $registerWindowProperty.Value } else { $null }
-    $unregisterMenuWindow = if ($null -ne $unregisterWindowProperty -and
-        $unregisterWindowProperty.Value -is [scriptblock]) { $unregisterWindowProperty.Value } else { $null }
+    $registerMenuWindow = Get-SnipContextService -Context $Context -Name RegisterWindow
+    $unregisterMenuWindow = Get-SnipContextService -Context $Context -Name UnregisterWindow
     $dropDownLifecycles = [System.Collections.Generic.List[object]]::new()
     $connectDropDownLifecycle = {
         param([Parameter(Mandatory)] [System.Windows.Forms.ToolStripDropDown]$DropDown)
