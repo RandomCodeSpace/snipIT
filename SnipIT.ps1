@@ -7399,13 +7399,43 @@ $script:SnipIconEnsuredPath = $null
 # path needs an explicit shell notification before anyone sees it.
 $script:SnipIconContentChanged = $false
 
+# Fingerprints what SnipIT.ico is rendered from: the embedded PNGs and the code
+# that decodes, draws and encodes them. Equal fingerprints render equal bytes.
+function Get-SnipITIconSourceStamp {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param()
+
+    $material = @(
+        $script:SnipLogoPng256, $script:SnipLogoPng32,
+        ${function:New-SnipITIcon}, ${function:Get-SnipITLogoSource},
+        ${function:Get-SnipLogoPngBytes}, ${function:ConvertFrom-SnipLogoPng},
+        ${function:New-SnipITProceduralLogoBitmap}, ${function:ConvertTo-SnipIcoBytes},
+        ${function:ConvertTo-SnipIconDibBytes}, ${function:Save-SnipIconFile}) -join "`n"
+    [Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData(
+        [System.Text.Encoding]::UTF8.GetBytes($material)))
+}
+
 function Get-SnipITIconPath {
     $p = Join-Path $script:AppHomeDir 'SnipIT.ico'
     # Called twice per launch (Install-SnipIT, then the tray). The second call
-    # is a no-op, and even a cold call only touches the disk when the rendered
-    # bytes differ from the hash recorded beside the .ico.
+    # is a no-op. The first renders and hashes the artwork only when the .ico,
+    # its hash or the fingerprint of what it was rendered from (SnipIT.ico.source)
+    # is missing or out of date, so an ordinary launch reads one small file.
     if ($script:SnipIconEnsuredPath -eq $p) { return $p }
-    if (New-SnipITIcon -Path $p) { $script:SnipIconContentChanged = $true }
+    $sourcePath = "$p.source"
+    $sourceStamp = Get-SnipITIconSourceStamp
+    $current = $false
+    try {
+        $current = [System.IO.File]::Exists($p) -and [System.IO.File]::Exists("$p.sha256") -and
+            [System.IO.File]::Exists($sourcePath) -and
+            [System.IO.File]::ReadAllText($sourcePath) -ceq $sourceStamp
+    } catch { $current = $false }
+    if (-not $current) {
+        if (New-SnipITIcon -Path $p) { $script:SnipIconContentChanged = $true }
+        try { [System.IO.File]::WriteAllText($sourcePath, $sourceStamp) }
+        catch { Write-SnipDiag -Message 'Icon source stamp could not be written' -ErrorRecord $_ }
+    }
     $script:SnipIconEnsuredPath = $p
     return $p
 }
@@ -7498,12 +7528,37 @@ function Write-SnipITShortcut {
         $desiredIcon = "$IconPath,0"
     }
     $desired = [pscustomobject]@{
-        TargetPath   = (Get-Process -Id $PID).Path
+        TargetPath   = [Environment]::ProcessPath
         Arguments    = Get-ShortcutArguments -ScriptPath $ScriptTarget
         IconLocation = $desiredIcon
         # Carries the icon's content hash, so redrawn artwork counts as drift.
         Description  = Get-SnipShortcutDescription -IconStamp (Get-SnipIconStamp -IconPath $IconPath)
     }
+
+    # Reading the .lnk back through WScript.Shell is the slow part of this check.
+    # A stamp in the app folder records what was last written or confirmed,
+    # together with the .lnk's size and time, so a shortcut nobody touched since
+    # is confirmed without COM. Any edit to the .lnk changes its time and falls
+    # through to the full comparison below.
+    $stampPath = Join-Path $AppDir ('shortcut-{0}.stamp' -f [Convert]::ToHexString(
+        [System.Security.Cryptography.SHA256]::HashData(
+            [System.Text.Encoding]::UTF8.GetBytes($Path.ToLowerInvariant()))).Substring(0, 12))
+    $lnkFile = [System.IO.FileInfo]::new($Path)
+    $getStamp = {
+        $lnkFile.Refresh()
+        @($desired.TargetPath, $desired.Arguments, $desired.IconLocation, $desired.Description,
+            $AppDir, $lnkFile.Length, $lnkFile.LastWriteTimeUtc.Ticks) -join '|'
+    }
+    $writeStamp = {
+        try { [System.IO.File]::WriteAllText($stampPath, (& $getStamp)) }
+        catch { Write-SnipDiag -Message "Shortcut stamp could not be written: $stampPath" -ErrorRecord $_ }
+    }
+    try {
+        if ($lnkFile.Exists -and [System.IO.File]::Exists($stampPath) -and
+            [System.IO.File]::ReadAllText($stampPath) -ceq (& $getStamp)) {
+            return $false
+        }
+    } catch {}
 
     $shell = $null
     $shortcut = $null
@@ -7523,6 +7578,7 @@ function Write-SnipITShortcut {
             }
         }
         if (Test-SnipShortcutCurrent -Existing $existing -Desired $desired) {
+            & $writeStamp
             return $false
         }
 
@@ -7535,6 +7591,7 @@ function Write-SnipITShortcut {
         $shortcut.WindowStyle = 7
         $shortcut.Description = $desired.Description
         $shortcut.Save()
+        & $writeStamp
         # The bytes on disk are right, but Explorer is still holding the bitmap
         # it drew the first time it saw this .lnk. Ask it to re-read the item.
         Update-SnipShellItem -Path $Path | Out-Null

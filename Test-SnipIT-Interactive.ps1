@@ -2090,6 +2090,68 @@ Describe 'Desktop shortcut rewrite gating' {
         Should-BeFalse (New-SnipITIcon -Path $probe)
     }
 
+    It 'confirms an untouched shortcut from its stamp, without opening it through COM' {
+        # Settle first: the test above changed the icon hash the shortcut carries.
+        Write-SnipITShortcut -Path $lnk -AppDir $appDir `
+            -ScriptTarget $altTarget -IconPath $iconPath | Out-Null
+        Should-Be @(Get-ChildItem -LiteralPath $appDir -Filter 'shortcut-*.stamp').Count 1
+        # Dynamic scoping: inside this block the shortcut code would get this
+        # New-Object, so any COM use fails the test.
+        function New-Object { throw 'WScript.Shell was opened for an untouched shortcut' }
+        Should-BeFalse (Write-SnipITShortcut -Path $lnk -AppDir $appDir `
+            -ScriptTarget $altTarget -IconPath $iconPath)
+    }
+
+    It 'checks the shortcut in full again once the .lnk changed after its stamp' {
+        $shell = New-Object -ComObject WScript.Shell
+        try {
+            $lnkObject = $shell.CreateShortcut($lnk)
+            $lnkObject.Arguments = '-NoProfile -File "C:\elsewhere.ps1"'
+            $lnkObject.Save()
+            [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($lnkObject)
+        } finally {
+            [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($shell)
+        }
+        Should-BeTrue (Write-SnipITShortcut -Path $lnk -AppDir $appDir `
+            -ScriptTarget $altTarget -IconPath $iconPath)
+        Should-BeFalse (Write-SnipITShortcut -Path $lnk -AppDir $appDir `
+            -ScriptTarget $altTarget -IconPath $iconPath)
+    }
+
+    It 'renders SnipIT.ico only when what it is rendered from changed' {
+        $iconHome = Join-Path $root 'IconHome'
+        New-Item -ItemType Directory -Force -Path $iconHome | Out-Null
+        $priorHome = $script:AppHomeDir
+        $priorEnsured = $script:SnipIconEnsuredPath
+        $priorChanged = $script:SnipIconContentChanged
+        try {
+            $script:AppHomeDir = $iconHome
+            $script:SnipIconEnsuredPath = $null
+            $ico = Get-SnipITIconPath
+            Should-BeTrue (Test-Path -LiteralPath $ico)
+            Should-Be ([IO.File]::ReadAllText("$ico.source")) (Get-SnipITIconSourceStamp)
+            $realHash = [IO.File]::ReadAllText("$ico.sha256")
+
+            # A render would notice this wrong hash and rewrite it, so a hash
+            # that survives the next launch proves nothing was rendered.
+            [IO.File]::WriteAllText("$ico.sha256", 'BAD')
+            $script:SnipIconEnsuredPath = $null
+            [void](Get-SnipITIconPath)
+            Should-Be ([IO.File]::ReadAllText("$ico.sha256")) 'BAD'
+
+            # New artwork or drawing code means a new fingerprint: render again.
+            [IO.File]::WriteAllText("$ico.source", 'older build')
+            $script:SnipIconEnsuredPath = $null
+            [void](Get-SnipITIconPath)
+            Should-Be ([IO.File]::ReadAllText("$ico.sha256")) $realHash
+            Should-Be ([IO.File]::ReadAllText("$ico.source")) (Get-SnipITIconSourceStamp)
+        } finally {
+            $script:AppHomeDir = $priorHome
+            $script:SnipIconEnsuredPath = $priorEnsured
+            $script:SnipIconContentChanged = $priorChanged
+        }
+    }
+
     It 'Update-SnipShellItem and the icon cache flush are safe to call' {
         # Both are best-effort shell notifications; the contract that matters is
         # that they never throw into the installer.
