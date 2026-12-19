@@ -24,6 +24,7 @@ Each release MUST list any non-trivial security fixes under a dedicated **Securi
 - Plainer copy on the Smart capture hint and the About window; the shortcut setting is called "Smart capture shortcut" and its "Press a key" hint only shows while recording.
 - **Faster start.** snipIT compiles its native helpers in one pass instead of seven, which takes about 0.4 seconds less on every launch. As before, everything is compiled in memory and nothing is written to disk.
 - **Faster Blur.** The Blur tool redraws a large region several times faster (a 1200 × 700 area went from about 110 to 30 ms at the default strength) with exactly the same pixels as before.
+- The tray icon and the capture shortcut are ready before the tray menu is built; the menu follows a moment later, and a right-click that arrives first builds it on the spot. The Display submenu now looks up your monitors when you open it rather than at every start.
 
 - **Faster capture start.** The display layout is worked out once and reused until a monitor, its resolution, scaling or taskbar changes, instead of being rebuilt twice for every capture; monitor names for the tray's Display menu are never looked up while a capture is starting.
 - **Less memory and time per capture.** The captured screen is handed to the overlay and editor with one copy instead of three, and the extra copies are no longer left for the garbage collector.

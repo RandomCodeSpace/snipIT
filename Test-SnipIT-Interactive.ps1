@@ -5806,14 +5806,14 @@ Describe 'Stock tray menu presentation' {
         }
         $menu = New-SnipTrayMenu -Context $context
         try {
-            # One snapshot is taken to seed the submenu at construction, and one
-            # more per open to pick up hot-plugged monitors.
-            Should-Be $topologyCalls.Count 1
+            # No snapshot at construction; one per open, to pick up hot-plugged
+            # monitors.
+            Should-Be $topologyCalls.Count 0
             $menu.Show([System.Drawing.Point]::new(-10000, -10000))
             [System.Windows.Forms.Application]::DoEvents()
             $menu.Tag.DisplayOpeningHandler.Invoke(
                 $menu.Tag.Items.Display, [EventArgs]::Empty)
-            Should-Be $topologyCalls.Count 2
+            Should-Be $topologyCalls.Count 1
             Should-Be ($menu.Tag.Items.Display.DropDownItems.Count) 2
             $primary = $menu.Tag.Items.Display.DropDownItems[1]
             Should-Be $primary.Text 'Primary display - 1920 x 1080 (Primary)'
@@ -5830,7 +5830,7 @@ Describe 'Stock tray menu presentation' {
             [System.Windows.Forms.Application]::DoEvents()
             $menu.Tag.DisplayOpeningHandler.Invoke(
                 $menu.Tag.Items.Display, [EventArgs]::Empty)
-            Should-Be $topologyCalls.Count 3
+            Should-Be $topologyCalls.Count 2
             Should-Be $menu.Tag.Items.Display.DropDownItems.Count 1
             Should-Be $menu.Tag.Items.Display.DropDownItems[0].Tag.MonitorId 'Above display'
         } finally {
@@ -5838,11 +5838,13 @@ Describe 'Stock tray menu presentation' {
         }
     }
 
-    It 'seeds the Display submenu at construction so WinForms will open it' {
+    It 'seeds the Display submenu without enumerating displays and fills it on open' {
         # Regression: Display used to be added with an empty DropDownItems
         # collection and filled only from DropDownOpening. WinForms gates both
         # the submenu arrow and the open path on HasDropDownItems, so the event
-        # never fired and the submenu could never be opened.
+        # never fired and the submenu could never be opened. A disabled
+        # stand-in row keeps it openable; the topology (a slow WMI query in
+        # the real provider) is only read when the submenu opens.
         $topologyCalls = @{ Count = 0 }
         $topology = New-SnipDisplayTopology -RequestId tray-seed -MonitorDescriptors @(
             [pscustomobject]@{ Id='left'; X=-1200; Y=0; Width=1200; Height=1600; WorkX=-1200; WorkY=0; WorkWidth=1200; WorkHeight=1560; DpiX=144; DpiY=144; IsPrimary=$false; DisplayName='DELL U2412M' },
@@ -5861,10 +5863,22 @@ Describe 'Stock tray menu presentation' {
             OpenAbout = { }
             Exit = { }
         }
+        $onDropDownShow = [System.Windows.Forms.ToolStripDropDownItem].GetMethod(
+            'OnDropDownShow', [System.Reflection.BindingFlags]'NonPublic,Instance')
         $menu = New-SnipTrayMenu -Context $context
         try {
             $display = $menu.Tag.Items.Display
             Should-BeTrue $display.HasDropDownItems
+            Should-Be $topologyCalls.Count 0
+            Should-Be $display.DropDownItems.Count 1
+            $pending = $display.DropDownItems[0]
+            Should-Be $pending.Name 'Display_Pending'
+            Should-BeFalse $pending.Enabled
+            Should-BeTrue $pending.Tag.IsPlaceholder
+            Should-Be $pending.Tag.ClickHandler $null
+            Should-Be $menu.Tag.DisplayChildHandlers.Count 0
+
+            $onDropDownShow.Invoke($display, @([EventArgs]::Empty))
             Should-Be $topologyCalls.Count 1
             Should-Be $display.DropDownItems.Count (@($topology.Descriptors).Count)
             $expected = @($topology.Descriptors | ForEach-Object {
@@ -5879,7 +5893,6 @@ Describe 'Stock tray menu presentation' {
                 Should-BeFalse $child.Tag.IsPlaceholder
             }
 
-            # The seeded items are wired exactly like the rebuilt ones.
             $display.DropDownItems[1].PerformClick()
             Should-Be $requests.Count 1
             Should-Be $requests[0].Mode 'Display'
@@ -5914,6 +5927,7 @@ Describe 'Stock tray menu presentation' {
         try {
             $display = $menu.Tag.Items.Display
             Should-Be $display.DropDownItems.Count 1
+            Should-Be $display.DropDownItems[0].Name 'Display_Pending'
 
             $onDropDownShow.Invoke($display, @([EventArgs]::Empty))
             Should-Be $display.DropDownItems.Count 1
@@ -5941,7 +5955,7 @@ Describe 'Stock tray menu presentation' {
         }
     }
 
-    It 'seeds one disabled placeholder when no display is enumerated' {
+    It 'shows one disabled placeholder when no display is enumerated' {
         $onDropDownShow = [System.Windows.Forms.ToolStripDropDownItem].GetMethod(
             'OnDropDownShow', [System.Reflection.BindingFlags]'NonPublic,Instance')
         $emptyTopology = [pscustomobject]@{ Descriptors = @() }
@@ -5962,8 +5976,9 @@ Describe 'Stock tray menu presentation' {
             $menu = New-SnipTrayMenu -Context $context
             try {
                 $display = $menu.Tag.Items.Display
+                $onDropDownShow.Invoke($display, @([EventArgs]::Empty))
                 # HasDropDownItems is the whole point: without a row WinForms
-                # shows no arrow and never raises DropDownOpening.
+                # shows no arrow and never raises DropDownOpening again.
                 Should-BeTrue $display.HasDropDownItems
                 Should-Be $display.DropDownItems.Count 1
                 $placeholder = $display.DropDownItems[0]

@@ -17012,9 +17012,8 @@ function New-SnipTrayMenu {
     }.GetNewClosure()
     $rebuildDisplayItems = {
         & $clearDisplayItems
-        # Enumeration is hardware-facing and now runs during construction too, so
-        # a failing provider must degrade to the placeholder rather than take the
-        # whole tray menu down with it.
+        # Enumeration is hardware-facing, so a failing provider must degrade to
+        # the placeholder rather than take the whole tray menu down with it.
         $descriptors = @()
         try {
             $topology = & $displayTopologyProvider
@@ -17030,16 +17029,21 @@ function New-SnipTrayMenu {
             [void]$items.Display.DropDownItems.Add($displayItem)
         }
     }.GetNewClosure()
-    # Seed the submenu now. WinForms gates both the submenu arrow and the whole
-    # open path on HasDropDownItems, so a Display item added with an empty
-    # DropDownItems collection never raises DropDownOpening and can never open:
-    # populating it only from that event left the submenu permanently dead.
-    & $rebuildDisplayItems
+    # Seed the submenu with a disabled stand-in row. WinForms gates both the
+    # submenu arrow and the whole open path on HasDropDownItems, so a Display
+    # item with an empty DropDownItems collection never raises DropDownOpening
+    # and can never open. The real rows need the monitor topology, whose EDID
+    # name lookup is a WMI query of a few hundred milliseconds, so they are
+    # only built when the submenu opens -- before it is shown, so the stand-in
+    # is never seen -- and not every time the menu is constructed.
+    [void]$items.Display.DropDownItems.Add((New-SnipDisplayMenuItem -SubmitRequest $submitRequest `
+        -Model ([pscustomobject]@{ Name = 'Display_Pending'; Text = 'Finding displays'
+            MonitorId = ''; Enabled = $false; IsPlaceholder = $true })))
     $displayOpeningHandler = [EventHandler]{
         param($sender,$eventArgs)
         & $rebuildDisplayItems
     }.GetNewClosure()
-    # Still rebuilt on every open, so hot-plugged or removed monitors show up.
+    # Rebuilt on every open, so hot-plugged or removed monitors show up.
     $items.Display.Add_DropDownOpening($displayOpeningHandler)
 
     $items.Separator1 = [System.Windows.Forms.ToolStripSeparator]::new()
@@ -17285,9 +17289,11 @@ $hotkeyForm = $null
 
 $tray = $null
 
-$menu = $null
+$utilityState = $null
 
 $trayDoubleClickHandler = $null
+
+$trayMouseDownHandler = $null
 
 $hkWin = $null
 
@@ -17614,11 +17620,29 @@ $script:UtilityContext = [pscustomobject][ordered]@{
 
 $utilityState.Context = $script:UtilityContext
 
-$menu = New-SnipTrayMenu -Context $script:UtilityContext
+# The tray menu is built once the message loop runs rather than before it, so
+# the icon and the hotkey are live a few hundred milliseconds sooner. Posted
+# here, the build is the first thing the loop does, ahead of any click on the
+# icon. A right-click that somehow comes first builds it on the spot: the
+# button-down arrives before the button-up that opens the menu.
+$ensureTrayMenu = {
+    if ($null -ne $utilityState.Menu) { return }
+    try {
+        $utilityState.Menu = New-SnipTrayMenu -Context $utilityState.Context
+        $utilityState.Tray.ContextMenuStrip = $utilityState.Menu
+    } catch {
+        Write-SnipDiag -Message 'Tray menu could not be built' -ErrorRecord $_
+    }
+}.GetNewClosure()
 
-$utilityState.Menu = $menu
+$trayMouseDownHandler = [System.Windows.Forms.MouseEventHandler]{
+    param($sender,$eventArgs)
+    if ($eventArgs.Button -eq [System.Windows.Forms.MouseButtons]::Right) { & $ensureTrayMenu }
+}.GetNewClosure()
 
-$tray.ContextMenuStrip = $menu
+$tray.Add_MouseDown($trayMouseDownHandler)
+
+[void]$hotkeyForm.BeginInvoke([Action]{ & $ensureTrayMenu }.GetNewClosure())
 
 $trayDoubleClickHandler = [EventHandler]{
     param($sender,$eventArgs)
@@ -17732,7 +17756,10 @@ finally {
     if ($tray -and $trayDoubleClickHandler) {
         try { $tray.Remove_DoubleClick($trayDoubleClickHandler) } catch {}
     }
-    if ($menu)        { try { $menu.Dispose() }        catch {} }
+    if ($tray -and $trayMouseDownHandler) {
+        try { $tray.Remove_MouseDown($trayMouseDownHandler) } catch {}
+    }
+    if ($utilityState -and $utilityState.Menu) { try { $utilityState.Menu.Dispose() } catch {} }
     if ($tray)        { try { $tray.Dispose() }        catch {} }
     if ($hotkeyForm)  { try { $hotkeyForm.Dispose() }  catch {} }
     if ($script:SingleInstanceMutex) {
