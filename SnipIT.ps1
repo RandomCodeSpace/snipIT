@@ -44,45 +44,22 @@ if (-not $CoreOnly -and $IsWindows -and
 # into one header. To add C#, put its here-string in this region and add its
 # variable to $script:SnipNativeSources at the end of the region.
 
-# Deliberately minimal: this type exists only so the awareness request in the
-# DPI region below can run before any real UI assembly is loaded.
-$script:SnipDpiBootstrapSource = @'
-using System;
-using System.Runtime.InteropServices;
-
-// Deliberately minimal: this type exists only so the awareness request can run
-// before any real UI assembly is loaded. Everything else lives in [Native].
-public static class SnipDpiBootstrap {
-    [DllImport("user32.dll")]
-    public static extern bool SetProcessDpiAwarenessContext(IntPtr value);
-    [DllImport("user32.dll")]
-    public static extern IntPtr GetThreadDpiAwarenessContext();
-    [DllImport("user32.dll")]
-    public static extern int GetAwarenessFromDpiAwarenessContext(IntPtr value);
-    [DllImport("shcore.dll")]
-    public static extern int GetProcessDpiAwareness(IntPtr process, out int awareness);
-    public static readonly IntPtr PerMonitorAwareV2 = new IntPtr(-4);
-}
-'@
-
-$script:SnipConsoleHiderSource = @'
-using System;
-using System.Runtime.InteropServices;
-public static class ConsoleHider {
-    [DllImport("kernel32.dll")] public static extern IntPtr GetConsoleWindow();
-    [DllImport("user32.dll")]   public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
-}
-'@
-
 $script:SnipNativeMethodsSource = @'
 using System;
 using System.Runtime.InteropServices;
 using System.Drawing;
 
+// Nothing in [Native] may name a System.Drawing or WinForms type: the DPI
+// region calls it before any UI assembly is loaded.
 public static class Native {
     // DPI awareness
     [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr value);
+    [DllImport("user32.dll")] public static extern IntPtr GetThreadDpiAwarenessContext();
+    [DllImport("user32.dll")] public static extern int GetAwarenessFromDpiAwarenessContext(IntPtr value);
+    [DllImport("shcore.dll")] public static extern int GetProcessDpiAwareness(IntPtr process, out int awareness);
     public static readonly IntPtr DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = new IntPtr(-4);
+
+    [DllImport("kernel32.dll")] public static extern IntPtr GetConsoleWindow();
 
     // Hotkey
     [DllImport("user32.dll")] public static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
@@ -2222,8 +2199,6 @@ public static class SnipOverlayNative
 '@
 
 $script:SnipNativeSources = @(
-    $script:SnipDpiBootstrapSource
-    $script:SnipConsoleHiderSource
     $script:SnipNativeMethodsSource
     $script:SnipForegroundTrackerSource
     $script:SnipPixelKernelsSource
@@ -2290,7 +2265,7 @@ function Import-SnipNativeAssembly {
     [OutputType([string])]
     param()
 
-    if ($null -ne ('SnipDpiBootstrap' -as [type])) { return 'Present' }
+    if ($null -ne ('Native' -as [type])) { return 'Present' }
     try {
         # -unsafe: the native overlay copies and darkens snapshot rows through
         # pointers (SnipOverlaySession).
@@ -2394,22 +2369,22 @@ if (-not $CoreOnly -and $IsWindows) {
 # mutate the host process that is running the suite.
 if (-not $CoreOnly -and -not $env:SNIPIT_TEST_MODE -and $IsWindows) {
     try {
-        $script:SnipDpiAwarenessGranted = [bool][SnipDpiBootstrap]::SetProcessDpiAwarenessContext(
-            [SnipDpiBootstrap]::PerMonitorAwareV2)
+        $script:SnipDpiAwarenessGranted = [bool][Native]::SetProcessDpiAwarenessContext(
+            [Native]::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
     } catch {
         $script:SnipDpiAwarenessGranted = $false
     }
     try {
         [int]$processAwareness = 1
-        if ([SnipDpiBootstrap]::GetProcessDpiAwareness(
+        if ([Native]::GetProcessDpiAwareness(
                 [IntPtr]::Zero, [ref]$processAwareness) -eq 0) {
             $script:SnipProcessDpiAwareness = Get-SnipDpiAwarenessName -Value $processAwareness
         }
     } catch {}
     try {
-        $threadContext = [SnipDpiBootstrap]::GetThreadDpiAwarenessContext()
+        $threadContext = [Native]::GetThreadDpiAwarenessContext()
         $script:SnipThreadDpiAwareness = Get-SnipDpiAwarenessName -Value (
-            [SnipDpiBootstrap]::GetAwarenessFromDpiAwarenessContext($threadContext))
+            [Native]::GetAwarenessFromDpiAwarenessContext($threadContext))
     } catch {}
     # Both have to agree: the process mode decides how Screen.AllScreens is
     # virtualized, and the thread mode decides how the Win32 rect queries behind
@@ -7748,10 +7723,10 @@ if ($script:SnipNativeLoadResult -eq 'Failed') {
     throw "SnipIT could not compile its native helpers: $script:SnipNativeCompileError"
 }
 
-$h = [ConsoleHider]::GetConsoleWindow()
+$h = [Native]::GetConsoleWindow()
 
 if ($h -ne [IntPtr]::Zero) {
-    [ConsoleHider]::ShowWindow($h, 0) | Out-Null
+    [Native]::ShowWindow($h, 0) | Out-Null
     # Track even though hidden — a future ShowWindow we don't control could
     # bring it back, and the capture-target guard wants it in the self set.
     $script:ConsoleHwnd = $h
@@ -9615,15 +9590,6 @@ function Save-CaptureToFile {
 }
 
 $script:SnipNativeInitializer = {
-
-# Harmless second attempt. The request that matters is the one at the very top
-# of this file, before any UI assembly is loaded; by the time we get here the
-# awareness mode has been latched for a long while and this call can only be
-# refused. It stays as a belt-and-braces retry for the one case where it could
-# still succeed — a host that somehow loaded nothing at all before us — and its
-# result is deliberately not recorded, because $script:SnipDpiPerMonitorAware
-# was already resolved from what Windows reported back then.
-[Native]::SetProcessDpiAwarenessContext([Native]::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) | Out-Null
 
 $script:SelfWindowHandles = New-Object System.Collections.Generic.List[IntPtr]
 

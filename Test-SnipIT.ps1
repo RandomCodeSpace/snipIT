@@ -4032,7 +4032,7 @@ It 'merges every part into one unit with a single using header' {
     ShouldBe @($header | Select-Object -Unique).Count $header.Count
     # No directive is left behind in a body, where C# would reject it.
     ShouldBe @($lines | Select-Object -Skip $header.Count | Where-Object { $_ -match '^\s*using [\w.]+;\s*$' }).Count 0
-    foreach ($type in 'SnipDpiBootstrap', 'ConsoleHider', 'Native', 'SnipForegroundTracker',
+    foreach ($type in 'Native', 'SnipForegroundTracker',
         'SnipPixels', 'SnipTrayColorTable', 'HotkeyWindow', 'SnipCaptureNative',
         'SnipOverlayGeometry', 'SnipOverlayVisual', 'SnipFrameGate', 'SnipOverlayWindowEntry',
         'SnipDib', 'SnipOverlayWindow', 'SnipOverlaySession', 'SnipOverlayNative') {

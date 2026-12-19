@@ -2249,12 +2249,12 @@ Describe 'Desktop shortcut rewrite gating' {
 Describe 'Native code compile' {
     It 'compiles every native type in memory in one pass' {
         Should-Be $script:SnipNativeLoadResult 'InMemory'
-        foreach ($type in 'SnipDpiBootstrap', 'ConsoleHider', 'Native', 'SnipForegroundTracker',
+        foreach ($type in 'Native', 'SnipForegroundTracker',
             'SnipPixels', 'SnipTrayColorTable', 'SnipTrayRenderer', 'HotkeyWindow') {
             Should-BeTrue ($null -ne ($type -as [type]))
         }
         # All from the one compile.
-        $assemblies = @('SnipDpiBootstrap', 'Native', 'SnipPixels', 'HotkeyWindow' |
+        $assemblies = @('Native', 'SnipForegroundTracker', 'SnipPixels', 'HotkeyWindow' |
             ForEach-Object { ($_ -as [type]).Assembly.FullName } | Select-Object -Unique)
         Should-Be $assemblies.Count 1
     }
@@ -3557,7 +3557,7 @@ Describe 'Per-monitor Smart overlay set' {
         Should-BeTrue ($null -ne ('SnipOverlaySession' -as [type]))
         # Compiled with every other native type, not by a second Add-Type.
         Should-BeTrue ([object]::ReferenceEquals([SnipOverlaySession].Assembly,
-            [SnipDpiBootstrap].Assembly))
+            [Native].Assembly))
     }
 
     It 'creates one registered HWND per monitor around one shared frozen session' {
