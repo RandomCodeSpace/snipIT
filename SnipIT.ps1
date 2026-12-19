@@ -11325,23 +11325,6 @@ function Set-SnipPreviewMenuStyle {
         [Parameter(Mandatory)] $Context
     )
 
-    $pending = [System.Collections.Generic.Queue[System.Windows.Controls.MenuItem]]::new()
-    $menuItems = [System.Collections.ArrayList]::new()
-    foreach ($rootItem in @($Menu.Items)) {
-        if ($rootItem -is [System.Windows.Controls.MenuItem]) {
-            $pending.Enqueue($rootItem)
-        }
-    }
-    while ($pending.Count -gt 0) {
-        $item = $pending.Dequeue()
-        $menuItems.Add($item) | Out-Null
-        foreach ($childItem in @($item.Items)) {
-            if ($childItem -is [System.Windows.Controls.MenuItem]) {
-                $pending.Enqueue($childItem)
-            }
-        }
-    }
-
     $existingLifecycle = $Menu.Tag
     if ($null -ne $existingLifecycle -and
         $null -ne $existingLifecycle.PSObject.Properties['Kind'] -and
@@ -11350,12 +11333,9 @@ function Set-SnipPreviewMenuStyle {
         return $Menu
     }
 
-    $nestedStates = [System.Collections.ArrayList]::new()
     $lifecycle = [pscustomobject][ordered]@{
         Kind = 'SnipPreviewMenuLifecycle'
         Menu = $Menu
-        NestedStates = $nestedStates
-        CloseNestedPopups = $null
         Disconnect = $null
         WindowClosedHandler = $null
         PopupKeyRouteHandler = $null
@@ -11364,6 +11344,8 @@ function Set-SnipPreviewMenuStyle {
         LastPopupRouteHandled = $false
         HandlersAttached = $true
     }
+    # Keys pressed while the menu's own popup has focus still reach the
+    # editor's router, which knows which menu the key came from.
     $popupKeyRouteHandler = [System.Windows.Input.KeyEventHandler]({
         param($sender,$eventArgs)
         $previousRouteMenu = $Context.PopupRouteMenu
@@ -11384,114 +11366,12 @@ function Set-SnipPreviewMenuStyle {
         $true)
     $lifecycle.PopupKeyRouteAttached = $true
     $lifecycle.PopupKeyRouteAttachCount++
-    $unregisterNested = {
-        param($NestedState)
-        if ($NestedState.IsRegistered -and $NestedState.Handle -ne [IntPtr]::Zero) {
-            & $Context.UnregisterWindow $NestedState.Handle
-        }
-        $NestedState.Handle = [IntPtr]::Zero
-        $NestedState.IsRegistered = $false
-    }.GetNewClosure()
-    # A MenuItem's ControlTemplate is re-resolved when the menu is opened (a themed
-    # window and the ContextMenu's own popup tree resolve different templates), which
-    # replaces PART_Popup and would strand the lifecycle handlers on a dead Popup.
-    # Rebind the state to whichever Popup the live template currently carries.
-    $bindNestedPopup = {
-        param($NestedState)
-        $livePopup = $NestedState.Item.Template.FindName('PART_Popup',$NestedState.Item)
-        if ($livePopup -isnot [System.Windows.Controls.Primitives.Popup]) { return }
-        if ([object]::ReferenceEquals($livePopup,$NestedState.Popup)) { return }
-        if ($null -ne $NestedState.Popup -and $NestedState.HandlersAttached) {
-            $NestedState.Popup.Remove_Opened($NestedState.OpenedHandler)
-            $NestedState.Popup.Remove_Closed($NestedState.ClosedHandler)
-        }
-        # The outgoing Popup can never raise Closed for us again, so release its HWND
-        # here. Without this, a swap that lands while the old Popup is registered would
-        # leave IsRegistered true and the catch-up below would skip the new HWND.
-        if ($null -ne $NestedState.Popup) { & $unregisterNested $NestedState }
-        # Menus open instantly: a fade is frames a remoted session (Citrix HDX)
-        # has to encode for nothing, whatever the local animation setting says.
-        $livePopup.PopupAnimation = [System.Windows.Controls.Primitives.PopupAnimation]::None
-        $livePopup.Tag = $NestedState
-        $NestedState.Popup = $livePopup
-        if ($NestedState.HandlersAttached) {
-            $livePopup.Add_Opened($NestedState.OpenedHandler)
-            $livePopup.Add_Closed($NestedState.ClosedHandler)
-            # A swap can land after the replacement Popup already opened, so the
-            # Opened event is gone; register the live HWND directly instead.
-            if ($livePopup.IsOpen) { & $NestedState.OpenedHandler }
-        }
-    }.GetNewClosure()
-    foreach ($menuItem in @($menuItems)) {
-        $menuItem.ApplyTemplate() | Out-Null
-        $popup = $menuItem.Template.FindName('PART_Popup',$menuItem)
-        if ($popup -isnot [System.Windows.Controls.Primitives.Popup]) { continue }
-        $nestedState = [pscustomobject][ordered]@{
-            Item = $menuItem
-            Popup = $null
-            Handle = [IntPtr]::Zero
-            IsRegistered = $false
-            OpenedHandler = $null
-            ClosedHandler = $null
-            ItemLoadedHandler = $null
-            HandlersAttached = $true
-        }
-        $stateForHandler = $nestedState
-        $openedHandler = {
-            $livePopup = $stateForHandler.Popup
-            $source = if ($null -ne $livePopup -and $null -ne $livePopup.Child) {
-                [System.Windows.PresentationSource]::FromVisual($livePopup.Child)
-            } else { $null }
-            if ($source -is [System.Windows.Interop.HwndSource] -and
-                $source.Handle -ne [IntPtr]::Zero -and
-                -not $stateForHandler.IsRegistered) {
-                & $Context.RegisterWindow $source.Handle
-                $stateForHandler.Handle = $source.Handle
-                $stateForHandler.IsRegistered = $true
-            }
-        }.GetNewClosure()
-        $closedHandler = {
-            & $unregisterNested $stateForHandler
-        }.GetNewClosure()
-        $nestedState.OpenedHandler = $openedHandler
-        $nestedState.ClosedHandler = $closedHandler
-        & $bindNestedPopup $nestedState
-        # Opening the menu reloads its items; that is where the template swap lands.
-        $itemLoadedHandler = [System.Windows.RoutedEventHandler]{
-            param($sender,$eventArgs)
-            & $bindNestedPopup $stateForHandler
-        }.GetNewClosure()
-        $nestedState.ItemLoadedHandler = $itemLoadedHandler
-        $menuItem.Add_Loaded($itemLoadedHandler)
-        $nestedStates.Add($nestedState) | Out-Null
-    }
-    $closeNestedPopups = {
-        for ($index = $nestedStates.Count - 1; $index -ge 0; $index--) {
-            $nestedState = $nestedStates[$index]
-            if ($nestedState.Item.IsSubmenuOpen) {
-                $nestedState.Item.IsSubmenuOpen = $false
-            }
-            & $unregisterNested $nestedState
-        }
-    }.GetNewClosure()
     $disconnect = {
-        & $closeNestedPopups
         if ($lifecycle.PopupKeyRouteAttached) {
             $Menu.RemoveHandler(
                 [System.Windows.Input.Keyboard]::PreviewKeyDownEvent,
                 $lifecycle.PopupKeyRouteHandler)
             $lifecycle.PopupKeyRouteAttached = $false
-        }
-        foreach ($nestedState in @($nestedStates)) {
-            if (-not $nestedState.HandlersAttached) { continue }
-            if ($null -ne $nestedState.ItemLoadedHandler) {
-                $nestedState.Item.Remove_Loaded($nestedState.ItemLoadedHandler)
-            }
-            if ($null -ne $nestedState.Popup) {
-                $nestedState.Popup.Remove_Opened($nestedState.OpenedHandler)
-                $nestedState.Popup.Remove_Closed($nestedState.ClosedHandler)
-            }
-            $nestedState.HandlersAttached = $false
         }
         if ($null -ne $Context.Window -and
             $null -ne $lifecycle.WindowClosedHandler) {
@@ -11499,7 +11379,6 @@ function Set-SnipPreviewMenuStyle {
         }
         $lifecycle.HandlersAttached = $false
     }.GetNewClosure()
-    $lifecycle.CloseNestedPopups = $closeNestedPopups
     $lifecycle.Disconnect = $disconnect
     if ($null -ne $Context.Window) {
         $windowClosedHandler = { & $lifecycle.Disconnect }.GetNewClosure()
@@ -11534,9 +11413,6 @@ function Connect-SnipPreviewTransientContextMenu {
         $Menu.IsOpen = $true
     }.GetNewClosure()
     $close = {
-        if ($null -ne $Menu.Tag -and $null -ne $Menu.Tag.CloseNestedPopups) {
-            & $Menu.Tag.CloseNestedPopups
-        }
         if ($Menu.IsOpen) { $Menu.IsOpen = $false }
         if ($state.IsMenuWindowRegistered -and $state.MenuHandle -ne [IntPtr]::Zero) {
             & $Context.UnregisterWindow $state.MenuHandle
