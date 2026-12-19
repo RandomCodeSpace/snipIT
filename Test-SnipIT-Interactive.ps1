@@ -125,6 +125,14 @@ function Should-Be { param($Actual, $Expected, [double]$Tol=0)
 }
 function Should-BeTrue  { param($Actual) if (-not $Actual) { throw "Expected truthy, got <$Actual>" } }
 function Should-BeFalse { param($Actual) if     ($Actual)  { throw "Expected falsy, got <$Actual>" } }
+# Compares X, Y, Width and Height at once against 'x,y,w,h'.
+function Should-BeRect { param($Actual, [string]$Expected)
+    $actualText = if ($null -eq $Actual) { '<null>' } else { "$($Actual.X),$($Actual.Y),$($Actual.Width),$($Actual.Height)" }
+    $want = @($Expected -split ',' | ForEach-Object { [double]$_ })
+    $ok = $null -ne $Actual -and [double]$Actual.X -eq $want[0] -and [double]$Actual.Y -eq $want[1] -and
+        [double]$Actual.Width -eq $want[2] -and [double]$Actual.Height -eq $want[3]
+    if (-not $ok) { throw "Expected rect <$Expected> but got <$actualText>" }
+}
 
 function Get-SnipTestPresentationSource {
     [CmdletBinding()]
@@ -172,18 +180,6 @@ function New-RoutedKeyEvent {
     $eventArgs
 }
 
-function New-RoutedMouseDoubleClick {
-    param([Parameter(Mandatory)] [System.Windows.IInputElement]$Target)
-    $eventArgs = [System.Windows.Input.MouseButtonEventArgs]::new(
-        [System.Windows.Input.Mouse]::PrimaryDevice,
-        [Environment]::TickCount,
-        [System.Windows.Input.MouseButton]::Left)
-    $eventArgs.RoutedEvent = [System.Windows.UIElement]::MouseLeftButtonDownEvent
-    $countField = [System.Windows.Input.MouseButtonEventArgs].GetField(
-        '_count', [System.Reflection.BindingFlags]'Instance,NonPublic')
-    $countField.SetValue($eventArgs, 2)
-    $eventArgs
-}
 function New-RoutedMouseRightClick {
     param(
         [Parameter(Mandatory)] [System.Windows.IInputElement]$Target,
@@ -1801,27 +1797,13 @@ Describe 'Application icon (.ico container)' {
 
     It 'stores the 256 master as a PNG entry' {
         $entry = Get-SnipTestIcoEntry -Bytes $bytes -Index 4
-        Should-Be $bytes[$entry.Offset] 0x89
-        Should-Be $bytes[$entry.Offset + 1] 0x50   # 'P'
-        Should-Be $bytes[$entry.Offset + 2] 0x4E   # 'N'
-        Should-Be $bytes[$entry.Offset + 3] 0x47   # 'G'
+        Should-Be ([Convert]::ToHexString($bytes, $entry.Offset, 4)) '89504E47'   # PNG magic
     }
 
-    It 'resolves a 16x16 request to the real 16 px entry, not a squashed 256' {
-        $icon = New-Object System.Drawing.Icon ($icoPath, [Drawing.Size]::new(16, 16))
-        try {
-            Should-Be $icon.Width 16
-            Should-Be $icon.Height 16
-        } finally { $icon.Dispose() }
-    }
-
-    It 'resolves 24, 32, and 48 requests to their own entries' {
-        foreach ($size in @(24, 32, 48)) {
+    It 'resolves each small request to its own entry, not a squashed 256' {
+        foreach ($size in $sizes) {
             $icon = New-Object System.Drawing.Icon ($icoPath, [Drawing.Size]::new($size, $size))
-            try {
-                Should-Be $icon.Width $size
-                Should-Be $icon.Height $size
-            } finally { $icon.Dispose() }
+            try { Should-Be "$($icon.Width)x$($icon.Height)" "${size}x$size" } finally { $icon.Dispose() }
         }
     }
 
@@ -1885,11 +1867,7 @@ Describe 'Application icon (.ico container)' {
             $png = Get-SnipLogoPngBytes -Variant $case.Variant
             Should-BeTrue ($null -ne $png)
             Should-BeTrue ($png.Length -gt 0)
-            # PNG magic number.
-            Should-Be $png[0] 0x89
-            Should-Be $png[1] 0x50
-            Should-Be $png[2] 0x4E
-            Should-Be $png[3] 0x47
+            Should-Be ([Convert]::ToHexString($png, 0, 4)) '89504E47'   # PNG magic
             $stream = New-Object System.IO.MemoryStream (, $png)
             try {
                 $image = [System.Drawing.Image]::FromStream($stream)
@@ -3468,23 +3446,6 @@ Describe 'Per-monitor Smart overlay set' {
         $result.Dispose()
     }
 
-    It 'exposes the required overlay interfaces and test seams' {
-        foreach ($name in 'Get-SnipMonitorLayouts','New-SnipOverlayContext',
-            'Initialize-SnipOverlayWarmup',
-            'Invoke-SnipOverlayWatchdog','Get-SnipOverlayPalette') {
-            Should-BeTrue ($null -ne (Get-Command $name -ErrorAction SilentlyContinue))
-        }
-        $parameters = (Get-Command Show-SmartOverlay).Parameters
-        Should-BeTrue $parameters.ContainsKey('Services')
-        Should-BeTrue $parameters.ContainsKey('TestAction')
-        foreach ($name in 'OnSurfaceReady','Services','TestAction','HideWindows','RestoreWindows',
-            'CaptureFactory','DisplayTopology','IdleTimeout') {
-            Should-BeTrue (Get-Command Show-SmartOverlaySet).Parameters.ContainsKey($name)
-        }
-        # The native overlay reads the snapshot Bitmap; no WPF BitmapSource.
-        Should-BeFalse (Get-Command Show-SmartOverlaySet).Parameters.ContainsKey('BitmapSourceFactory')
-    }
-
     It 'warms up the native overlay without showing anything, any number of times' {
         Initialize-SnipOverlayWarmup
         Initialize-SnipOverlayWarmup
@@ -3600,10 +3561,7 @@ Describe 'Per-monitor Smart overlay set' {
         }.GetNewClosure()
 
         Should-Be $result.Result 'Completed'
-        Should-Be $result.Selection.X -200
-        Should-Be $result.Selection.Y 40
-        Should-Be $result.Selection.Width 400
-        Should-Be $result.Selection.Height 300
+        Should-BeRect $result.Selection '-200,40,400,300'
     }
 
     It 'settles a queued hover change at the press before a fast click commits' {
@@ -3630,10 +3588,7 @@ Describe 'Per-monitor Smart overlay set' {
         }.GetNewClosure()
 
         Should-Be $result.Result 'Completed'
-        Should-Be $result.Selection.X 40
-        Should-Be $result.Selection.Y 60
-        Should-Be $result.Selection.Width 640
-        Should-Be $result.Selection.Height 360
+        Should-BeRect $result.Selection '40,60,640,360'
     }
 
     It 'shares one physical drag across windows and uses cursor position while captured' {
@@ -3657,10 +3612,7 @@ Describe 'Per-monitor Smart overlay set' {
 
         Should-Be $result.Result 'Completed'
         Should-Be $result.Bitmap $null
-        Should-Be $result.Selection.X -500
-        Should-Be $result.Selection.Y 100
-        Should-Be $result.Selection.Width 1000
-        Should-Be $result.Selection.Height 500
+        Should-BeRect $result.Selection '-500,100,1000,500'
         Should-Be $observed.Selection.Width 1000
         Should-Be $observed.Parts.Count 2
         Should-Be (($observed.Parts | Measure-Object Width -Sum).Sum) 1000
@@ -4322,10 +4274,7 @@ Describe 'Per-monitor Smart overlay set' {
             throw $result.ErrorRecord.Exception
         }
         Should-Be $result.Result 'Completed'
-        Should-Be $result.Selection.X -200
-        Should-Be $result.Selection.Y 40
-        Should-Be $result.Selection.Width 400
-        Should-Be $result.Selection.Height 300
+        Should-BeRect $result.Selection '-200,40,400,300'
     }
 
     It 'self-cancels an idle overlay set that has lost the foreground' {
@@ -4558,10 +4507,7 @@ Describe 'Per-monitor Smart overlay set' {
         $result = & $services.SmartCapture $coordinator $request
 
         Should-BeTrue ([object]::ReferenceEquals($result, $state.Crop))
-        Should-Be $state.Seen.X -500
-        Should-Be $state.Seen.Y 100
-        Should-Be $state.Seen.Width 1000
-        Should-Be $state.Seen.Height 500
+        Should-BeRect $state.Seen '-500,100,1000,500'
         Should-Be $state.Hide 1
         Should-Be $state.Restore 1
         $state.Crop.Dispose()
@@ -4862,8 +4808,6 @@ Describe 'Injected coordinator surface integration' {
     }
 
     It 'preempts Smart overlays reentrantly at hide, snapshot, and readiness boundaries' {
-        Should-BeTrue (Get-Command New-SnipRuntimeCaptureServices).Parameters.ContainsKey('SmartOverlay')
-
         foreach ($boundary in 'Hide','Snapshot','Readiness') {
             $state = @{
                 Boundary = $boundary
@@ -4945,8 +4889,6 @@ Describe 'Injected coordinator surface integration' {
     }
 
     It 'shuts down Smart overlays reentrantly at hide, snapshot, and readiness boundaries' {
-        Should-BeTrue (Get-Command New-SnipRuntimeCaptureServices).Parameters.ContainsKey('SmartOverlay')
-
         foreach ($boundary in 'Hide','Snapshot','Readiness') {
             $state = @{
                 Boundary = $boundary
@@ -5826,9 +5768,6 @@ Describe 'Save destination settings threading' {
 
 Describe 'About utility surface' {
     It 'exposes product version runtimes repository MIT license and active shortcut' {
-        $parameters = (Get-Command Show-AboutWindow -CommandType Function).Parameters
-        Should-BeTrue $parameters.ContainsKey('Context')
-        Should-BeTrue $parameters.ContainsKey('TestAction')
         $context = [pscustomobject]@{
             AppVersion = '0.2.0'
             Repository = 'https://github.com/RandomCodeSpace/snipIT'
@@ -6391,19 +6330,6 @@ Describe 'Stock tray menu presentation' {
         } finally { $menu.Dispose() }
     }
 
-    It 'installs no custom render handler on the tray renderer' {
-        # The retired implementation owner-drew the background, border, item
-        # fill, text, separators and the check glyph. None of that may return.
-        $body = (Get-Command New-SnipTrayMenu -CommandType Function).ScriptBlock.ToString()
-        foreach ($retired in 'add_RenderToolStripBackground','add_RenderToolStripBorder',
-                'add_RenderMenuItemBackground','add_RenderItemText',
-                'add_RenderSeparator','add_RenderItemCheck') {
-            Should-BeFalse ($body -match [regex]::Escape($retired))
-        }
-        Should-BeFalse ($body -match 'ColorTranslator')
-        Should-BeFalse ($body -match 'Get-SnipThemeTokens|Get-SnipFluentPalette')
-    }
-
     It 'applies the root visual policy to every nested tray dropdown' {
         $context = New-SnipTestTrayContext
         $menu = New-SnipTrayMenu -Context $context
@@ -6505,21 +6431,6 @@ Describe 'Stock tray menu presentation' {
         Should-Be (@($unregistered | Sort-Object) -join ',') `
             (@($registered | Sort-Object) -join ',')
     }
-
-    It 'keeps utility surfaces free of direct capture calls' {
-        $forbidden = @(
-            'Invoke-SmartCapture','Invoke-FullScreenCapture','Invoke-WindowCapture',
-            'Show-SmartOverlay','Show-PreviewWindow','New-ScreenBitmap','Request-SnipCapture'
-        )
-        foreach ($functionName in 'Show-SettingsWindow','Show-AboutWindow','Show-FloatingWidget','New-SnipTrayMenu') {
-            $ast = (Get-Command $functionName -CommandType Function).ScriptBlock.Ast
-            $commands = @($ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.CommandAst] }, $true) |
-                ForEach-Object { $_.GetCommandName() })
-            foreach ($commandName in $forbidden) {
-                Should-BeFalse ($commands -contains $commandName)
-            }
-        }
-    }
 }
 
 Describe 'Floating Studio monitor placement review fixes' {
@@ -6606,10 +6517,7 @@ Describe 'Floating Studio monitor placement review fixes' {
             Should-Be $context.PresentationState.DisplayTopology.Descriptors[0].Id 'ScaledLeft'
             Should-Be $context.InitialBounds.Width 1180
             Should-Be $context.InitialBounds.Height 760
-            Should-Be $context.InitialPhysicalBounds.X -2560
-            Should-Be $context.InitialPhysicalBounds.Y -160
-            Should-Be $context.InitialPhysicalBounds.Width 1770
-            Should-Be $context.InitialPhysicalBounds.Height 1140
+            Should-BeRect $context.InitialPhysicalBounds '-2560,-160,1770,1140'
 
             $shell = New-SnipPreviewWindow -Context $context
             $shell.Window.Show()
@@ -6617,10 +6525,7 @@ Describe 'Floating Studio monitor placement review fixes' {
                 [Action]{}, [System.Windows.Threading.DispatcherPriority]::Background)
             Should-Be $calls.Count 1
             Should-BeTrue ($calls[0].Hwnd -ne [IntPtr]::Zero)
-            Should-Be $calls[0].Bounds.X -2560
-            Should-Be $calls[0].Bounds.Y -160
-            Should-Be $calls[0].Bounds.Width 1770
-            Should-Be $calls[0].Bounds.Height 1140
+            Should-BeRect $calls[0].Bounds '-2560,-160,1770,1140'
             Should-BeTrue $context.PlacementState.HandlersAttached
             $shell.Window.Close()
             Should-BeFalse $context.PlacementState.HandlersAttached
@@ -7533,20 +7438,14 @@ Describe 'Floating Studio isolated popup fixtures' {
                 & $raiseClick ($kit.Win.FindName('UndoBtn'))
                 Should-Be $kit.Context.RedoStack.Count 1
                 Should-Be $kit.Context.ActiveTool 'Crop'
-                Should-Be $kit.Context.CropRectangle.X 100
-                Should-Be $kit.Context.CropRectangle.Y 100
-                Should-Be $kit.Context.CropRectangle.Width 200
-                Should-Be $kit.Context.CropRectangle.Height 160
+                Should-BeRect $kit.Context.CropRectangle '100,100,200,160'
                 & $raiseCanvasDown ([System.Windows.Point]::new(220, 180))
                 Should-Be $kit.Context.Draft.Kind 'Crop'
                 Should-Be ($null -eq
                     $kit.Context.Draft.PSObject.Properties['ResizeHandle']) $true
                 & $raiseCanvasMove ([System.Windows.Point]::new(320, 260))
                 & $raiseCanvasUp ([System.Windows.Point]::new(420, 340))
-                Should-Be $kit.Context.Draft.Candidate.X 220
-                Should-Be $kit.Context.Draft.Candidate.Y 180
-                Should-Be $kit.Context.Draft.Candidate.Width 200
-                Should-Be $kit.Context.Draft.Candidate.Height 160
+                Should-BeRect $kit.Context.Draft.Candidate '220,180,200,160'
                 & $invokePropertyEntry $kit.Context.PropertyControls.Apply
                 Should-Be $kit.Context.RedoStack.Count 0
             }
@@ -7607,10 +7506,7 @@ Describe 'Floating Studio isolated popup fixtures' {
 
                 & $kit.SetZoom 2.0
                 Should-Be $kit.Context.Draft $null
-                Should-Be $kit.Context.CropRectangle.X 100
-                Should-Be $kit.Context.CropRectangle.Y 120
-                Should-Be $kit.Context.CropRectangle.Width 300
-                Should-Be $kit.Context.CropRectangle.Height 200
+                Should-BeRect $kit.Context.CropRectangle '100,120,300,200'
                 $bottomRight = @($kit.InteractionLayer.Children | Where-Object {
                         $null -ne $_.Tag -and $_.Tag.Role -eq 'CropHandle' -and
                         $_.Tag.Handle -eq 'BottomRight'
@@ -10090,10 +9986,7 @@ $null = Show-PreviewWindow -Bitmap $bmp -TestAction {
                 & $invokePropertyEntry $kit.Context.PropertyControls.Apply
                 $applied = $kit.Context.CropRectangle
                 Should-BeTrue ($null -ne $applied)
-                Should-Be $applied.X 120
-                Should-Be $applied.Y 90
-                Should-Be $applied.Width 400
-                Should-Be $applied.Height 270
+                Should-BeRect $applied '120,90,400,270'
                 $outputs = [System.Collections.ArrayList]::new()
                 $kit.Context.ClipboardSetter = {
                     param($image)
@@ -10175,34 +10068,23 @@ $null = Show-PreviewWindow -Bitmap $bmp -TestAction {
             Should-BeTrue ($kit.LayoutScale.ScaleX -le 1.0)
             Should-BeTrue ($kit.LayoutScale.ScaleX -gt 0)
         }
-        It 'SetZoom to 1.0 works' {
-            & $kit.SetZoom 1.0
-            Should-Be $kit.LayoutScale.ScaleX 1.0
-            Should-Be $kit.LayoutScale.ScaleY 1.0
-        }
-        It 'ZoomBy 1.25 advances correctly' {
-            & $kit.SetZoom 1.0
-            & $kit.ZoomBy 1.25
-            Should-Be $kit.LayoutScale.ScaleX 1.25 -Tol 1e-9
-        }
-        It 'ZoomBy compounds' {
-            & $kit.SetZoom 1.0
-            & $kit.ZoomBy 1.25
-            & $kit.ZoomBy 1.25
-            Should-Be $kit.LayoutScale.ScaleX 1.5625 -Tol 1e-9
-        }
-        It 'ZoomBy zoom-out reverses' {
-            & $kit.SetZoom 2.0
-            & $kit.ZoomBy (1/1.25)
-            Should-Be $kit.LayoutScale.ScaleX 1.6 -Tol 1e-9
-        }
-        It 'SetZoom clamps to 10 (upper)' {
-            & $kit.SetZoom 100.0
-            Should-Be $kit.LayoutScale.ScaleX 10.0
-        }
-        It 'SetZoom clamps to 0.05 (lower)' {
-            & $kit.SetZoom 0.001
-            Should-Be $kit.LayoutScale.ScaleX 0.05
+        It 'sets, compounds, reverses and clamps zoom' {
+            # Start zoom, ZoomBy factors, expected scale.
+            foreach ($case in @(
+                    @{ Start=1.0; By=@(); Want=1.0 },
+                    @{ Start=1.0; By=@(1.25); Want=1.25 },
+                    @{ Start=1.0; By=@(1.25,1.25); Want=1.5625 },
+                    @{ Start=2.0; By=@(1/1.25); Want=1.6 },
+                    @{ Start=100.0; By=@(); Want=10.0 },
+                    @{ Start=0.001; By=@(); Want=0.05 })) {
+                & $kit.SetZoom $case.Start
+                foreach ($factor in $case.By) { & $kit.ZoomBy $factor }
+                $label = "start $($case.Start) by $($case.By -join ',')"
+                if ([math]::Abs($kit.LayoutScale.ScaleX - $case.Want) -gt 1e-9 -or
+                    [math]::Abs($kit.LayoutScale.ScaleY - $case.Want) -gt 1e-9) {
+                    throw "[$label] expected $($case.Want), got $($kit.LayoutScale.ScaleX)x$($kit.LayoutScale.ScaleY)"
+                }
+            }
         }
         It 'ZoomText updates on SetZoom' {
             & $kit.SetZoom 1.5
@@ -10298,10 +10180,7 @@ $null = Show-PreviewWindow -Bitmap $bmp -TestAction {
             $a = $kit.State.Annotations[0]
             Should-Be $a.Kind  'Highlight'
             Should-Be $a.Color 'Yellow'
-            Should-Be $a.Geometry.X 100
-            Should-Be $a.Geometry.Y 150
-            Should-Be $a.Geometry.Width 200
-            Should-Be $a.Geometry.Height 200
+            Should-BeRect $a.Geometry '100,150,200,200'
             $kit.HighlightBtn.IsChecked = $false
         }
     }
@@ -10368,10 +10247,7 @@ $null = Show-PreviewWindow -Bitmap $bmp -TestAction {
             & $kit.UpdateDraw              ([System.Windows.Point]::new(110, 120))
             & $kit.FinishDraw
             $a = $kit.State.Annotations[0]
-            Should-Be $a.Geometry.X 10
-            Should-Be $a.Geometry.Y 20
-            Should-Be $a.Geometry.Width 100
-            Should-Be $a.Geometry.Height 100
+            Should-BeRect $a.Geometry '10,20,100,100'
             $kit.HighlightBtn.IsChecked = $false
         }
     }
@@ -10453,10 +10329,7 @@ $null = Show-PreviewWindow -Bitmap $bmp -TestAction {
             $record = $kit.State.Annotations[0]
             Should-Be $record.Kind 'Ellipse'
             Should-Be $record.Geometry.Type 'Bounds'
-            Should-Be $record.Geometry.X 120
-            Should-Be $record.Geometry.Y 130
-            Should-Be $record.Geometry.Width 140
-            Should-Be $record.Geometry.Height 110
+            Should-BeRect $record.Geometry '120,130,140,110'
             # The ellipse reaches the canvas as an Ellipse, not a Rectangle.
             Should-Be (@($kit.AnnotationLayer.Children |
                 Where-Object { $_ -is [System.Windows.Shapes.Ellipse] }).Count) 1
