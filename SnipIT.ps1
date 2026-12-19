@@ -4477,7 +4477,10 @@ function Get-SnipDarkroomResourceKey {
 #
 # Brush keys, Color keys and gradient brushes are listed apart because the type
 # of each key is Fluent's, not ours. A gradient is a copy of Fluent's own brush
-# with its stops repainted in order; '-' keeps Fluent's stop.
+# with its stops repainted in order; '-' keeps the colour Fluent's stop shows.
+# Such a stop can hold a reference to another key (MenuPopupBrush's middle
+# stop names ControlMediumColor), so it takes the colour the reference
+# resolves to: the copy can then be frozen and looks exactly like Fluent's.
 #
 # The tables cover the union of the keys .NET 9's and .NET 10's Fluent Dark
 # dictionaries carry (PowerShell 7.5 and 7.6); a key one runtime lacks is an
@@ -9125,9 +9128,9 @@ function Get-SnipThemeDictionary {
         $stops = @(-split $entry.Value)
         $brush = $stock.Clone()
         for ($index = 0; $index -lt [math]::Min($stops.Count, $brush.GradientStops.Count); $index++) {
-            if ($stops[$index] -ne '-') {
-                $brush.GradientStops[$index].Color = & $toColor $stops[$index]
-            }
+            $brush.GradientStops[$index].Color = if ($stops[$index] -ne '-') {
+                & $toColor $stops[$index]
+            } else { $stock.GradientStops[$index].Color }
         }
         if (-not $brush.CanFreeze) {
             Write-SnipDiag -Message "theme gradient '$($entry.Key)' still holds a resource reference"

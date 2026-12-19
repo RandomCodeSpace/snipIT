@@ -787,6 +787,49 @@ Describe 'Fluent theme foundation' {
             & $script:AssertSnipTheme $windows[0] 'Dark'
         } finally { foreach ($window in $windows) { $window.Close() } }
     }
+    It 'copies every listed Fluent gradient frozen, with kept stops as Fluent shows them' {
+        # MenuPopupBrush's middle stop is a reference to ControlMediumColor; the
+        # copy takes the colour it resolves to, so it freezes and no build of
+        # the dictionary logs a gradient it had to leave out.
+        $saved = $script:SnipThemeDictionary
+        $window = & $script:NewStockFluentWindow 'Dark'
+        $log = Join-Path ([IO.Path]::GetTempPath()) 'snipit-test-logs\snipit.log'
+        $before = if (Test-Path -LiteralPath $log) { (Get-Item -LiteralPath $log).Length } else { 0 }
+        try {
+            $script:SnipThemeDictionary = $null
+            $dictionary = Get-SnipThemeDictionary -Window $window
+            foreach ($key in $script:SnipFluentGradientTokens.Keys) {
+                $stock = $window.TryFindResource($key)
+                if ($stock -isnot [System.Windows.Media.GradientBrush]) { continue }
+                $copy = $dictionary[$key]
+                if ($copy -isnot [System.Windows.Media.GradientBrush]) { throw "gradient '$key' is missing" }
+                Should-BeTrue $copy.IsFrozen
+                $stops = @(-split $script:SnipFluentGradientTokens[$key])
+                for ($index = 0; $index -lt $stops.Count; $index++) {
+                    if ($stops[$index] -eq '-') {
+                        Should-Be $copy.GradientStops[$index].Color $stock.GradientStops[$index].Color
+                    }
+                }
+            }
+            $menuPopup = $dictionary['MenuPopupBrush']
+            if ($null -ne $menuPopup) {
+                $ink = $script:SnipDarkroomTokens['Ink']
+                Should-Be $menuPopup.GradientStops[0].Color.ToString() ('#FF' + $ink.TrimStart('#'))
+                Should-Be $menuPopup.GradientStops[2].Color.ToString() ('#FF' + $ink.TrimStart('#'))
+            }
+            $added = if (Test-Path -LiteralPath $log) {
+                $stream = [IO.File]::Open($log, 'Open', 'Read', 'ReadWrite')
+                try {
+                    [void]$stream.Seek($before, 'Begin')
+                    [IO.StreamReader]::new($stream).ReadToEnd()
+                } finally { $stream.Dispose() }
+            } else { '' }
+            Should-BeFalse ($added -match 'theme gradient')
+        } finally {
+            $script:SnipThemeDictionary = $saved
+            $window.Close()
+        }
+    }
     It 'repaints every accent cyan' {
         foreach ($mode in @('Dark')) {
             $window = [System.Windows.Window]::new()
