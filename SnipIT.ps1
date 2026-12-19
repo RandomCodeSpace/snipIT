@@ -71,12 +71,7 @@ public static class Native {
     [StructLayout(LayoutKind.Sequential)]
     public struct RECT { public int Left, Top, Right, Bottom; }
 
-    [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(POINT p);
-    [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr hWnd, uint flags);
-    [DllImport("user32.dll")] public static extern IntPtr GetWindow(IntPtr hWnd, uint command);
     [DllImport("user32.dll")] public static extern IntPtr MonitorFromPoint(POINT point, uint flags);
-    public const uint GA_ROOT = 2;
-    public const uint GW_HWNDNEXT = 2;
     public const uint MONITOR_DEFAULTTONEAREST = 2;
 
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
@@ -94,7 +89,6 @@ public static class Native {
     public const int SW_SHOWNA = 8;   // show without activating (don't steal focus)
     public const uint SWP_NOZORDER = 0x0004;
     public const uint SWP_NOACTIVATE = 0x0010;
-    public const uint SWP_SHOWWINDOW = 0x0040;
 
     [DllImport("shcore.dll")]
     public static extern int GetDpiForMonitor(IntPtr monitor, int dpiType,
