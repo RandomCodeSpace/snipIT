@@ -6594,6 +6594,27 @@ $script:SingleInstanceMutex = $null
 # runs it once the tray is up, one action per idle moment of the UI thread.
 $script:SnipIdleWarmupActions = [System.Collections.Generic.List[scriptblock]]::new()
 
+# The capture path first: right after launch a capture is the likeliest thing
+# a user does. Then the theme every window is built on (overlay, editor,
+# Settings), and last the WMI monitor names, which only the tray's Display
+# menu and the widget show. Each step holds the UI thread for roughly 30-250
+# ms. The grab is skipped once a capture has run, since that paid for it.
+$script:SnipIdleWarmupActions.AddRange([scriptblock[]]@(
+    { [void](Initialize-SnipCaptureWarmup -Step Native) }
+    { [void](Initialize-SnipCaptureWarmup -Step Layout) }
+    { [void](Initialize-SnipCaptureWarmup -Step RemoteSession) }
+    {
+        if ($null -eq $script:CaptureCoordinator -or
+            $null -eq $script:CaptureCoordinator.LastResult) {
+            [void](Initialize-SnipCaptureWarmup -Step Grab)
+        }
+    }
+    { Initialize-SnipThemeWarmup -Step Icon }
+    { Initialize-SnipThemeWarmup -Step Fluent }
+    { Initialize-SnipThemeWarmup -Step Dictionary }
+    { [void](Initialize-SnipCaptureWarmup -Step Names) }
+))
+
 $script:SnipBootstrapInitializer = {
 
     param([ValidateSet('Bootstrap', 'Settings')][string]$Phase)
@@ -7987,19 +8008,71 @@ function Get-SnipThemeDictionary {
     $dictionary
 }
 
-# Pays the theme's one-time costs ahead of the first window a user opens:
-# loading the Fluent assembly and its Dark dictionary, building the Darkroom
-# dictionary and decoding the window icon. Shows nothing; safe to call again.
+# Opts one window into Fluent's dictionaries. ThemeMode is the experimental
+# .NET 9 API, so it is set through reflection and this is a no-op on a runtime
+# where the type is absent.
+function Set-SnipWindowThemeMode {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)] [System.Windows.Window]$Window,
+        [string]$Mode = 'Dark'
+    )
+
+    $themeModeType = 'System.Windows.ThemeMode' -as [type]
+    if ($null -eq $themeModeType) { return }
+    try {
+        $Window.GetType().GetProperty('ThemeMode').SetValue($Window,
+            [Activator]::CreateInstance($themeModeType, @($Mode)))
+    } catch {
+        Write-SnipDiag -Message 'ThemeMode apply failed' -ErrorRecord $_
+    }
+}
+
+# The never-shown window the Fluent step leaves for the Dictionary step.
+$script:SnipThemeWarmupWindow = $null
+
+# Pays the theme's one-time costs ahead of the first window a user opens, in
+# three steps of roughly equal size: decoding the window icon (Icon), loading
+# the Fluent assembly and its Dark dictionary (Fluent), and building the
+# Darkroom dictionary (Dictionary). With no -Step all three run; the idle
+# warm-up runs one per idle moment so none holds the UI thread for long. Once
+# a window has built the dictionary, Fluent and Dictionary do nothing. Shows
+# nothing, never throws, and is safe to call again.
 function Initialize-SnipThemeWarmup {
     [CmdletBinding()]
-    param()
+    param(
+        [ValidateSet('Icon', 'Fluent', 'Dictionary')]
+        [string[]]$Step = @('Icon', 'Fluent', 'Dictionary')
+    )
 
-    $window = [System.Windows.Window]::new()
-    try {
-        [void](Initialize-SnipWindowTheme -Window $window)
-    } catch {
-        Write-SnipDiag -Message 'theme warm-up failed' -ErrorRecord $_
-    } finally { $window.Close() }
+    foreach ($name in $Step) {
+        try {
+            switch ($name) {
+                'Icon' { [void](Get-SnipWindowIconSource) }
+                'Fluent' {
+                    if ($null -ne $script:SnipThemeDictionary -or
+                        $null -ne $script:SnipThemeWarmupWindow) { break }
+                    $script:SnipThemeWarmupWindow = [System.Windows.Window]::new()
+                    Set-SnipWindowThemeMode -Window $script:SnipThemeWarmupWindow
+                    [void]$script:SnipThemeWarmupWindow.TryFindResource('ApplicationBackgroundBrush')
+                }
+                'Dictionary' {
+                    $window = $script:SnipThemeWarmupWindow
+                    $script:SnipThemeWarmupWindow = $null
+                    try {
+                        if ($null -eq $script:SnipThemeDictionary) {
+                            if ($null -eq $window) { $window = [System.Windows.Window]::new() }
+                            [void](Initialize-SnipWindowTheme -Window $window)
+                        }
+                    } finally {
+                        if ($null -ne $window) { $window.Close() }
+                    }
+                }
+            }
+        } catch {
+            Write-SnipDiag -Message "Theme warm-up step '$name' failed" -ErrorRecord $_
+        }
+    }
 }
 
 # Windows 11 21H2 is where the caption, border and backdrop attributes below
@@ -8172,15 +8245,7 @@ function Initialize-SnipWindowTheme {
     $windowIcon = Get-SnipWindowIconSource
     if ($null -ne $windowIcon -and $null -eq $Window.Icon) { $Window.Icon = $windowIcon }
 
-    $themeModeType = 'System.Windows.ThemeMode' -as [type]
-    if ($null -ne $themeModeType) {
-        try {
-            $Window.GetType().GetProperty('ThemeMode').SetValue($Window,
-                [Activator]::CreateInstance($themeModeType, @($Mode)))
-        } catch {
-            Write-SnipDiag -Message 'ThemeMode apply failed' -ErrorRecord $_
-        }
-    }
+    Set-SnipWindowThemeMode -Window $Window -Mode $Mode
 
     if ($HighContrast) {
         # Leave the High Contrast palette exactly as Windows built it, ground
@@ -8866,23 +8931,26 @@ function New-ScreenBitmap {
 
 function Initialize-SnipCaptureWarmup {
     # Pays the one-time costs of the capture path ahead of the first capture,
-    # so it is as fast as the fifth: the display-change watch, the display
-    # topology with its WMI monitor names, the remote-session probes, the
-    # first DWM wait, and a first full-size grab and conversion (GDI+, WPF
-    # imaging and the large allocations; about 100 ms of work). Meant
-    # for an idle moment after start-up; never throws, and returns the time
-    # each step took.
+    # so it is as fast as the fifth, in steps: the display-change watch and
+    # the first DWM wait (Native), the display layout a capture reads
+    # (Layout), the remote-session probes (RemoteSession), a first full-size
+    # grab and conversion: GDI+, WPF imaging and the large allocations (Grab),
+    # and the WMI monitor names only the tray's Display menu and the widget
+    # show (Names). -Step runs the ones named, in that order; the idle warm-up
+    # runs one per idle moment. Never throws; returns the time each step took.
     [CmdletBinding()]
-    param()
+    param(
+        [ValidateSet('Native', 'Layout', 'RemoteSession', 'Grab', 'Names')]
+        [string[]]$Step = @('Native', 'Layout', 'RemoteSession', 'Grab', 'Names')
+    )
 
-    $timings = [ordered]@{}
     $steps = [ordered]@{
         Native = {
             Initialize-SnipCaptureNative
             [void][SnipCaptureNative]::DwmFlush()
             Show-OwnSnipITWindowsForCapture -Hidden @()
         }
-        Topology = { [void](Get-SnipDisplayTopology) }
+        Layout = { [void](Get-SnipDisplayTopology -SkipNameLookup) }
         RemoteSession = { [void](Test-SnipRemoteSession) }
         Grab = {
             $bounds = (Get-SnipDisplayTopology -SkipNameLookup).VirtualPhysicalBounds
@@ -8891,13 +8959,16 @@ function Initialize-SnipCaptureWarmup {
             try { [void](Convert-BitmapToBitmapSource $bitmap) }
             finally { $bitmap.Dispose() }
         }
+        Names = { [void](Get-SnipDisplayTopology) }
     }
+    $timings = [ordered]@{}
     $stopwatch = [Diagnostics.Stopwatch]::new()
-    foreach ($step in $steps.GetEnumerator()) {
+    foreach ($name in $steps.Keys) {
+        if ($Step -notcontains $name) { continue }
         $stopwatch.Restart()
-        try { & $step.Value }
-        catch { Write-SnipDiag -Message "Capture warm-up step '$($step.Key)' failed" -ErrorRecord $_ }
-        $timings[$step.Key] = [math]::Round($stopwatch.Elapsed.TotalMilliseconds, 1)
+        try { & $steps[$name] }
+        catch { Write-SnipDiag -Message "Capture warm-up step '$name' failed" -ErrorRecord $_ }
+        $timings[$name] = [math]::Round($stopwatch.Elapsed.TotalMilliseconds, 1)
     }
     [pscustomobject]$timings
 }
@@ -15771,27 +15842,51 @@ function Set-SnipShuttingDown {
 
 function Test-SnipShuttingDown { [bool]$script:SnipShuttingDown }
 
+# True while a capture, the editor or a Settings / About window is in progress:
+# the warm-up then holds off, so it never stalls an overlay being dragged, and
+# whatever it would have paid for is being paid by the real thing.
+function Test-SnipWarmupDeferred {
+    $coordinator = $script:CaptureCoordinator
+    $null -ne $coordinator -and $coordinator.Phase -ne 'Idle'
+}
+
 # Runs the warm-up actions one at a time at ApplicationIdle priority: each one
 # waits until the dispatcher has no input or other work pending, and the next
 # is only queued once it returns, so a click or key press never waits for more
-# than the single action already running. A failing action is logged and the
-# rest still run; nothing more starts once SnipIT is shutting down.
+# than the single action already running. While -Wait answers true nothing
+# runs; it is asked again every -RetryInterval. A failing action is logged and
+# the rest still run; nothing more starts once SnipIT is shutting down.
 function Start-SnipIdleWarmup {
     [CmdletBinding()]
     param(
         [AllowEmptyCollection()] [scriptblock[]]$Actions = @($script:SnipIdleWarmupActions),
         [System.Windows.Threading.Dispatcher]$Dispatcher =
-            [System.Windows.Threading.Dispatcher]::CurrentDispatcher
+            [System.Windows.Threading.Dispatcher]::CurrentDispatcher,
+        [scriptblock]$Wait = { Test-SnipWarmupDeferred },
+        [timespan]$RetryInterval = [timespan]::FromSeconds(1)
     )
 
     if (@($Actions).Count -eq 0) { return }
     $state = [pscustomobject]@{
         Pending = [System.Collections.Generic.Queue[scriptblock]]::new([scriptblock[]]$Actions)
         Dispatcher = $Dispatcher
+        Wait = $Wait
+        Retry = [System.Windows.Threading.DispatcherTimer]::new(
+            [System.Windows.Threading.DispatcherPriority]::Background, $Dispatcher)
         Step = $null
     }
+    $state.Retry.Interval = $RetryInterval
+    $state.Retry.add_Tick({
+        $state.Retry.Stop()
+        [void]$state.Dispatcher.BeginInvoke(
+            [System.Windows.Threading.DispatcherPriority]::ApplicationIdle, $state.Step)
+    }.GetNewClosure())
     $state.Step = [Action]{
         if ($state.Pending.Count -eq 0 -or (Test-SnipShuttingDown)) { return }
+        $busy = $false
+        try { $busy = [bool](& $state.Wait) }
+        catch { Write-SnipDiag -Message 'Idle warm-up wait check failed' -ErrorRecord $_ }
+        if ($busy) { $state.Retry.Start(); return }
         $action = $state.Pending.Dequeue()
         try { & $action }
         catch { Write-SnipDiag -Message 'Idle warm-up action failed' -ErrorRecord $_ }

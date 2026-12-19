@@ -734,6 +734,24 @@ Describe 'Fluent theme foundation' {
             Should-BeTrue ([object]::ReferenceEquals($built, $script:SnipThemeDictionary))
         } finally { $script:SnipThemeDictionary = $saved }
     }
+    It 'warms the theme in separate steps and leaves no window behind' {
+        $saved = $script:SnipThemeDictionary
+        try {
+            $script:SnipThemeDictionary = $null
+            Initialize-SnipThemeWarmup -Step Icon
+            Should-BeTrue ($null -eq $script:SnipThemeDictionary)
+            Initialize-SnipThemeWarmup -Step Fluent
+            Should-BeTrue ($script:SnipThemeWarmupWindow -is [System.Windows.Window])
+            Should-BeFalse $script:SnipThemeWarmupWindow.IsVisible
+            Should-BeTrue ($null -eq $script:SnipThemeDictionary)
+            Initialize-SnipThemeWarmup -Step Dictionary
+            Should-BeTrue ($null -eq $script:SnipThemeWarmupWindow)
+            Should-BeTrue ($script:SnipThemeDictionary -is [System.Windows.ResourceDictionary])
+            # Once the dictionary exists the Fluent step builds nothing more.
+            Initialize-SnipThemeWarmup -Step Fluent
+            Should-BeTrue ($null -eq $script:SnipThemeWarmupWindow)
+        } finally { $script:SnipThemeDictionary = $saved }
+    }
     It 'merges one shared Darkroom dictionary after Fluent and writes into neither' {
         # The retired implementation rewrote ~500 keys inside Fluent's own
         # dictionaries on every window, twice. Now every window merges the same
@@ -2286,9 +2304,85 @@ Describe 'Idle warm-up' {
         Should-Be ($ran -join ',') 'first'
     }
 
-    It 'ships with no actions registered by default' {
-        Should-Be $script:SnipIdleWarmupActions.Count 0
-        Start-SnipIdleWarmup
+    It 'holds off while SnipIT is busy and runs once it is idle again' {
+        $ran = [System.Collections.Generic.List[string]]::new()
+        $busy = [pscustomobject]@{ Value = $true }
+        Start-SnipIdleWarmup -Wait { $busy.Value }.GetNewClosure() `
+            -RetryInterval ([timespan]::FromMilliseconds(40)) -Actions @(
+                { $ran.Add('first') }.GetNewClosure(),
+                { $ran.Add('second') }.GetNewClosure())
+        & $drain
+        Should-Be $ran.Count 0
+        $busy.Value = $false
+        # The retry timer has to fire before anything runs again.
+        $frame = [System.Windows.Threading.DispatcherFrame]::new()
+        $stop = [System.Windows.Threading.DispatcherTimer]::new()
+        $stop.Interval = [timespan]::FromMilliseconds(400)
+        $stop.add_Tick({ $stop.Stop(); $frame.Continue = $false }.GetNewClosure())
+        $stop.Start()
+        [System.Windows.Threading.Dispatcher]::PushFrame($frame)
+        & $drain
+        Should-Be ($ran -join ',') 'first,second'
+    }
+
+    It 'defers while the capture coordinator is not idle' {
+        $saved = $script:CaptureCoordinator
+        try {
+            $script:CaptureCoordinator = [pscustomobject]@{ Phase = 'Selecting' }
+            Should-BeTrue (Test-SnipWarmupDeferred)
+            $script:CaptureCoordinator.Phase = 'Idle'
+            Should-BeFalse (Test-SnipWarmupDeferred)
+            $script:CaptureCoordinator = $null
+            Should-BeFalse (Test-SnipWarmupDeferred)
+        } finally { $script:CaptureCoordinator = $saved }
+    }
+
+    It 'registers the capture warm-up ahead of the theme warm-up' {
+        $text = @($script:SnipIdleWarmupActions | ForEach-Object { $_.ToString() })
+        Should-Be $text.Count 8
+        $firstTheme = [array]::FindIndex([string[]]$text, [Predicate[string]]{ param($s) $s -match 'Initialize-SnipThemeWarmup' })
+        Should-BeTrue ($text[0] -match 'Initialize-SnipCaptureWarmup -Step Native')
+        Should-BeTrue ($firstTheme -gt 3)
+        foreach ($step in 'Native', 'Layout', 'RemoteSession', 'Grab', 'Names') {
+            Should-Be @($text | Where-Object { $_ -match "Initialize-SnipCaptureWarmup -Step $step\b" }).Count 1
+        }
+        foreach ($step in 'Icon', 'Fluent', 'Dictionary') {
+            Should-Be @($text | Where-Object { $_ -match "Initialize-SnipThemeWarmup -Step $step\b" }).Count 1
+        }
+    }
+
+    It 'runs every registered action through the idle hook without a failure' {
+        $savedTheme = $script:SnipThemeDictionary
+        $savedTopology = $script:SnipDisplayTopologyCache
+        $log = Join-Path ([IO.Path]::GetTempPath()) 'snipit-test-logs\snipit.log'
+        $before = if (Test-Path -LiteralPath $log) { (Get-Item -LiteralPath $log).Length } else { 0 }
+        try {
+            $script:SnipThemeDictionary = $null
+            $script:SnipDisplayTopologyCache = $null
+            $ran = [System.Collections.Generic.List[int]]::new()
+            $index = 0
+            $wrapped = foreach ($action in $script:SnipIdleWarmupActions) {
+                $position = $index++
+                { & $action; $ran.Add($position) }.GetNewClosure()
+            }
+            Start-SnipIdleWarmup -Actions $wrapped
+            & $drain
+            Should-Be ($ran -join ',') '0,1,2,3,4,5,6,7'
+            Should-BeTrue ($script:SnipThemeDictionary -is [System.Windows.ResourceDictionary])
+            Should-BeTrue $script:SnipDisplayTopologyCache.NamesResolved
+            Should-BeTrue ($null -eq $script:SnipThemeWarmupWindow)
+            $added = if (Test-Path -LiteralPath $log) {
+                $stream = [IO.File]::Open($log, 'Open', 'Read', 'ReadWrite')
+                try {
+                    [void]$stream.Seek($before, 'Begin')
+                    [IO.StreamReader]::new($stream).ReadToEnd()
+                } finally { $stream.Dispose() }
+            } else { '' }
+            Should-BeFalse ($added -match 'warm-up')
+        } finally {
+            $script:SnipThemeDictionary = $savedTheme
+            $script:SnipDisplayTopologyCache = $savedTopology
+        }
     }
 }
 
@@ -2783,11 +2877,21 @@ Describe 'Display topology cache' {
     It 'warms the capture path without throwing and leaves a named topology cached' {
         $script:SnipDisplayTopologyCache = $null
         $timings = Initialize-SnipCaptureWarmup
-        Should-Be (@($timings.PSObject.Properties.Name) -join ',') 'Native,Topology,RemoteSession,Grab'
+        Should-Be (@($timings.PSObject.Properties.Name) -join ',') 'Native,Layout,RemoteSession,Grab,Names'
         foreach ($property in $timings.PSObject.Properties) { Should-BeTrue ($property.Value -ge 0) }
         Should-BeTrue $script:SnipDisplayTopologyCache.NamesResolved
         $cached = $script:SnipDisplayTopologyCache.Topology
         Should-BeTrue ([object]::ReferenceEquals($cached, (Get-SnipDisplayTopology -SkipNameLookup)))
+    }
+
+    It 'runs only the warm-up steps asked for, in the fixed order' {
+        $script:SnipDisplayTopologyCache = $null
+        $timings = Initialize-SnipCaptureWarmup -Step Layout, Native
+        Should-Be (@($timings.PSObject.Properties.Name) -join ',') 'Native,Layout'
+        # Layout never waits on WMI: the names come with the Names step.
+        Should-BeFalse $script:SnipDisplayTopologyCache.NamesResolved
+        [void](Initialize-SnipCaptureWarmup -Step Names)
+        Should-BeTrue $script:SnipDisplayTopologyCache.NamesResolved
     }
 
     It 'resolves the Smart capture topology from the cache with one read' {
