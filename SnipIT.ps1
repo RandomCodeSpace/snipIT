@@ -23,6 +23,788 @@
 #>
 param([switch]$CoreOnly)
 
+#region Native code (C#) =======================================================
+# Every C# type SnipIT uses, compiled together into one assembly. Compiling C#
+# is the slowest single thing a launch does -- the first Add-Type in a process
+# also loads the Roslyn compiler -- so a normal launch does it at most once per
+# change: Import-SnipNativeAssembly writes the assembly to
+# %LOCALAPPDATA%\SnipIT\cache under a name derived from these sources and the
+# PowerShell and .NET versions, and every later launch only reads it back.
+# Each part keeps its own using directives; Get-SnipNativeSource hoists them
+# into one header. To add C#, put its here-string in this region and add its
+# variable to $script:SnipNativeSources at the end of the region.
+
+# Deliberately minimal: this type exists only so the awareness request in the
+# DPI region below can run before any real UI assembly is loaded.
+$script:SnipDpiBootstrapSource = @'
+using System;
+using System.Runtime.InteropServices;
+
+// Deliberately minimal: this type exists only so the awareness request can run
+// before any real UI assembly is loaded. Everything else lives in [Native].
+public static class SnipDpiBootstrap {
+    [DllImport("user32.dll")]
+    public static extern bool SetProcessDpiAwarenessContext(IntPtr value);
+    [DllImport("user32.dll")]
+    public static extern IntPtr GetThreadDpiAwarenessContext();
+    [DllImport("user32.dll")]
+    public static extern int GetAwarenessFromDpiAwarenessContext(IntPtr value);
+    [DllImport("shcore.dll")]
+    public static extern int GetProcessDpiAwareness(IntPtr process, out int awareness);
+    public static readonly IntPtr PerMonitorAwareV2 = new IntPtr(-4);
+}
+'@
+
+$script:SnipConsoleHiderSource = @'
+using System;
+using System.Runtime.InteropServices;
+public static class ConsoleHider {
+    [DllImport("kernel32.dll")] public static extern IntPtr GetConsoleWindow();
+    [DllImport("user32.dll")]   public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+}
+'@
+
+$script:SnipNativeMethodsSource = @'
+using System;
+using System.Runtime.InteropServices;
+using System.Drawing;
+
+public static class Native {
+    // DPI awareness
+    [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr value);
+    public static readonly IntPtr DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = new IntPtr(-4);
+
+    // Hotkey
+    [DllImport("user32.dll")] public static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
+    [DllImport("user32.dll")] public static extern bool UnregisterHotKey(IntPtr hWnd, int id);
+
+    // Window discovery
+    [StructLayout(LayoutKind.Sequential)]
+    public struct POINT { public int X; public int Y; }
+    [StructLayout(LayoutKind.Sequential)]
+    public struct RECT { public int Left, Top, Right, Bottom; }
+
+    [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(POINT p);
+    [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr hWnd, uint flags);
+    [DllImport("user32.dll")] public static extern IntPtr GetWindow(IntPtr hWnd, uint command);
+    [DllImport("user32.dll")] public static extern IntPtr MonitorFromPoint(POINT point, uint flags);
+    public const uint GA_ROOT = 2;
+    public const uint GW_HWNDNEXT = 2;
+    public const uint MONITOR_DEFAULTTONEAREST = 2;
+
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
+
+    // Visibility + show/hide for SnipIT-owned windows. We hide our chrome
+    // around CopyFromScreen so widget / preview UI doesn't get baked into
+    // captures, then SW_SHOWNA back without stealing focus.
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool SetWindowPos(IntPtr hWnd, IntPtr insertAfter,
+        int x, int y, int width, int height, uint flags);
+    public const int SW_HIDE   = 0;
+    public const int SW_SHOWNA = 8;   // show without activating (don't steal focus)
+    public static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
+    public const uint SWP_NOZORDER = 0x0004;
+    public const uint SWP_NOACTIVATE = 0x0010;
+    public const uint SWP_SHOWWINDOW = 0x0040;
+
+    [DllImport("shcore.dll")]
+    public static extern int GetDpiForMonitor(IntPtr monitor, int dpiType,
+        out uint dpiX, out uint dpiY);
+    public const int MDT_EFFECTIVE_DPI = 0;
+
+    // Monitor identity. EDD_GET_DEVICE_INTERFACE_NAME swaps DeviceID from a
+    // MONITOR\... key to the \\?\DISPLAY#... interface path, which is the form
+    // that lines up with WmiMonitorID's InstanceName.
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    public struct DISPLAY_DEVICE {
+        public int cb;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)]  public string DeviceName;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DeviceString;
+        public int StateFlags;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DeviceID;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DeviceKey;
+    }
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    public static extern bool EnumDisplayDevices(string device, uint deviceIndex,
+        ref DISPLAY_DEVICE displayDevice, uint flags);
+    public const uint EDD_GET_DEVICE_INTERFACE_NAME = 0x00000001;
+
+    // DWM extended frame bounds (no drop shadow)
+    [DllImport("dwmapi.dll")]
+    public static extern int DwmGetWindowAttribute(IntPtr hWnd, int attr, out RECT rect, int size);
+    public const int DWMWA_EXTENDED_FRAME_BOUNDS = 9;
+
+    // Window chrome the app does not draw: the caption bar, its text, the
+    // window border and the system backdrop behind them all. Win11 21H2+.
+    [DllImport("dwmapi.dll")]
+    public static extern int DwmSetWindowAttribute(IntPtr hWnd, int attr, ref int value, int size);
+    [DllImport("dwmapi.dll")]
+    public static extern int DwmGetWindowAttribute(IntPtr hWnd, int attr, out int value, int size);
+    public const int DWMWA_SYSTEMBACKDROP_TYPE = 38;
+    public const int DWMSBT_NONE = 1;           // no backdrop: the caption is opaque
+    public const int DWMWA_USE_IMMERSIVE_DARK_MODE = 20;
+    public const int DWMWA_BORDER_COLOR = 34;
+    public const int DWMWA_CAPTION_COLOR = 35;
+    public const int DWMWA_TEXT_COLOR = 36;
+
+    // Cursor pos in screen pixels
+    [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT p);
+
+    // GDI cleanup for handles returned by Bitmap.GetHbitmap()
+    [DllImport("gdi32.dll")] public static extern bool DeleteObject(IntPtr hObject);
+
+    // Shell change notification. Explorer caches the bitmap it drew for a
+    // shortcut and does not re-read the icon source just because that file's
+    // bytes changed under an unchanged path, so a regenerated SnipIT.ico stays
+    // invisible on the Desktop until the shell is told about it.
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    public static extern void SHChangeNotify(int wEventId, uint uFlags, IntPtr dwItem1, IntPtr dwItem2);
+    public const int SHCNE_UPDATEITEM = 0x00002000;
+    public const int SHCNE_ASSOCCHANGED = 0x08000000;
+    public const uint SHCNF_IDLIST = 0x0000;
+    public const uint SHCNF_PATHW = 0x0005;
+}
+'@
+
+# Active-window capture needs the window the user was on *before* SnipIT took
+# the foreground: clicking the widget's Window button activates the widget, and
+# the tray menu activates the shell and then SnipIT's own notify-icon window.
+# An out-of-context foreground WinEvent hook (delivered on this thread's message
+# loop) remembers the last top-level window owned by another process that is
+# not shell chrome. The crash dialog lives here too because it needs
+# MB_TOPMOST, which the managed MessageBox wrappers do not expose: without it
+# the report opens behind the topmost capture overlays.
+$script:SnipForegroundTrackerSource = @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+
+public static class SnipForegroundTracker {
+    private delegate void WinEventProc(IntPtr hook, uint eventType, IntPtr hwnd,
+        int idObject, int idChild, uint eventThread, uint eventTime);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr SetWinEventHook(uint eventMin, uint eventMax,
+        IntPtr module, WinEventProc callback, uint processId, uint threadId, uint flags);
+    [DllImport("user32.dll")] private static extern bool UnhookWinEvent(IntPtr hook);
+    [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] private static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
+    [DllImport("user32.dll")] private static extern bool IsWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hwnd);
+    [DllImport("user32.dll")] private static extern bool IsIconic(IntPtr hwnd);
+    [DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint processId);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetClassName(IntPtr hwnd, StringBuilder name, int capacity);
+
+    private const uint EVENT_SYSTEM_FOREGROUND = 0x0003;
+    private const uint WINEVENT_OUTOFCONTEXT = 0x0000;
+    private const uint WINEVENT_SKIPOWNPROCESS = 0x0002;
+    private const uint GA_ROOT = 2;
+    private static readonly uint SelfProcessId = (uint)Environment.ProcessId;
+    private static readonly string[] ShellClasses = new string[] {
+        "Shell_TrayWnd", "Shell_SecondaryTrayWnd", "NotifyIconOverflowWindow",
+        "TopLevelWindowForOverflowXamlIsland", "XamlExplorerHostIslandWindow",
+        "Windows.UI.Core.CoreWindow", "Progman", "WorkerW"
+    };
+
+    // Rooted for the hook's lifetime so the GC never collects the callback.
+    private static WinEventProc callback;
+    private static IntPtr hook = IntPtr.Zero;
+    private static IntPtr lastExternal = IntPtr.Zero;
+
+    public static bool IsRunning { get { return hook != IntPtr.Zero; } }
+
+    public static bool Start() {
+        if (hook != IntPtr.Zero) { return true; }
+        callback = OnForegroundChanged;
+        hook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND,
+            IntPtr.Zero, callback, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+        Record(GetForegroundWindow());
+        return hook != IntPtr.Zero;
+    }
+
+    public static void Stop() {
+        if (hook != IntPtr.Zero) {
+            UnhookWinEvent(hook);
+            hook = IntPtr.Zero;
+        }
+        callback = null;
+    }
+
+    private static void OnForegroundChanged(IntPtr hookHandle, uint eventType, IntPtr hwnd,
+        int idObject, int idChild, uint eventThread, uint eventTime) {
+        if (idObject != 0) { return; }
+        Record(hwnd);
+    }
+
+    public static bool IsOwnProcessWindow(IntPtr hwnd) {
+        if (hwnd == IntPtr.Zero) { return false; }
+        uint processId;
+        GetWindowThreadProcessId(hwnd, out processId);
+        return processId == SelfProcessId;
+    }
+
+    public static bool IsCandidate(IntPtr hwnd) {
+        if (hwnd == IntPtr.Zero || !IsWindow(hwnd)) { return false; }
+        if (IsOwnProcessWindow(hwnd)) { return false; }
+        StringBuilder name = new StringBuilder(256);
+        GetClassName(hwnd, name, name.Capacity);
+        return Array.IndexOf(ShellClasses, name.ToString()) < 0;
+    }
+
+    public static void Record(IntPtr hwnd) {
+        if (hwnd == IntPtr.Zero) { return; }
+        IntPtr root = GetAncestor(hwnd, GA_ROOT);
+        if (root == IntPtr.Zero) { root = hwnd; }
+        if (IsCandidate(root)) { lastExternal = root; }
+    }
+
+    public static IntPtr GetLastExternalWindow() {
+        IntPtr hwnd = lastExternal;
+        if (hwnd == IntPtr.Zero || !IsWindow(hwnd) || !IsWindowVisible(hwnd) ||
+            IsIconic(hwnd) || IsOwnProcessWindow(hwnd)) {
+            return IntPtr.Zero;
+        }
+        return hwnd;
+    }
+
+    public static void Reset() { lastExternal = IntPtr.Zero; }
+}
+
+public static class SnipTopmostMessage {
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int MessageBoxW(IntPtr owner, string text, string caption, uint type);
+    private const uint MB_OK = 0x0;
+    private const uint MB_ICONERROR = 0x10;
+    private const uint MB_SETFOREGROUND = 0x10000;
+    private const uint MB_TOPMOST = 0x40000;
+
+    public static int ShowError(string text, string caption) {
+        return MessageBoxW(IntPtr.Zero, text, caption,
+            MB_OK | MB_ICONERROR | MB_SETFOREGROUND | MB_TOPMOST);
+    }
+}
+'@
+
+# Blur and Pixelate rewrite every pixel under their region. A PowerShell loop
+# over a 600x400 selection is seconds of dead UI, so the two kernels live in
+# compiled code and operate on the raw BGRA buffer LockBits hands back.
+$script:SnipPixelKernelsSource = @'
+using System;
+
+public static class SnipPixels {
+    // Separable box blur. Two passes over a summed row/column window give an
+    // O(pixels) approximation of a gaussian that is visually indistinguishable
+    // from WPF's BlurEffect at the radii the editor offers.
+    public static void BoxBlur(byte[] buffer, int width, int height, int stride, int radius) {
+        if (buffer == null || width <= 0 || height <= 0 || radius <= 0) { return; }
+        byte[] scratch = new byte[buffer.Length];
+        Array.Copy(buffer, scratch, buffer.Length);
+        BlurHorizontal(scratch, buffer, width, height, stride, radius);
+        Array.Copy(buffer, scratch, buffer.Length);
+        BlurVertical(scratch, buffer, width, height, stride, radius);
+    }
+
+    private static void BlurHorizontal(byte[] source, byte[] target,
+        int width, int height, int stride, int radius) {
+        for (int y = 0; y < height; y++) {
+            int row = y * stride;
+            for (int x = 0; x < width; x++) {
+                int from = x - radius; if (from < 0) { from = 0; }
+                int to = x + radius; if (to > width - 1) { to = width - 1; }
+                int blue = 0, green = 0, red = 0, count = 0;
+                for (int sample = from; sample <= to; sample++) {
+                    int offset = row + (sample * 4);
+                    blue += source[offset];
+                    green += source[offset + 1];
+                    red += source[offset + 2];
+                    count++;
+                }
+                int write = row + (x * 4);
+                target[write] = (byte)(blue / count);
+                target[write + 1] = (byte)(green / count);
+                target[write + 2] = (byte)(red / count);
+            }
+        }
+    }
+
+    private static void BlurVertical(byte[] source, byte[] target,
+        int width, int height, int stride, int radius) {
+        for (int x = 0; x < width; x++) {
+            int column = x * 4;
+            for (int y = 0; y < height; y++) {
+                int from = y - radius; if (from < 0) { from = 0; }
+                int to = y + radius; if (to > height - 1) { to = height - 1; }
+                int blue = 0, green = 0, red = 0, count = 0;
+                for (int sample = from; sample <= to; sample++) {
+                    int offset = (sample * stride) + column;
+                    blue += source[offset];
+                    green += source[offset + 1];
+                    red += source[offset + 2];
+                    count++;
+                }
+                int write = (y * stride) + column;
+                target[write] = (byte)(blue / count);
+                target[write + 1] = (byte)(green / count);
+                target[write + 2] = (byte)(red / count);
+            }
+        }
+    }
+
+    // Mosaic: every block takes the mean colour of the source pixels it covers.
+    public static void Pixelate(byte[] buffer, int width, int height, int stride, int block) {
+        if (buffer == null || width <= 0 || height <= 0 || block <= 1) { return; }
+        for (int blockTop = 0; blockTop < height; blockTop += block) {
+            int blockBottom = blockTop + block; if (blockBottom > height) { blockBottom = height; }
+            for (int blockLeft = 0; blockLeft < width; blockLeft += block) {
+                int blockRight = blockLeft + block; if (blockRight > width) { blockRight = width; }
+                int blue = 0, green = 0, red = 0, count = 0;
+                for (int y = blockTop; y < blockBottom; y++) {
+                    int row = y * stride;
+                    for (int x = blockLeft; x < blockRight; x++) {
+                        int offset = row + (x * 4);
+                        blue += buffer[offset];
+                        green += buffer[offset + 1];
+                        red += buffer[offset + 2];
+                        count++;
+                    }
+                }
+                if (count == 0) { continue; }
+                byte averageBlue = (byte)((blue + (count / 2)) / count);
+                byte averageGreen = (byte)((green + (count / 2)) / count);
+                byte averageRed = (byte)((red + (count / 2)) / count);
+                for (int y = blockTop; y < blockBottom; y++) {
+                    int row = y * stride;
+                    for (int x = blockLeft; x < blockRight; x++) {
+                        int offset = row + (x * 4);
+                        buffer[offset] = averageBlue;
+                        buffer[offset + 1] = averageGreen;
+                        buffer[offset + 2] = averageRed;
+                    }
+                }
+            }
+        }
+    }
+}
+'@
+
+# The tray menu's colour table, renderer and line icons. Their base classes are
+# WinForms, which a PowerShell class could only name with the assembly loaded
+# at parse time.
+$script:SnipTrayPaintingSource = @'
+using System;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
+using System.Windows.Forms;
+
+public class SnipTrayColorTable : ProfessionalColorTable
+{
+    private readonly Color surface, hover, hoverBorder, edge, separator, check;
+
+    public SnipTrayColorTable(Color surface, Color hover, Color hoverBorder,
+        Color edge, Color separator, Color check)
+    {
+        this.surface = surface; this.hover = hover; this.hoverBorder = hoverBorder;
+        this.edge = edge; this.separator = separator; this.check = check;
+        UseSystemColors = false;
+    }
+
+    public override Color ToolStripDropDownBackground { get { return surface; } }
+    public override Color MenuBorder { get { return edge; } }
+    public override Color MenuItemBorder { get { return hoverBorder; } }
+    public override Color MenuItemSelected { get { return hover; } }
+    public override Color MenuItemSelectedGradientBegin { get { return hover; } }
+    public override Color MenuItemSelectedGradientEnd { get { return hover; } }
+    public override Color MenuItemPressedGradientBegin { get { return hover; } }
+    public override Color MenuItemPressedGradientMiddle { get { return hover; } }
+    public override Color MenuItemPressedGradientEnd { get { return hover; } }
+    public override Color ImageMarginGradientBegin { get { return surface; } }
+    public override Color ImageMarginGradientMiddle { get { return surface; } }
+    public override Color ImageMarginGradientEnd { get { return surface; } }
+    public override Color SeparatorDark { get { return separator; } }
+    public override Color SeparatorLight { get { return separator; } }
+    public override Color CheckBackground { get { return check; } }
+    public override Color CheckSelectedBackground { get { return check; } }
+    public override Color CheckPressedBackground { get { return check; } }
+    public override Color ToolStripBorder { get { return edge; } }
+}
+
+// The menu's own painting, on top of the stock professional renderer: a
+// rounded hover row, one hairline separator, the shortcut in tertiary ink, no
+// image-margin gutter line. On .NET 9 the stock renderer takes the dark system
+// highlight (a Windows-blue #2E3F56) for the hovered row whatever the colour
+// table says, so the row is drawn here from the table's own two colours.
+public class SnipTrayRenderer : ToolStripProfessionalRenderer
+{
+    private readonly Color iconInk, shortcutInk, accent;
+
+    public SnipTrayRenderer(ProfessionalColorTable table, Color iconInk,
+        Color shortcutInk, Color accent) : base(table)
+    {
+        this.iconInk = iconInk; this.shortcutInk = shortcutInk; this.accent = accent;
+    }
+
+    private static float ScaleOf(Graphics g) { return g.DpiX / 96f; }
+
+    private static GraphicsPath Round(Rectangle r, float radius)
+    {
+        float d = radius * 2f;
+        GraphicsPath path = new GraphicsPath();
+        path.AddArc(r.X, r.Y, d, d, 180, 90);
+        path.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+        path.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+        path.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+        path.CloseFigure();
+        return path;
+    }
+
+    // The surface is the margin: nothing of the classic gutter line.
+    protected override void OnRenderImageMargin(ToolStripRenderEventArgs e) { }
+
+    protected override void OnRenderMenuItemBackground(ToolStripItemRenderEventArgs e)
+    {
+        ToolStripItem item = e.Item;
+        if (!item.IsOnDropDown || !item.Enabled || !(item.Selected || item.Pressed))
+        {
+            base.OnRenderMenuItemBackground(e);
+            return;
+        }
+        float scale = ScaleOf(e.Graphics);
+        int inset = (int)Math.Round(2 * scale);
+        Rectangle row = new Rectangle(inset, 0, item.Width - 2 * inset - 1, item.Height - 1);
+        SmoothingMode previous = e.Graphics.SmoothingMode;
+        e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+        using (GraphicsPath path = Round(row, 5 * scale))
+        using (SolidBrush fill = new SolidBrush(ColorTable.MenuItemSelected))
+        using (Pen border = new Pen(ColorTable.MenuItemBorder))
+        {
+            e.Graphics.FillPath(fill, path);
+            e.Graphics.DrawPath(border, path);
+        }
+        e.Graphics.SmoothingMode = previous;
+    }
+
+    protected override void OnRenderSeparator(ToolStripSeparatorRenderEventArgs e)
+    {
+        if (!e.Item.IsOnDropDown) { base.OnRenderSeparator(e); return; }
+        float scale = ScaleOf(e.Graphics);
+        int inset = (int)Math.Round(8 * scale);
+        int y = e.Item.Height / 2;
+        using (Pen line = new Pen(ColorTable.SeparatorDark))
+            e.Graphics.DrawLine(line, inset, y, e.Item.Width - inset, y);
+    }
+
+    // A ticked item keeps its icon and gains a dim-cyan plate with a cyan edge.
+    protected override void OnRenderItemCheck(ToolStripItemImageRenderEventArgs e)
+    {
+        if (e.Item.Image == null) { base.OnRenderItemCheck(e); return; }
+        Rectangle plate = e.ImageRectangle;
+        plate.Inflate(2, 2);
+        SmoothingMode previous = e.Graphics.SmoothingMode;
+        e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+        using (GraphicsPath path = Round(plate, 4 * ScaleOf(e.Graphics)))
+        using (SolidBrush fill = new SolidBrush(ColorTable.CheckBackground))
+        using (Pen edge = new Pen(accent))
+        {
+            e.Graphics.FillPath(fill, path);
+            e.Graphics.DrawPath(edge, path);
+        }
+        e.Graphics.SmoothingMode = previous;
+    }
+
+    protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e)
+    {
+        ToolStripMenuItem item = e.Item as ToolStripMenuItem;
+        if (item != null && item.IsOnDropDown && item.Enabled &&
+            !string.IsNullOrEmpty(item.ShortcutKeyDisplayString) &&
+            e.Text == item.ShortcutKeyDisplayString)
+        {
+            e.TextColor = shortcutInk;
+        }
+        base.OnRenderItemText(e);
+    }
+
+    protected override void OnRenderArrow(ToolStripArrowRenderEventArgs e)
+    {
+        e.ArrowColor = iconInk;
+        base.OnRenderArrow(e);
+    }
+}
+
+// The menu's line icons: 16-unit grid, 1.5 stroke, round caps and joins, the
+// same drawing style as the editor's rail. Drawn at the menu's scale so they
+// stay crisp, never stretched from a smaller bitmap.
+public static class SnipTrayIcons
+{
+    private static GraphicsPath RoundRect(float x, float y, float w, float h, float r)
+    {
+        float d = r * 2f;
+        GraphicsPath p = new GraphicsPath();
+        p.AddArc(x, y, d, d, 180, 90);
+        p.AddArc(x + w - d, y, d, d, 270, 90);
+        p.AddArc(x + w - d, y + h - d, d, d, 0, 90);
+        p.AddArc(x, y + h - d, d, d, 90, 90);
+        p.CloseFigure();
+        return p;
+    }
+
+    public static Bitmap Draw(string name, int size, Color ink)
+    {
+        Bitmap bitmap = new Bitmap(size, size, PixelFormat.Format32bppArgb);
+        using (Graphics g = Graphics.FromImage(bitmap))
+        using (Pen pen = new Pen(ink, 1.5f))
+        using (SolidBrush dot = new SolidBrush(ink))
+        {
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+            g.ScaleTransform(size / 16f, size / 16f);
+            pen.StartCap = LineCap.Round; pen.EndCap = LineCap.Round;
+            pen.LineJoin = LineJoin.Round;
+            switch (name)
+            {
+                case "smart":
+                    g.DrawLines(pen, new PointF[] { new PointF(2.5f, 6f), new PointF(2.5f, 2.5f), new PointF(6f, 2.5f) });
+                    g.DrawLines(pen, new PointF[] { new PointF(10f, 2.5f), new PointF(13.5f, 2.5f), new PointF(13.5f, 6f) });
+                    g.DrawLines(pen, new PointF[] { new PointF(13.5f, 10f), new PointF(13.5f, 13.5f), new PointF(10f, 13.5f) });
+                    g.DrawLines(pen, new PointF[] { new PointF(6f, 13.5f), new PointF(2.5f, 13.5f), new PointF(2.5f, 10f) });
+                    g.FillEllipse(dot, 6.6f, 6.6f, 2.8f, 2.8f);
+                    break;
+                case "full":
+                case "display":
+                    using (GraphicsPath screen = RoundRect(1.75f, 2.5f, 12.5f, 8.75f, 1.5f)) g.DrawPath(pen, screen);
+                    g.DrawLine(pen, 8f, 11.25f, 8f, 13.5f);
+                    g.DrawLine(pen, 5f, 13.5f, 11f, 13.5f);
+                    if (name == "display") g.DrawLine(pen, 8f, 2.5f, 8f, 11.25f);
+                    break;
+                case "window":
+                    using (GraphicsPath frame = RoundRect(2f, 2.75f, 12f, 10.5f, 1.5f)) g.DrawPath(pen, frame);
+                    g.DrawLine(pen, 2f, 6.25f, 14f, 6.25f);
+                    break;
+                case "delay":
+                    g.DrawEllipse(pen, 2f, 2f, 12f, 12f);
+                    g.DrawLines(pen, new PointF[] { new PointF(8f, 4.75f), new PointF(8f, 8f), new PointF(10.25f, 9.5f) });
+                    break;
+                case "settings":
+                    PointF[] gear = new PointF[32];
+                    for (int i = 0; i < 8; i++)
+                    {
+                        double centre = i * Math.PI / 4.0;
+                        double[] offset = { -0.30, -0.17, 0.17, 0.30 };
+                        float[] radius = { 5.0f, 7.0f, 7.0f, 5.0f };
+                        for (int k = 0; k < 4; k++)
+                            gear[i * 4 + k] = new PointF(
+                                8f + radius[k] * (float)Math.Cos(centre + offset[k]),
+                                8f + radius[k] * (float)Math.Sin(centre + offset[k]));
+                    }
+                    g.DrawPolygon(pen, gear);
+                    g.DrawEllipse(pen, 6.25f, 6.25f, 3.5f, 3.5f);
+                    break;
+                case "widget":
+                    using (GraphicsPath bar = RoundRect(2f, 2.5f, 12f, 4.5f, 1.25f)) g.DrawPath(pen, bar);
+                    g.DrawLines(pen, new PointF[] { new PointF(5.5f, 10f), new PointF(8f, 12.5f), new PointF(10.5f, 10f) });
+                    break;
+                case "folder":
+                    g.DrawPolygon(pen, new PointF[] {
+                        new PointF(2f, 3.5f), new PointF(6f, 3.5f), new PointF(7.5f, 5.25f),
+                        new PointF(14f, 5.25f), new PointF(14f, 12.5f), new PointF(2f, 12.5f) });
+                    break;
+                case "about":
+                    g.DrawEllipse(pen, 2f, 2f, 12f, 12f);
+                    g.DrawLine(pen, 8f, 7.25f, 8f, 11f);
+                    g.FillEllipse(dot, 7.1f, 4.4f, 1.8f, 1.8f);
+                    break;
+                case "uninstall":
+                    g.DrawLine(pen, 2.5f, 4.5f, 13.5f, 4.5f);
+                    g.DrawLines(pen, new PointF[] { new PointF(6f, 4.5f), new PointF(6f, 2.5f), new PointF(10f, 2.5f), new PointF(10f, 4.5f) });
+                    g.DrawLines(pen, new PointF[] { new PointF(4f, 6.5f), new PointF(4.6f, 13.5f), new PointF(11.4f, 13.5f), new PointF(12f, 6.5f) });
+                    break;
+                case "exit":
+                    g.DrawLine(pen, 4f, 4f, 12f, 12f);
+                    g.DrawLine(pen, 12f, 4f, 4f, 12f);
+                    break;
+                default:
+                    bitmap.Dispose();
+                    return null;
+            }
+        }
+        return bitmap;
+    }
+}
+'@
+
+$script:SnipHotkeyWindowSource = @'
+using System;
+using System.Windows.Forms;
+public class HotkeyWindow : NativeWindow {
+    public Action<int> Callback;
+    private Control sync;
+    public HotkeyWindow(Form host) {
+        sync = host;
+        AssignHandle(host.Handle);
+    }
+    protected override void WndProc(ref Message m) {
+        if (m.Msg == 0x0312 && Callback != null && sync != null && sync.IsHandleCreated) {
+            int id = (int)m.WParam;
+            Action<int> cb = Callback;
+            sync.BeginInvoke(new Action(delegate { cb(id); }));
+        }
+        base.WndProc(ref m);
+    }
+}
+'@
+
+$script:SnipNativeSources = @(
+    $script:SnipDpiBootstrapSource
+    $script:SnipConsoleHiderSource
+    $script:SnipNativeMethodsSource
+    $script:SnipForegroundTrackerSource
+    $script:SnipPixelKernelsSource
+    $script:SnipTrayPaintingSource
+    $script:SnipHotkeyWindowSource
+)
+
+# 'Cached', 'Built', 'InMemory', 'Present' or 'Failed': how this launch got its
+# native types. The two errors say why the cache or the compile was passed over.
+$script:SnipNativeLoadResult = $null
+$script:SnipNativeCacheError = $null
+$script:SnipNativeCompileError = $null
+
+# One compilation unit from the parts: every leading using directive is lifted
+# into a single header (ordinal order, no duplicates), the bodies follow in order.
+function Get-SnipNativeSource {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([string[]]$Parts = $script:SnipNativeSources)
+
+    $usings = [System.Collections.Generic.SortedSet[string]]::new([StringComparer]::Ordinal)
+    # Blank lines and line comments ahead of the first type are skipped too.
+    $header = [regex]'\A(?:[ \t]*(?:using[ \t]+[\w.]+[ \t]*;|//[^\n]*)?[ \t]*\r?\n)*'
+    $bodies = foreach ($part in $Parts) {
+        $lead = $header.Match([string]$part).Value
+        foreach ($directive in [regex]::Matches($lead, 'using[ \t]+[\w.]+[ \t]*;')) {
+            [void]$usings.Add($directive.Value)
+        }
+        ([string]$part).Substring($lead.Length)
+    }
+    (@($usings) + @('') + @($bodies)) -join "`n"
+}
+
+# Names the cached assembly. Any change to the C#, to PowerShell or to the .NET
+# runtime yields a new name, so a stale build is never loaded.
+function Get-SnipNativeCacheKey {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([Parameter(Mandatory)] [AllowEmptyString()] [string]$Source)
+
+    $material = "$Source`n$($PSVersionTable.PSVersion)`n$([Environment]::Version)"
+    $hash = [System.Security.Cryptography.SHA256]::HashData([System.Text.Encoding]::UTF8.GetBytes($material))
+    [Convert]::ToHexString($hash).Substring(0, 16)
+}
+
+function Get-SnipNativeCacheDirectory {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([string]$LocalAppData = $env:LOCALAPPDATA)
+
+    if ([string]::IsNullOrWhiteSpace($LocalAppData)) {
+        $LocalAppData = [Environment]::GetFolderPath('LocalApplicationData')
+    }
+    [System.IO.Path]::Combine($LocalAppData, 'SnipIT', 'cache')
+}
+
+# The compiler's references, as file paths under $PSHOME. Never resolve them as
+# [SomeType].Assembly.Location: naming a WinForms type loads WinForms, and this
+# runs before the DPI awareness request, which must come before any UI assembly.
+function Get-SnipNativeReferencePath {
+    [CmdletBinding()]
+    [OutputType([string[]])]
+    param()
+
+    foreach ($name in 'System.Windows.Forms', 'System.Windows.Forms.Primitives',
+        'System.ComponentModel.Primitives', 'System.Drawing.Common',
+        'System.Drawing.Primitives', 'System.Private.Windows.GdiPlus',
+        'System.Private.Windows.Core') {
+        $path = Join-Path $PSHOME "$name.dll"
+        if ([System.IO.File]::Exists($path)) { $path }
+    }
+}
+
+# Loads the native types: from the cached assembly when -CacheDirectory is
+# given, building it first on a miss, and compiled in memory otherwise or when
+# anything about the cache fails (a blocked write, an antivirus quarantine, a
+# policy that refuses the load). The cache can only ever cost a fallback; it
+# never fails a launch. Returns how the types got here (see above).
+function Import-SnipNativeAssembly {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([string]$CacheDirectory)
+
+    if ($null -ne ('SnipDpiBootstrap' -as [type])) { return 'Present' }
+
+    if (-not [string]::IsNullOrWhiteSpace($CacheDirectory)) {
+        $assemblyPath = $null
+        try {
+            # Keyed on the raw parts: merging them costs more than hashing them.
+            $key = Get-SnipNativeCacheKey -Source ($script:SnipNativeSources -join "`n")
+            $assemblyPath = [System.IO.Path]::Combine($CacheDirectory, "SnipIT.Native.$key.dll")
+            $result = 'Cached'
+            if (-not [System.IO.File]::Exists($assemblyPath)) {
+                # Building to a file is refused once any of these types already
+                # exists in the process, so on a miss it has to come first.
+                $result = 'Built'
+                [void][System.IO.Directory]::CreateDirectory($CacheDirectory)
+                # Written under a temporary name and renamed, so a launch that dies
+                # mid-write never leaves a truncated assembly under the real name.
+                $temporaryPath = '{0}.{1}.tmp' -f $assemblyPath, $PID
+                try {
+                    Add-Type -TypeDefinition (Get-SnipNativeSource) -ReferencedAssemblies @(Get-SnipNativeReferencePath) `
+                        -OutputAssembly $temporaryPath -OutputType Library -ErrorAction Stop
+                    try { [System.IO.File]::Move($temporaryPath, $assemblyPath) }
+                    catch { if (-not [System.IO.File]::Exists($assemblyPath)) { throw } }
+                } finally {
+                    if ([System.IO.File]::Exists($temporaryPath)) {
+                        try { [System.IO.File]::Delete($temporaryPath) } catch {}
+                    }
+                }
+                # Builds for older sources or runtimes are dead weight now.
+                foreach ($file in [System.IO.Directory]::GetFiles($CacheDirectory, 'SnipIT.Native.*')) {
+                    if ($file -ne $assemblyPath) { try { [System.IO.File]::Delete($file) } catch {} }
+                }
+            }
+            # Loaded from bytes, not from the path, so the file is never locked:
+            # Uninstall and the sweep above can delete it while SnipIT runs.
+            $bytes = [System.IO.File]::ReadAllBytes($assemblyPath)
+            [void][System.Runtime.Loader.AssemblyLoadContext]::Default.LoadFromStream(
+                [System.IO.MemoryStream]::new($bytes))
+            if ($null -ne ('SnipDpiBootstrap' -as [type])) { return $result }
+            throw "The cached assembly '$assemblyPath' does not define SnipIT's types."
+        } catch {
+            $script:SnipNativeCacheError = $_.Exception.Message
+            # A cached file that would not load is dropped so the next launch
+            # rebuilds it instead of failing over to the slow path every time.
+            if ($null -ne $assemblyPath -and $null -eq ('SnipDpiBootstrap' -as [type]) -and
+                [System.IO.File]::Exists($assemblyPath)) {
+                try { [System.IO.File]::Delete($assemblyPath) } catch {}
+            }
+        }
+    }
+
+    try {
+        Add-Type -TypeDefinition (Get-SnipNativeSource) -ReferencedAssemblies @(Get-SnipNativeReferencePath) `
+            -ErrorAction Stop
+        'InMemory'
+    } catch {
+        $script:SnipNativeCompileError = $_.Exception.Message
+        'Failed'
+    }
+}
+#endregion
+
 #region DPI awareness (must run before any UI assembly loads) ================
 # Windows latches the process DPI awareness mode the first time anything in the
 # process asks the display subsystem a question, and every UI framework does
@@ -108,25 +890,9 @@ function Resolve-SnipMonitorDpi {
 # mutate the host process that is running the suite.
 if (-not $CoreOnly -and -not $env:SNIPIT_TEST_MODE -and $IsWindows) {
     try {
-        if (-not ('SnipDpiBootstrap' -as [type])) {
-            Add-Type -TypeDefinition @'
-using System;
-using System.Runtime.InteropServices;
-
-// Deliberately minimal: this type exists only so the awareness request can run
-// before any real UI assembly is loaded. Everything else lives in [Native].
-public static class SnipDpiBootstrap {
-    [DllImport("user32.dll")]
-    public static extern bool SetProcessDpiAwarenessContext(IntPtr value);
-    [DllImport("user32.dll")]
-    public static extern IntPtr GetThreadDpiAwarenessContext();
-    [DllImport("user32.dll")]
-    public static extern int GetAwarenessFromDpiAwarenessContext(IntPtr value);
-    [DllImport("shcore.dll")]
-    public static extern int GetProcessDpiAwareness(IntPtr process, out int awareness);
-    public static readonly IntPtr PerMonitorAwareV2 = new IntPtr(-4);
-}
-'@
+        if ($null -eq ('SnipDpiBootstrap' -as [type])) {
+            $script:SnipNativeLoadResult = Import-SnipNativeAssembly `
+                -CacheDirectory (Get-SnipNativeCacheDirectory)
         }
         $script:SnipDpiAwarenessGranted = [bool][SnipDpiBootstrap]::SetProcessDpiAwarenessContext(
             [SnipDpiBootstrap]::PerMonitorAwareV2)
@@ -5768,15 +6534,16 @@ if ([System.Threading.Thread]::CurrentThread.GetApartmentState() -ne 'STA') {
     return
 }
 
-if (-not ('ConsoleHider' -as [type])) {
-    Add-Type -TypeDefinition @'
-using System;
-using System.Runtime.InteropServices;
-public static class ConsoleHider {
-    [DllImport("kernel32.dll")] public static extern IntPtr GetConsoleWindow();
-    [DllImport("user32.dll")]   public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+# A normal launch loaded the native types at the top of the file. Test mode
+# skips that (it must not write to the real cache), so it compiles them here.
+if ($null -eq ('ConsoleHider' -as [type])) {
+    $script:SnipNativeLoadResult = Import-SnipNativeAssembly
 }
-'@
+if ($script:SnipNativeLoadResult -eq 'Failed') {
+    throw "SnipIT could not compile its native helpers: $script:SnipNativeCompileError"
+}
+if ($script:SnipNativeCacheError) {
+    Write-SnipDiag -Message "Native assembly cache unavailable, compiled in memory instead: $script:SnipNativeCacheError"
 }
 
 $h = [ConsoleHider]::GetConsoleWindow()
@@ -7543,346 +8310,6 @@ function Save-CaptureToFile {
 }
 
 $script:SnipNativeInitializer = {
-
-$pinvoke = @'
-using System;
-using System.Runtime.InteropServices;
-using System.Drawing;
-
-public static class Native {
-    // DPI awareness
-    [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr value);
-    public static readonly IntPtr DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = new IntPtr(-4);
-
-    // Hotkey
-    [DllImport("user32.dll")] public static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
-    [DllImport("user32.dll")] public static extern bool UnregisterHotKey(IntPtr hWnd, int id);
-
-    // Window discovery
-    [StructLayout(LayoutKind.Sequential)]
-    public struct POINT { public int X; public int Y; }
-    [StructLayout(LayoutKind.Sequential)]
-    public struct RECT { public int Left, Top, Right, Bottom; }
-
-    [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(POINT p);
-    [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr hWnd, uint flags);
-    [DllImport("user32.dll")] public static extern IntPtr GetWindow(IntPtr hWnd, uint command);
-    [DllImport("user32.dll")] public static extern IntPtr MonitorFromPoint(POINT point, uint flags);
-    public const uint GA_ROOT = 2;
-    public const uint GW_HWNDNEXT = 2;
-    public const uint MONITOR_DEFAULTTONEAREST = 2;
-
-    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
-    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
-
-    // Visibility + show/hide for SnipIT-owned windows. We hide our chrome
-    // around CopyFromScreen so widget / preview UI doesn't get baked into
-    // captures, then SW_SHOWNA back without stealing focus.
-    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
-    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
-    [DllImport("user32.dll", SetLastError = true)]
-    public static extern bool SetWindowPos(IntPtr hWnd, IntPtr insertAfter,
-        int x, int y, int width, int height, uint flags);
-    public const int SW_HIDE   = 0;
-    public const int SW_SHOWNA = 8;   // show without activating (don't steal focus)
-    public static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
-    public const uint SWP_NOZORDER = 0x0004;
-    public const uint SWP_NOACTIVATE = 0x0010;
-    public const uint SWP_SHOWWINDOW = 0x0040;
-
-    [DllImport("shcore.dll")]
-    public static extern int GetDpiForMonitor(IntPtr monitor, int dpiType,
-        out uint dpiX, out uint dpiY);
-    public const int MDT_EFFECTIVE_DPI = 0;
-
-    // Monitor identity. EDD_GET_DEVICE_INTERFACE_NAME swaps DeviceID from a
-    // MONITOR\... key to the \\?\DISPLAY#... interface path, which is the form
-    // that lines up with WmiMonitorID's InstanceName.
-    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-    public struct DISPLAY_DEVICE {
-        public int cb;
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)]  public string DeviceName;
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DeviceString;
-        public int StateFlags;
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DeviceID;
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DeviceKey;
-    }
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-    public static extern bool EnumDisplayDevices(string device, uint deviceIndex,
-        ref DISPLAY_DEVICE displayDevice, uint flags);
-    public const uint EDD_GET_DEVICE_INTERFACE_NAME = 0x00000001;
-
-    // DWM extended frame bounds (no drop shadow)
-    [DllImport("dwmapi.dll")]
-    public static extern int DwmGetWindowAttribute(IntPtr hWnd, int attr, out RECT rect, int size);
-    public const int DWMWA_EXTENDED_FRAME_BOUNDS = 9;
-
-    // Window chrome the app does not draw: the caption bar, its text, the
-    // window border and the system backdrop behind them all. Win11 21H2+.
-    [DllImport("dwmapi.dll")]
-    public static extern int DwmSetWindowAttribute(IntPtr hWnd, int attr, ref int value, int size);
-    [DllImport("dwmapi.dll")]
-    public static extern int DwmGetWindowAttribute(IntPtr hWnd, int attr, out int value, int size);
-    public const int DWMWA_SYSTEMBACKDROP_TYPE = 38;
-    public const int DWMSBT_NONE = 1;           // no backdrop: the caption is opaque
-    public const int DWMWA_USE_IMMERSIVE_DARK_MODE = 20;
-    public const int DWMWA_BORDER_COLOR = 34;
-    public const int DWMWA_CAPTION_COLOR = 35;
-    public const int DWMWA_TEXT_COLOR = 36;
-
-    // Cursor pos in screen pixels
-    [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT p);
-
-    // GDI cleanup for handles returned by Bitmap.GetHbitmap()
-    [DllImport("gdi32.dll")] public static extern bool DeleteObject(IntPtr hObject);
-
-    // Shell change notification. Explorer caches the bitmap it drew for a
-    // shortcut and does not re-read the icon source just because that file's
-    // bytes changed under an unchanged path, so a regenerated SnipIT.ico stays
-    // invisible on the Desktop until the shell is told about it.
-    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
-    public static extern void SHChangeNotify(int wEventId, uint uFlags, IntPtr dwItem1, IntPtr dwItem2);
-    public const int SHCNE_UPDATEITEM = 0x00002000;
-    public const int SHCNE_ASSOCCHANGED = 0x08000000;
-    public const uint SHCNF_IDLIST = 0x0000;
-    public const uint SHCNF_PATHW = 0x0005;
-}
-'@
-
-if (-not ('Native' -as [type])) {
-    Add-Type -TypeDefinition $pinvoke -ReferencedAssemblies ([System.Drawing.Bitmap].Assembly.Location)
-}
-
-# Active-window capture needs the window the user was on *before* SnipIT took
-# the foreground: clicking the widget's Window button activates the widget, and
-# the tray menu activates the shell and then SnipIT's own notify-icon window.
-# An out-of-context foreground WinEvent hook (delivered on this thread's message
-# loop) remembers the last top-level window owned by another process that is
-# not shell chrome. The crash dialog lives here too because it needs
-# MB_TOPMOST, which the managed MessageBox wrappers do not expose: without it
-# the report opens behind the topmost capture overlays.
-$foregroundTracker = @'
-using System;
-using System.Runtime.InteropServices;
-using System.Text;
-
-public static class SnipForegroundTracker {
-    private delegate void WinEventProc(IntPtr hook, uint eventType, IntPtr hwnd,
-        int idObject, int idChild, uint eventThread, uint eventTime);
-
-    [DllImport("user32.dll")]
-    private static extern IntPtr SetWinEventHook(uint eventMin, uint eventMax,
-        IntPtr module, WinEventProc callback, uint processId, uint threadId, uint flags);
-    [DllImport("user32.dll")] private static extern bool UnhookWinEvent(IntPtr hook);
-    [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
-    [DllImport("user32.dll")] private static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
-    [DllImport("user32.dll")] private static extern bool IsWindow(IntPtr hwnd);
-    [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hwnd);
-    [DllImport("user32.dll")] private static extern bool IsIconic(IntPtr hwnd);
-    [DllImport("user32.dll")]
-    private static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint processId);
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-    private static extern int GetClassName(IntPtr hwnd, StringBuilder name, int capacity);
-
-    private const uint EVENT_SYSTEM_FOREGROUND = 0x0003;
-    private const uint WINEVENT_OUTOFCONTEXT = 0x0000;
-    private const uint WINEVENT_SKIPOWNPROCESS = 0x0002;
-    private const uint GA_ROOT = 2;
-    private static readonly uint SelfProcessId = (uint)Environment.ProcessId;
-    private static readonly string[] ShellClasses = new string[] {
-        "Shell_TrayWnd", "Shell_SecondaryTrayWnd", "NotifyIconOverflowWindow",
-        "TopLevelWindowForOverflowXamlIsland", "XamlExplorerHostIslandWindow",
-        "Windows.UI.Core.CoreWindow", "Progman", "WorkerW"
-    };
-
-    // Rooted for the hook's lifetime so the GC never collects the callback.
-    private static WinEventProc callback;
-    private static IntPtr hook = IntPtr.Zero;
-    private static IntPtr lastExternal = IntPtr.Zero;
-
-    public static bool IsRunning { get { return hook != IntPtr.Zero; } }
-
-    public static bool Start() {
-        if (hook != IntPtr.Zero) { return true; }
-        callback = OnForegroundChanged;
-        hook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND,
-            IntPtr.Zero, callback, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
-        Record(GetForegroundWindow());
-        return hook != IntPtr.Zero;
-    }
-
-    public static void Stop() {
-        if (hook != IntPtr.Zero) {
-            UnhookWinEvent(hook);
-            hook = IntPtr.Zero;
-        }
-        callback = null;
-    }
-
-    private static void OnForegroundChanged(IntPtr hookHandle, uint eventType, IntPtr hwnd,
-        int idObject, int idChild, uint eventThread, uint eventTime) {
-        if (idObject != 0) { return; }
-        Record(hwnd);
-    }
-
-    public static bool IsOwnProcessWindow(IntPtr hwnd) {
-        if (hwnd == IntPtr.Zero) { return false; }
-        uint processId;
-        GetWindowThreadProcessId(hwnd, out processId);
-        return processId == SelfProcessId;
-    }
-
-    public static bool IsCandidate(IntPtr hwnd) {
-        if (hwnd == IntPtr.Zero || !IsWindow(hwnd)) { return false; }
-        if (IsOwnProcessWindow(hwnd)) { return false; }
-        StringBuilder name = new StringBuilder(256);
-        GetClassName(hwnd, name, name.Capacity);
-        return Array.IndexOf(ShellClasses, name.ToString()) < 0;
-    }
-
-    public static void Record(IntPtr hwnd) {
-        if (hwnd == IntPtr.Zero) { return; }
-        IntPtr root = GetAncestor(hwnd, GA_ROOT);
-        if (root == IntPtr.Zero) { root = hwnd; }
-        if (IsCandidate(root)) { lastExternal = root; }
-    }
-
-    public static IntPtr GetLastExternalWindow() {
-        IntPtr hwnd = lastExternal;
-        if (hwnd == IntPtr.Zero || !IsWindow(hwnd) || !IsWindowVisible(hwnd) ||
-            IsIconic(hwnd) || IsOwnProcessWindow(hwnd)) {
-            return IntPtr.Zero;
-        }
-        return hwnd;
-    }
-
-    public static void Reset() { lastExternal = IntPtr.Zero; }
-}
-
-public static class SnipTopmostMessage {
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-    private static extern int MessageBoxW(IntPtr owner, string text, string caption, uint type);
-    private const uint MB_OK = 0x0;
-    private const uint MB_ICONERROR = 0x10;
-    private const uint MB_SETFOREGROUND = 0x10000;
-    private const uint MB_TOPMOST = 0x40000;
-
-    public static int ShowError(string text, string caption) {
-        return MessageBoxW(IntPtr.Zero, text, caption,
-            MB_OK | MB_ICONERROR | MB_SETFOREGROUND | MB_TOPMOST);
-    }
-}
-'@
-
-if (-not ('SnipForegroundTracker' -as [type])) {
-    Add-Type -TypeDefinition $foregroundTracker
-}
-
-# Blur and Pixelate rewrite every pixel under their region. A PowerShell loop
-# over a 600x400 selection is seconds of dead UI, so the two kernels live in
-# compiled code and operate on the raw BGRA buffer LockBits hands back.
-$pixelKernels = @'
-using System;
-
-public static class SnipPixels {
-    // Separable box blur. Two passes over a summed row/column window give an
-    // O(pixels) approximation of a gaussian that is visually indistinguishable
-    // from WPF's BlurEffect at the radii the editor offers.
-    public static void BoxBlur(byte[] buffer, int width, int height, int stride, int radius) {
-        if (buffer == null || width <= 0 || height <= 0 || radius <= 0) { return; }
-        byte[] scratch = new byte[buffer.Length];
-        Array.Copy(buffer, scratch, buffer.Length);
-        BlurHorizontal(scratch, buffer, width, height, stride, radius);
-        Array.Copy(buffer, scratch, buffer.Length);
-        BlurVertical(scratch, buffer, width, height, stride, radius);
-    }
-
-    private static void BlurHorizontal(byte[] source, byte[] target,
-        int width, int height, int stride, int radius) {
-        for (int y = 0; y < height; y++) {
-            int row = y * stride;
-            for (int x = 0; x < width; x++) {
-                int from = x - radius; if (from < 0) { from = 0; }
-                int to = x + radius; if (to > width - 1) { to = width - 1; }
-                int blue = 0, green = 0, red = 0, count = 0;
-                for (int sample = from; sample <= to; sample++) {
-                    int offset = row + (sample * 4);
-                    blue += source[offset];
-                    green += source[offset + 1];
-                    red += source[offset + 2];
-                    count++;
-                }
-                int write = row + (x * 4);
-                target[write] = (byte)(blue / count);
-                target[write + 1] = (byte)(green / count);
-                target[write + 2] = (byte)(red / count);
-            }
-        }
-    }
-
-    private static void BlurVertical(byte[] source, byte[] target,
-        int width, int height, int stride, int radius) {
-        for (int x = 0; x < width; x++) {
-            int column = x * 4;
-            for (int y = 0; y < height; y++) {
-                int from = y - radius; if (from < 0) { from = 0; }
-                int to = y + radius; if (to > height - 1) { to = height - 1; }
-                int blue = 0, green = 0, red = 0, count = 0;
-                for (int sample = from; sample <= to; sample++) {
-                    int offset = (sample * stride) + column;
-                    blue += source[offset];
-                    green += source[offset + 1];
-                    red += source[offset + 2];
-                    count++;
-                }
-                int write = (y * stride) + column;
-                target[write] = (byte)(blue / count);
-                target[write + 1] = (byte)(green / count);
-                target[write + 2] = (byte)(red / count);
-            }
-        }
-    }
-
-    // Mosaic: every block takes the mean colour of the source pixels it covers.
-    public static void Pixelate(byte[] buffer, int width, int height, int stride, int block) {
-        if (buffer == null || width <= 0 || height <= 0 || block <= 1) { return; }
-        for (int blockTop = 0; blockTop < height; blockTop += block) {
-            int blockBottom = blockTop + block; if (blockBottom > height) { blockBottom = height; }
-            for (int blockLeft = 0; blockLeft < width; blockLeft += block) {
-                int blockRight = blockLeft + block; if (blockRight > width) { blockRight = width; }
-                int blue = 0, green = 0, red = 0, count = 0;
-                for (int y = blockTop; y < blockBottom; y++) {
-                    int row = y * stride;
-                    for (int x = blockLeft; x < blockRight; x++) {
-                        int offset = row + (x * 4);
-                        blue += buffer[offset];
-                        green += buffer[offset + 1];
-                        red += buffer[offset + 2];
-                        count++;
-                    }
-                }
-                if (count == 0) { continue; }
-                byte averageBlue = (byte)((blue + (count / 2)) / count);
-                byte averageGreen = (byte)((green + (count / 2)) / count);
-                byte averageRed = (byte)((red + (count / 2)) / count);
-                for (int y = blockTop; y < blockBottom; y++) {
-                    int row = y * stride;
-                    for (int x = blockLeft; x < blockRight; x++) {
-                        int offset = row + (x * 4);
-                        buffer[offset] = averageBlue;
-                        buffer[offset + 1] = averageGreen;
-                        buffer[offset + 2] = averageRed;
-                    }
-                }
-            }
-        }
-    }
-}
-'@
-
-if (-not ('SnipPixels' -as [type])) {
-    Add-Type -TypeDefinition $pixelKernels
-}
 
 # Harmless second attempt. The request that matters is the one at the very top
 # of this file, before any UI assembly is loaded; by the time we get here the
@@ -16486,271 +16913,10 @@ function New-SnipDisplayMenuItem {
 }
 
 # A ProfessionalColorTable that answers every menu colour from the palette
-# above. The base class is WinForms, so it is compiled on first use rather than
-# declared as a PowerShell class, which would need the assembly at parse time.
+# above. The C# lives in the Native code region (SnipTrayPaintingSource).
 function New-SnipTrayColorTable {
     [CmdletBinding()]
     param($Palette = (Get-SnipTrayMenuPalette))
-
-    if ($null -eq ('SnipTrayColorTable' -as [type])) {
-        $source = @'
-using System;
-using System.Drawing;
-using System.Drawing.Drawing2D;
-using System.Drawing.Imaging;
-using System.Windows.Forms;
-
-public class SnipTrayColorTable : ProfessionalColorTable
-{
-    private readonly Color surface, hover, hoverBorder, edge, separator, check;
-
-    public SnipTrayColorTable(Color surface, Color hover, Color hoverBorder,
-        Color edge, Color separator, Color check)
-    {
-        this.surface = surface; this.hover = hover; this.hoverBorder = hoverBorder;
-        this.edge = edge; this.separator = separator; this.check = check;
-        UseSystemColors = false;
-    }
-
-    public override Color ToolStripDropDownBackground { get { return surface; } }
-    public override Color MenuBorder { get { return edge; } }
-    public override Color MenuItemBorder { get { return hoverBorder; } }
-    public override Color MenuItemSelected { get { return hover; } }
-    public override Color MenuItemSelectedGradientBegin { get { return hover; } }
-    public override Color MenuItemSelectedGradientEnd { get { return hover; } }
-    public override Color MenuItemPressedGradientBegin { get { return hover; } }
-    public override Color MenuItemPressedGradientMiddle { get { return hover; } }
-    public override Color MenuItemPressedGradientEnd { get { return hover; } }
-    public override Color ImageMarginGradientBegin { get { return surface; } }
-    public override Color ImageMarginGradientMiddle { get { return surface; } }
-    public override Color ImageMarginGradientEnd { get { return surface; } }
-    public override Color SeparatorDark { get { return separator; } }
-    public override Color SeparatorLight { get { return separator; } }
-    public override Color CheckBackground { get { return check; } }
-    public override Color CheckSelectedBackground { get { return check; } }
-    public override Color CheckPressedBackground { get { return check; } }
-    public override Color ToolStripBorder { get { return edge; } }
-}
-
-// The menu's own painting, on top of the stock professional renderer: a
-// rounded hover row, one hairline separator, the shortcut in tertiary ink, no
-// image-margin gutter line. On .NET 9 the stock renderer takes the dark system
-// highlight (a Windows-blue #2E3F56) for the hovered row whatever the colour
-// table says, so the row is drawn here from the table's own two colours.
-public class SnipTrayRenderer : ToolStripProfessionalRenderer
-{
-    private readonly Color iconInk, shortcutInk, accent;
-
-    public SnipTrayRenderer(ProfessionalColorTable table, Color iconInk,
-        Color shortcutInk, Color accent) : base(table)
-    {
-        this.iconInk = iconInk; this.shortcutInk = shortcutInk; this.accent = accent;
-    }
-
-    private static float ScaleOf(Graphics g) { return g.DpiX / 96f; }
-
-    private static GraphicsPath Round(Rectangle r, float radius)
-    {
-        float d = radius * 2f;
-        GraphicsPath path = new GraphicsPath();
-        path.AddArc(r.X, r.Y, d, d, 180, 90);
-        path.AddArc(r.Right - d, r.Y, d, d, 270, 90);
-        path.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
-        path.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
-        path.CloseFigure();
-        return path;
-    }
-
-    // The surface is the margin: nothing of the classic gutter line.
-    protected override void OnRenderImageMargin(ToolStripRenderEventArgs e) { }
-
-    protected override void OnRenderMenuItemBackground(ToolStripItemRenderEventArgs e)
-    {
-        ToolStripItem item = e.Item;
-        if (!item.IsOnDropDown || !item.Enabled || !(item.Selected || item.Pressed))
-        {
-            base.OnRenderMenuItemBackground(e);
-            return;
-        }
-        float scale = ScaleOf(e.Graphics);
-        int inset = (int)Math.Round(2 * scale);
-        Rectangle row = new Rectangle(inset, 0, item.Width - 2 * inset - 1, item.Height - 1);
-        SmoothingMode previous = e.Graphics.SmoothingMode;
-        e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-        using (GraphicsPath path = Round(row, 5 * scale))
-        using (SolidBrush fill = new SolidBrush(ColorTable.MenuItemSelected))
-        using (Pen border = new Pen(ColorTable.MenuItemBorder))
-        {
-            e.Graphics.FillPath(fill, path);
-            e.Graphics.DrawPath(border, path);
-        }
-        e.Graphics.SmoothingMode = previous;
-    }
-
-    protected override void OnRenderSeparator(ToolStripSeparatorRenderEventArgs e)
-    {
-        if (!e.Item.IsOnDropDown) { base.OnRenderSeparator(e); return; }
-        float scale = ScaleOf(e.Graphics);
-        int inset = (int)Math.Round(8 * scale);
-        int y = e.Item.Height / 2;
-        using (Pen line = new Pen(ColorTable.SeparatorDark))
-            e.Graphics.DrawLine(line, inset, y, e.Item.Width - inset, y);
-    }
-
-    // A ticked item keeps its icon and gains a dim-cyan plate with a cyan edge.
-    protected override void OnRenderItemCheck(ToolStripItemImageRenderEventArgs e)
-    {
-        if (e.Item.Image == null) { base.OnRenderItemCheck(e); return; }
-        Rectangle plate = e.ImageRectangle;
-        plate.Inflate(2, 2);
-        SmoothingMode previous = e.Graphics.SmoothingMode;
-        e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-        using (GraphicsPath path = Round(plate, 4 * ScaleOf(e.Graphics)))
-        using (SolidBrush fill = new SolidBrush(ColorTable.CheckBackground))
-        using (Pen edge = new Pen(accent))
-        {
-            e.Graphics.FillPath(fill, path);
-            e.Graphics.DrawPath(edge, path);
-        }
-        e.Graphics.SmoothingMode = previous;
-    }
-
-    protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e)
-    {
-        ToolStripMenuItem item = e.Item as ToolStripMenuItem;
-        if (item != null && item.IsOnDropDown && item.Enabled &&
-            !string.IsNullOrEmpty(item.ShortcutKeyDisplayString) &&
-            e.Text == item.ShortcutKeyDisplayString)
-        {
-            e.TextColor = shortcutInk;
-        }
-        base.OnRenderItemText(e);
-    }
-
-    protected override void OnRenderArrow(ToolStripArrowRenderEventArgs e)
-    {
-        e.ArrowColor = iconInk;
-        base.OnRenderArrow(e);
-    }
-}
-
-// The menu's line icons: 16-unit grid, 1.5 stroke, round caps and joins, the
-// same drawing style as the editor's rail. Drawn at the menu's scale so they
-// stay crisp, never stretched from a smaller bitmap.
-public static class SnipTrayIcons
-{
-    private static GraphicsPath RoundRect(float x, float y, float w, float h, float r)
-    {
-        float d = r * 2f;
-        GraphicsPath p = new GraphicsPath();
-        p.AddArc(x, y, d, d, 180, 90);
-        p.AddArc(x + w - d, y, d, d, 270, 90);
-        p.AddArc(x + w - d, y + h - d, d, d, 0, 90);
-        p.AddArc(x, y + h - d, d, d, 90, 90);
-        p.CloseFigure();
-        return p;
-    }
-
-    public static Bitmap Draw(string name, int size, Color ink)
-    {
-        Bitmap bitmap = new Bitmap(size, size, PixelFormat.Format32bppArgb);
-        using (Graphics g = Graphics.FromImage(bitmap))
-        using (Pen pen = new Pen(ink, 1.5f))
-        using (SolidBrush dot = new SolidBrush(ink))
-        {
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            g.PixelOffsetMode = PixelOffsetMode.HighQuality;
-            g.ScaleTransform(size / 16f, size / 16f);
-            pen.StartCap = LineCap.Round; pen.EndCap = LineCap.Round;
-            pen.LineJoin = LineJoin.Round;
-            switch (name)
-            {
-                case "smart":
-                    g.DrawLines(pen, new PointF[] { new PointF(2.5f, 6f), new PointF(2.5f, 2.5f), new PointF(6f, 2.5f) });
-                    g.DrawLines(pen, new PointF[] { new PointF(10f, 2.5f), new PointF(13.5f, 2.5f), new PointF(13.5f, 6f) });
-                    g.DrawLines(pen, new PointF[] { new PointF(13.5f, 10f), new PointF(13.5f, 13.5f), new PointF(10f, 13.5f) });
-                    g.DrawLines(pen, new PointF[] { new PointF(6f, 13.5f), new PointF(2.5f, 13.5f), new PointF(2.5f, 10f) });
-                    g.FillEllipse(dot, 6.6f, 6.6f, 2.8f, 2.8f);
-                    break;
-                case "full":
-                case "display":
-                    using (GraphicsPath screen = RoundRect(1.75f, 2.5f, 12.5f, 8.75f, 1.5f)) g.DrawPath(pen, screen);
-                    g.DrawLine(pen, 8f, 11.25f, 8f, 13.5f);
-                    g.DrawLine(pen, 5f, 13.5f, 11f, 13.5f);
-                    if (name == "display") g.DrawLine(pen, 8f, 2.5f, 8f, 11.25f);
-                    break;
-                case "window":
-                    using (GraphicsPath frame = RoundRect(2f, 2.75f, 12f, 10.5f, 1.5f)) g.DrawPath(pen, frame);
-                    g.DrawLine(pen, 2f, 6.25f, 14f, 6.25f);
-                    break;
-                case "delay":
-                    g.DrawEllipse(pen, 2f, 2f, 12f, 12f);
-                    g.DrawLines(pen, new PointF[] { new PointF(8f, 4.75f), new PointF(8f, 8f), new PointF(10.25f, 9.5f) });
-                    break;
-                case "settings":
-                    PointF[] gear = new PointF[32];
-                    for (int i = 0; i < 8; i++)
-                    {
-                        double centre = i * Math.PI / 4.0;
-                        double[] offset = { -0.30, -0.17, 0.17, 0.30 };
-                        float[] radius = { 5.0f, 7.0f, 7.0f, 5.0f };
-                        for (int k = 0; k < 4; k++)
-                            gear[i * 4 + k] = new PointF(
-                                8f + radius[k] * (float)Math.Cos(centre + offset[k]),
-                                8f + radius[k] * (float)Math.Sin(centre + offset[k]));
-                    }
-                    g.DrawPolygon(pen, gear);
-                    g.DrawEllipse(pen, 6.25f, 6.25f, 3.5f, 3.5f);
-                    break;
-                case "widget":
-                    using (GraphicsPath bar = RoundRect(2f, 2.5f, 12f, 4.5f, 1.25f)) g.DrawPath(pen, bar);
-                    g.DrawLines(pen, new PointF[] { new PointF(5.5f, 10f), new PointF(8f, 12.5f), new PointF(10.5f, 10f) });
-                    break;
-                case "folder":
-                    g.DrawPolygon(pen, new PointF[] {
-                        new PointF(2f, 3.5f), new PointF(6f, 3.5f), new PointF(7.5f, 5.25f),
-                        new PointF(14f, 5.25f), new PointF(14f, 12.5f), new PointF(2f, 12.5f) });
-                    break;
-                case "about":
-                    g.DrawEllipse(pen, 2f, 2f, 12f, 12f);
-                    g.DrawLine(pen, 8f, 7.25f, 8f, 11f);
-                    g.FillEllipse(dot, 7.1f, 4.4f, 1.8f, 1.8f);
-                    break;
-                case "uninstall":
-                    g.DrawLine(pen, 2.5f, 4.5f, 13.5f, 4.5f);
-                    g.DrawLines(pen, new PointF[] { new PointF(6f, 4.5f), new PointF(6f, 2.5f), new PointF(10f, 2.5f), new PointF(10f, 4.5f) });
-                    g.DrawLines(pen, new PointF[] { new PointF(4f, 6.5f), new PointF(4.6f, 13.5f), new PointF(11.4f, 13.5f), new PointF(12f, 6.5f) });
-                    break;
-                case "exit":
-                    g.DrawLine(pen, 4f, 4f, 12f, 12f);
-                    g.DrawLine(pen, 12f, 4f, 4f, 12f);
-                    break;
-                default:
-                    bitmap.Dispose();
-                    return null;
-            }
-        }
-        return bitmap;
-    }
-}
-'@
-        # .NET 9 splits WinForms and System.Drawing across several assemblies;
-        # reference each by resolving a type that lives in it.
-        $refs = @(
-            [System.Windows.Forms.Form].Assembly.Location,
-            [System.Windows.Forms.ProfessionalColorTable].Assembly.Location,
-            [System.ComponentModel.Component].Assembly.Location,
-            [System.Drawing.Bitmap].Assembly.Location,
-            [System.Drawing.Color].Assembly.Location
-        )
-        # The icon painter draws with Graphics, whose implementation .NET 9+
-        # moved into the private GDI+ assemblies; the compiler needs them too.
-        foreach ($privateAssembly in 'System.Private.Windows.GdiPlus', 'System.Private.Windows.Core') {
-            try { $refs += [System.Reflection.Assembly]::Load($privateAssembly).Location } catch {}
-        }
-        $refs = $refs | Sort-Object -Unique
-        Add-Type -TypeDefinition $source -ReferencedAssemblies $refs
-    }
 
     $toColor = {
         param([string]$Hex)
@@ -17226,39 +17392,6 @@ $hotkeyForm.StartPosition = 'Manual'
 $hotkeyForm.Location = New-Object System.Drawing.Point -2000, -2000
 
 $HOTKEY_SMART = 1
-
-if (-not ('HotkeyWindow' -as [type])) {
-    $nativeWindowSrc = @'
-using System;
-using System.Windows.Forms;
-public class HotkeyWindow : NativeWindow {
-    public Action<int> Callback;
-    private Control sync;
-    public HotkeyWindow(Form host) {
-        sync = host;
-        AssignHandle(host.Handle);
-    }
-    protected override void WndProc(ref Message m) {
-        if (m.Msg == 0x0312 && Callback != null && sync != null && sync.IsHandleCreated) {
-            int id = (int)m.WParam;
-            Action<int> cb = Callback;
-            sync.BeginInvoke(new Action(delegate { cb(id); }));
-        }
-        base.WndProc(ref m);
-    }
-}
-'@
-    # .NET 9 splits WinForms across multiple assemblies. Reference each by
-    # resolving a type that lives in it.
-    $refs = @(
-        [System.Windows.Forms.Form].Assembly.Location,        # System.Windows.Forms
-        [System.Windows.Forms.Message].Assembly.Location,     # System.Windows.Forms.Primitives
-        [System.ComponentModel.Component].Assembly.Location,  # System.ComponentModel.Primitives
-        [System.Drawing.Bitmap].Assembly.Location,            # System.Drawing.Common
-        [System.Drawing.Color].Assembly.Location              # System.Drawing.Primitives
-    ) | Sort-Object -Unique
-    Add-Type -TypeDefinition $nativeWindowSrc -ReferencedAssemblies $refs
-}
 
 $hotkeyForm.CreateControl()
 

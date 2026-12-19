@@ -4209,6 +4209,42 @@ It 'exposes the awareness it resolved at load as script state' {
     ShouldBeFalse $script:SnipDpiPerMonitorAware
 }
 
+Describe 'Native code sources'
+It 'merges every part into one unit with a single using header' {
+    $merged = Get-SnipNativeSource
+    $lines = $merged -split "`n"
+    $header = @($lines | Select-Object -First ([array]::IndexOf($lines, '')))
+    ShouldBeTrue ($header.Count -gt 0)
+    foreach ($line in $header) { ShouldBeTrue ($line -match '^using [\w.]+;$') }
+    ShouldBe @($header | Select-Object -Unique).Count $header.Count
+    # No directive is left behind in a body, where C# would reject it.
+    ShouldBe @($lines | Select-Object -Skip $header.Count | Where-Object { $_ -match '^\s*using [\w.]+;\s*$' }).Count 0
+    foreach ($type in 'SnipDpiBootstrap', 'ConsoleHider', 'Native', 'SnipForegroundTracker',
+        'SnipPixels', 'SnipTrayColorTable', 'HotkeyWindow') {
+        ShouldBeTrue ($merged -match "\b(class|struct) $type\b")
+    }
+}
+It 'keeps each body intact and in order' {
+    $merged = Get-SnipNativeSource -Parts @(
+        "using System;`nusing System.Text;`n`npublic static class A { }`n",
+        "using System;`n// comment`nusing System.IO;`npublic static class B { }")
+    # Ordinal order; a leading comment is dropped with the directives around it.
+    ShouldBe $merged ("using System.IO;`nusing System.Text;`nusing System;`n`n" +
+        "public static class A { }`n`npublic static class B { }")
+}
+It 'keys the cache on the sources and changes the key when they change' {
+    $key = Get-SnipNativeCacheKey -Source 'public class A { }'
+    ShouldBeTrue ($key -match '^[0-9A-F]{16}$')
+    ShouldBe (Get-SnipNativeCacheKey -Source 'public class A { }') $key
+    ShouldBeFalse ((Get-SnipNativeCacheKey -Source 'public class A { int x; }') -eq $key)
+}
+It 'places the cache under the app folder' {
+    ShouldBe (Get-SnipNativeCacheDirectory -LocalAppData 'base') ([IO.Path]::Combine('base', 'SnipIT', 'cache'))
+}
+It 'loads nothing native in a -CoreOnly load' {
+    ShouldBe $script:SnipNativeLoadResult $null
+}
+
 Describe 'Resolve-SnipMonitorDpi'
 It 'keeps the true per-monitor DPI when the process is per-monitor aware' {
     $resolved = Resolve-SnipMonitorDpi -RawDpiX 144 -RawDpiY 144 -PerMonitorAware $true
