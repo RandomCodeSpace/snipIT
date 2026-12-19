@@ -7067,7 +7067,7 @@ Describe 'Floating Studio isolated popup fixtures' {
                 Should-BeFalse $control.State.IsMenuWindowRegistered
             } finally {
                 if ($null -ne $hidden) {
-                    Show-OwnSnipITWindowsForCapture -Handles $hidden
+                    Show-OwnSnipITWindowsForCapture -Hidden $hidden
                 }
                 $kit.State.Annotations.Clear()
                 & $kit.Render
