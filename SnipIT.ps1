@@ -1827,17 +1827,29 @@ function Copy-SnipAnnotation {
             $colorField = $fields['Color']; $strokeField = $fields['StrokeWidth']
             $opacityField = $fields['Opacity']; $propertiesField = $fields['Properties']
             $zField = $fields['Z']
-            $arguments = @{
-                Kind = [string]$kindField.Value
-                Geometry = $geometryField.Value
-                Color = if ($null -ne $colorField) { [string]$colorField.Value } else { '' }
-                StrokeWidth = if ($null -ne $strokeField) { [double]$strokeField.Value } else { 1.0 }
-                Opacity = if ($null -ne $opacityField) { [double]$opacityField.Value } else { 1.0 }
-                Properties = if ($null -ne $propertiesField) { $propertiesField.Value } else { [ordered]@{} }
-                Z = if ($null -ne $zField) { [double]$zField.Value } else { [double]0 }
-                Id = [string]$idField.Value
+            $kind = [string]$kindField.Value
+            $color = if ($null -ne $colorField) { [string]$colorField.Value } else { '' }
+            $strokeWidth = if ($null -ne $strokeField) { [double]$strokeField.Value } else { 1.0 }
+            $opacity = if ($null -ne $opacityField) { [double]$opacityField.Value } else { 1.0 }
+            $properties = if ($null -ne $propertiesField) { $propertiesField.Value } else { [ordered]@{} }
+            $z = if ($null -ne $zField) { [double]$zField.Value } else { [double]0 }
+            # The record New-SnipAnnotation builds for an explicit Id, in the
+            # same order, so a failure surfaces from the same step.
+            $semanticProperties = if ($null -eq $properties) {
+                [ordered]@{}
+            } else {
+                Copy-SnipSemanticValue -Value $properties
             }
-            return New-SnipAnnotation @arguments
+            return [pscustomobject][ordered]@{
+                Id = [string]$idField.Value
+                Kind = $kind
+                Geometry = ConvertTo-SnipAnnotationGeometry -Geometry $geometryField.Value
+                Color = $color
+                StrokeWidth = $strokeWidth
+                Opacity = $opacity
+                Properties = $semanticProperties
+                Z = $z
+            }
         }
     }
 
@@ -13353,15 +13365,35 @@ function Show-PreviewWindow {
         param($Left,$Right)
         if ($null -eq $Left -or $null -eq $Right) { return $null -eq $Left -and $null -eq $Right }
         if ([object]::ReferenceEquals($Left, $Right)) { return $true }
-        # A long stroke is costly to serialise. Two point lists of the same
-        # length with a numeric coordinate that differs would differ in the
-        # JSON too, so that settles the answer; small records just serialise.
+        # Move and Resize change only the geometry. Two geometries of the same
+        # type with an integer coordinate that differs would differ in the
+        # JSON too, so that settles the answer without serialising both.
         $leftGeometry = $Left.Geometry; $rightGeometry = $Right.Geometry
-        if ($leftGeometry -isnot [System.Collections.IDictionary] -and
+        $geometryType = if ($null -ne $leftGeometry -and $null -ne $rightGeometry -and
+            $leftGeometry -isnot [System.Collections.IDictionary] -and
             $rightGeometry -isnot [System.Collections.IDictionary] -and
-            $null -ne $leftGeometry -and $null -ne $rightGeometry -and
-            [string]$leftGeometry.Type -ceq 'Points' -and
-            [string]$rightGeometry.Type -ceq 'Points') {
+            [string]$leftGeometry.Type -ceq [string]$rightGeometry.Type) {
+            [string]$leftGeometry.Type
+        } else { '' }
+        if ($geometryType -ceq 'Bounds' -or $geometryType -ceq 'TextBounds' -or
+            $geometryType -ceq 'StepBounds') {
+            foreach ($axis in 'X','Y','Width','Height') {
+                $leftValue = $leftGeometry.$axis; $rightValue = $rightGeometry.$axis
+                if ($leftValue -is [int] -and $rightValue -is [int] -and
+                    $leftValue -ne $rightValue) { return $false }
+            }
+        } elseif ($geometryType -ceq 'Line') {
+            foreach ($end in @(
+                @($leftGeometry.Start, $rightGeometry.Start),
+                @($leftGeometry.End, $rightGeometry.End))) {
+                if ($null -eq $end[0] -or $null -eq $end[1]) { continue }
+                foreach ($axis in 'X','Y') {
+                    $leftValue = $end[0].$axis; $rightValue = $end[1].$axis
+                    if ($leftValue -is [int] -and $rightValue -is [int] -and
+                        $leftValue -ne $rightValue) { return $false }
+                }
+            }
+        } elseif ($geometryType -ceq 'Points') {
             $leftPoints = $leftGeometry.Points; $rightPoints = $rightGeometry.Points
             if ($leftPoints -is [array] -and $rightPoints -is [array] -and
                 $leftPoints.Length -eq $rightPoints.Length) {
@@ -13370,9 +13402,8 @@ function Show-PreviewWindow {
                     if ($null -eq $leftPoint -or $null -eq $rightPoint) { continue }
                     foreach ($axis in 'X','Y') {
                         $leftValue = $leftPoint.$axis; $rightValue = $rightPoint.$axis
-                        if (($leftValue -is [int] -or $leftValue -is [double]) -and
-                            ($rightValue -is [int] -or $rightValue -is [double]) -and
-                            [double]$leftValue -ne [double]$rightValue) { return $false }
+                        if ($leftValue -is [int] -and $rightValue -is [int] -and
+                            $leftValue -ne $rightValue) { return $false }
                     }
                 }
             }
