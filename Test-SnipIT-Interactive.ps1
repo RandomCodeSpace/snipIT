@@ -1927,21 +1927,13 @@ Describe 'Application icon (.ico container)' {
         }
     }
 
-    It 'falls back to the procedural mark when the embedded master is unusable' {
+    It 'fails loudly when the embedded master is unusable' {
         $priorMaster = $script:SnipLogoPng256
         try {
             $script:SnipLogoPng256 = 'bm90LWEtcG5n'   # valid base64, not a PNG
-            $source = Get-SnipITLogoSource
-            try {
-                Should-Be $source.Master.Width 256
-                Should-Be $source.Master.Height 256
-                # No PNG bytes, so the writer re-encodes instead of pairing the
-                # fallback bitmap with unrelated bytes.
-                Should-Be $source.MasterPng $null
-            } finally {
-                if ($null -ne $source.Small) { $source.Small.Dispose() }
-                $source.Master.Dispose()
-            }
+            $threw = $false
+            try { $source = Get-SnipITLogoSource } catch { $threw = $true }
+            Should-BeTrue $threw
         } finally { $script:SnipLogoPng256 = $priorMaster }
     }
 

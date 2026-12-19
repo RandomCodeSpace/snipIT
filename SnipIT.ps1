@@ -8184,7 +8184,7 @@ rbcZvz0SVqEblUnG7Md550XjQLKMW8dnM+Ik09Us6Sb3wP8BG8nIb2IlAvwAAAAASUVORK5CYII=
 '@
 
 # Decodes one of the embedded base64 PNG constants. Returns $null when the
-# constant is empty (which is what selects the procedural fallback).
+# constant is empty.
 function Get-SnipLogoPngBytes {
     [CmdletBinding()]
     param([ValidateSet('Master', 'Small')] [string]$Variant = 'Master')
@@ -8228,12 +8228,9 @@ function ConvertFrom-SnipLogoPng {
 
 # Resolves everything the ICO writer needs from the embedded artwork:
 #
-#   Master    - a 256x256 Bitmap, always present; the procedural mark when
-#               the embedded asset is absent or fails to decode.
+#   Master    - the 256x256 Bitmap decoded from the embedded master PNG.
 #   MasterPng - the master's original encoded PNG bytes, so the 256 entry can
-#               travel into the .ico byte-for-byte. $null when the procedural
-#               fallback was used, which is what stops the writer from
-#               pairing a fallback bitmap with unrelated PNG bytes.
+#               travel into the .ico byte-for-byte.
 #   Small     - the simplified 32x32 Bitmap for the small entries, or $null.
 #
 # Caller owns and must dispose Master and Small.
@@ -8241,21 +8238,8 @@ function Get-SnipITLogoSource {
     [CmdletBinding()]
     param()
 
-    $masterPng = $null
-    $master = $null
-    try {
-        $masterPng = Get-SnipLogoPngBytes -Variant Master
-        if ($null -ne $masterPng) {
-            $master = ConvertFrom-SnipLogoPng -Bytes $masterPng -Size 256
-        }
-    } catch {
-        Write-SnipDiag -Message 'Embedded 256 px logo could not be decoded; using the procedural mark' -ErrorRecord $_
-        $master = $null
-    }
-    if ($null -eq $master) {
-        $masterPng = $null
-        $master = New-SnipITProceduralLogoBitmap
-    }
+    $masterPng = Get-SnipLogoPngBytes -Variant Master
+    $master = ConvertFrom-SnipLogoPng -Bytes $masterPng -Size 256
 
     $small = $null
     try {
@@ -8269,48 +8253,6 @@ function Get-SnipITLogoSource {
     }
 
     [pscustomobject]@{ Master = $master; MasterPng = $masterPng; Small = $small }
-}
-
-# Fallback mark, drawn at 256x256 so every downscaled ICO entry still has
-# real detail to work from.
-function New-SnipITProceduralLogoBitmap {
-    [CmdletBinding()]
-    [OutputType([System.Drawing.Bitmap])]
-    param()
-
-    $size = 256
-    $bmp = New-Object System.Drawing.Bitmap $size, $size, `
-        ([System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
-    $g = [System.Drawing.Graphics]::FromImage($bmp)
-    $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
-    $g.Clear([System.Drawing.Color]::Transparent)
-    $toDrawingColor = {
-        param([string]$Hex)
-        $channels = Get-SnipColorChannels -Color $Hex
-        [System.Drawing.Color]::FromArgb($channels.A, $channels.R, $channels.G, $channels.B)
-    }
-    # Rounded square background in the Darkroom chrome
-    $bg = New-Object System.Drawing.SolidBrush (& $toDrawingColor $script:SnipDarkroomTokens.Chrome)
-    $rect = New-Object System.Drawing.Rectangle 24, 24, 208, 208
-    $gp = New-Object System.Drawing.Drawing2D.GraphicsPath
-    $r = 36
-    $gp.AddArc($rect.X, $rect.Y, $r, $r, 180, 90)
-    $gp.AddArc($rect.Right - $r, $rect.Y, $r, $r, 270, 90)
-    $gp.AddArc($rect.Right - $r, $rect.Bottom - $r, $r, $r, 0, 90)
-    $gp.AddArc($rect.X, $rect.Bottom - $r, $r, $r, 90, 90)
-    $gp.CloseFigure()
-    $g.FillPath($bg, $gp)
-    $bg.Dispose(); $gp.Dispose()
-    # Selection-corner brackets in the accent cyan
-    $pen = New-Object System.Drawing.Pen (& $toDrawingColor $script:SnipDarkroomTokens.Accent), 18
-    $pen.StartCap = 'Round'; $pen.EndCap = 'Round'
-    $g.DrawLine($pen, 70,  70,  70,  110); $g.DrawLine($pen, 70,  70,  110, 70)
-    $g.DrawLine($pen, 186, 70,  146, 70);  $g.DrawLine($pen, 186, 70,  186, 110)
-    $g.DrawLine($pen, 70,  186, 70,  146); $g.DrawLine($pen, 70,  186, 110, 186)
-    $g.DrawLine($pen, 186, 186, 186, 146); $g.DrawLine($pen, 186, 186, 146, 186)
-    $pen.Dispose(); $g.Dispose()
-
-    return $bmp
 }
 
 # Renders one 32-bpp BGRA ICONDIRENTRY payload: a BITMAPINFOHEADER whose
@@ -8577,7 +8519,7 @@ function Get-SnipITIconSourceStamp {
         $script:SnipLogoPng256, $script:SnipLogoPng32,
         ${function:New-SnipITIcon}, ${function:Get-SnipITLogoSource},
         ${function:Get-SnipLogoPngBytes}, ${function:ConvertFrom-SnipLogoPng},
-        ${function:New-SnipITProceduralLogoBitmap}, ${function:ConvertTo-SnipIcoBytes},
+        ${function:ConvertTo-SnipIcoBytes},
         ${function:ConvertTo-SnipIconDibBytes}, ${function:Save-SnipIconFile}) -join "`n"
     [Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData(
         [System.Text.Encoding]::UTF8.GetBytes($material)))
