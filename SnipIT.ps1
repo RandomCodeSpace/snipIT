@@ -9912,7 +9912,10 @@ function Hide-OwnSnipITWindowsForCapture {
     # Show-OwnSnipITWindowsForCapture to restore them without stealing focus.
     [OutputType([System.Collections.Generic.List[IntPtr]])]
     [CmdletBinding()]
-    param()
+    param(
+        [scriptblock]$IsRemote = { Test-SnipRemoteSession },
+        [scriptblock]$Flush = { Initialize-SnipCaptureNative; [SnipCaptureNative]::DwmFlush() }
+    )
 
     if ($null -ne $script:ActivePreviewContext -and
         $null -ne $script:ActivePreviewContext.CommandRouter) {
@@ -9926,14 +9929,15 @@ function Hide-OwnSnipITWindowsForCapture {
         if ([Native]::ShowWindow($h, [Native]::SW_HIDE)) { $hidden.Add($h) }
     }
     if ($hidden.Count -gt 0) {
-        # The grab reads the desktop DWM composed, so wait for one frame
+        # The grab reads the desktop DWM composed, so wait for a frame
         # presented without our windows (about one refresh, not a fixed
-        # sleep). Only if DWM cannot be asked, fall back to a short sleep.
+        # sleep); two in a remote session, where nobody can watch one be
+        # enough. Only if DWM cannot be asked, fall back to a short sleep.
+        $frames = if (& $IsRemote) { 2 } else { 1 }
         $flushed = $false
         try {
-            Initialize-SnipCaptureNative
-            $flushed = [SnipCaptureNative]::DwmFlush() -eq 0
-        } catch {}
+            for ($frame = 0; $frame -lt $frames; $frame++) { $flushed = (& $Flush) -eq 0 }
+        } catch { $flushed = $false }
         if (-not $flushed) { Start-Sleep -Milliseconds 80 }
     }
     # Wrap in a single-element array so PowerShell does not unroll the List

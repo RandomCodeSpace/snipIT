@@ -2717,6 +2717,34 @@ Describe 'Own windows hidden for capture' {
             $window.Close()
         }
     }
+
+    It 'waits for two composed frames in a remote session and one locally' {
+        $window = [System.Windows.Window]::new()
+        $window.WindowStyle = 'None'
+        $window.ShowActivated = $false
+        $window.ShowInTaskbar = $false
+        $window.Left = 240; $window.Top = 240; $window.Width = 40; $window.Height = 40
+        $hwnd = [IntPtr]::Zero
+        try {
+            $window.Show()
+            $hwnd = [System.Windows.Interop.WindowInteropHelper]::new($window).Handle
+            Register-SelfWindowHandle -Hwnd $hwnd
+            foreach ($case in @(@($true, 2), @($false, 1))) {
+                $state = @{ Flushes = 0; Remote = $case[0] }
+                $hidden = Hide-OwnSnipITWindowsForCapture -IsRemote { $state.Remote }.GetNewClosure() `
+                    -Flush { $state.Flushes++; 0 }.GetNewClosure()
+                try {
+                    Should-BeTrue ($hidden.Contains($hwnd))
+                    Should-Be $state.Flushes $case[1]
+                } finally {
+                    Show-OwnSnipITWindowsForCapture -Hidden $hidden
+                }
+            }
+        } finally {
+            if ($hwnd -ne [IntPtr]::Zero) { Unregister-SelfWindowHandle -Hwnd $hwnd }
+            $window.Close()
+        }
+    }
 }
 
 function New-SnipOverlayTestFixture {
