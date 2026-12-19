@@ -2215,6 +2215,67 @@ Describe 'Screen bitmap construction ownership' {
     }
 }
 
+Describe 'Own windows hidden for capture' {
+    It 'never lets a visible SnipIT window into the grab' {
+        $magenta = [System.Windows.Media.Color]::FromRgb(255, 0, 255)
+        $window = [System.Windows.Window]::new()
+        $window.WindowStyle = 'None'
+        $window.ResizeMode = 'NoResize'
+        $window.ShowActivated = $false
+        $window.ShowInTaskbar = $false
+        $window.Topmost = $true
+        $window.Left = 240; $window.Top = 240; $window.Width = 160; $window.Height = 80
+        $window.Background = [System.Windows.Media.SolidColorBrush]::new($magenta)
+        $hwnd = [IntPtr]::Zero
+        $countMagenta = {
+            param($rect)
+            $bitmap = New-ScreenBitmap -X $rect.Left -Y $rect.Top `
+                -Width ($rect.Right - $rect.Left) -Height ($rect.Bottom - $rect.Top)
+            try {
+                $count = 0
+                for ($y = 2; $y -lt $bitmap.Height; $y += 6) {
+                    for ($x = 2; $x -lt $bitmap.Width; $x += 6) {
+                        $pixel = $bitmap.GetPixel($x, $y)
+                        if ($pixel.R -eq 255 -and $pixel.G -eq 0 -and $pixel.B -eq 255) { $count++ }
+                    }
+                }
+                $count
+            } finally { $bitmap.Dispose() }
+        }
+        $waitUntilShown = {
+            param($rect)
+            for ($attempt = 0; $attempt -lt 40; $attempt++) {
+                [System.Windows.Forms.Application]::DoEvents()
+                [void][SnipCaptureNative]::DwmFlush()
+                if ((& $countMagenta $rect) -gt 0) { return $true }
+            }
+            $false
+        }
+        try {
+            Initialize-SnipCaptureNative
+            $window.Show()
+            $hwnd = [System.Windows.Interop.WindowInteropHelper]::new($window).Handle
+            Register-SelfWindowHandle -Hwnd $hwnd
+            $rect = [Native+RECT]::new()
+            Should-BeTrue ([Native]::GetWindowRect($hwnd, [ref]$rect))
+            for ($trial = 0; $trial -lt 8; $trial++) {
+                # Control: the window really is on screen before each hide.
+                Should-BeTrue (& $waitUntilShown $rect)
+                $hidden = Hide-OwnSnipITWindowsForCapture
+                try {
+                    Should-BeTrue ($hidden.Contains($hwnd))
+                    Should-Be (& $countMagenta $rect) 0
+                } finally {
+                    Show-OwnSnipITWindowsForCapture -Hidden $hidden
+                }
+            }
+        } finally {
+            if ($hwnd -ne [IntPtr]::Zero) { Unregister-SelfWindowHandle -Hwnd $hwnd }
+            $window.Close()
+        }
+    }
+}
+
 Describe 'Smart overlay snapshot ownership' {
     It 'restores hidden windows when snapshot allocation fails' {
         $state = @{ Hidden = 0; Restored = 0 }

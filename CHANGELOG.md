@@ -25,6 +25,7 @@ Each release MUST list any non-trivial security fixes under a dedicated **Securi
 
 - **Faster capture start.** The display layout is worked out once and reused until a monitor, its resolution, scaling or taskbar changes, instead of being rebuilt twice for every capture; monitor names for the tray's Display menu are never looked up while a capture is starting.
 - **Less memory and time per capture.** The captured screen is handed to the overlay and editor with one copy instead of three, and the extra copies are no longer left for the garbage collector.
+- **Captures start sooner while the widget or editor is open.** Hiding snipIT's own windows before the screen is grabbed now waits for one screen refresh instead of a fixed 80 ms.
 ### Fixed
 - Smart capture now accepts mouse input on every monitor. The primary overlay was shown as a modal dialog, which made WPF disable the secondary overlays, so a drag could only start on the primary display.
 - Smart capture crops from the frozen snapshot you were looking at instead of grabbing the screen again after the overlay closes, including on monitors left of or above the primary. Closing any overlay, for example with Alt+F4, cancels the capture.

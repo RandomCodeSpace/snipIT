@@ -8059,6 +8059,11 @@ public static class SnipCaptureNative {
         return key.ToString();
     }
 
+    // Blocks until DWM presents its next frame: after own windows are hidden,
+    // the composed desktop the grab reads no longer contains them.
+    [DllImport("dwmapi.dll")]
+    public static extern int DwmFlush();
+
     // Bumped on every display or work-area change, so a poller (the widget)
     // can tell "nothing changed" from one integer read. Handlers are compiled:
     // SystemEvents may raise them where no PowerShell runspace exists.
@@ -8277,10 +8282,15 @@ function Hide-OwnSnipITWindowsForCapture {
         if ([Native]::ShowWindow($h, [Native]::SW_HIDE)) { $hidden.Add($h) }
     }
     if ($hidden.Count -gt 0) {
-        # Pump pending UI work and yield briefly so DWM composes a frame
-        # without our chrome before CopyFromScreen samples the desktop.
-        try { [System.Windows.Forms.Application]::DoEvents() } catch {}
-        Start-Sleep -Milliseconds 80
+        # The grab reads the desktop DWM composed, so wait for one frame
+        # presented without our windows (about one refresh, not a fixed
+        # sleep). Only if DWM cannot be asked, fall back to a short sleep.
+        $flushed = $false
+        try {
+            Initialize-SnipCaptureNative
+            $flushed = [SnipCaptureNative]::DwmFlush() -eq 0
+        } catch {}
+        if (-not $flushed) { Start-Sleep -Milliseconds 80 }
     }
     # Wrap in a single-element array so PowerShell does not unroll the List
     # across the output stream.
