@@ -8693,20 +8693,22 @@ function Get-SnipITIconPath {
     $p = Join-Path $script:AppHomeDir 'SnipIT.ico'
     # Called twice per launch (Install-SnipIT, then the tray). The second call
     # is a no-op. The first renders and hashes the artwork only when the .ico,
-    # its hash or the fingerprint of what it was rendered from (SnipIT.ico.source)
-    # is missing or out of date, so an ordinary launch reads one small file.
+    # its hash or the stamp (SnipIT.ico.source: the fingerprint of what it was
+    # rendered from, and the hash it got) is missing or out of date, so an
+    # ordinary launch reads two small files. The hash catches another build
+    # rewriting the .ico and its hash but not the stamp.
     if ($script:SnipIconEnsuredPath -eq $p) { return $p }
     $sourcePath = "$p.source"
     $sourceStamp = Get-SnipITIconSourceStamp
+    $readStamp = { "$sourceStamp $([System.IO.File]::ReadAllText("$p.sha256").Trim())" }
     $current = $false
     try {
-        $current = [System.IO.File]::Exists($p) -and [System.IO.File]::Exists("$p.sha256") -and
-            [System.IO.File]::Exists($sourcePath) -and
-            [System.IO.File]::ReadAllText($sourcePath) -ceq $sourceStamp
+        $current = [System.IO.File]::Exists($p) -and [System.IO.File]::Exists($sourcePath) -and
+            [System.IO.File]::ReadAllText($sourcePath) -ceq (& $readStamp)
     } catch { $current = $false }
     if (-not $current) {
         if (New-SnipITIcon -Path $p) { $script:SnipIconContentChanged = $true }
-        try { [System.IO.File]::WriteAllText($sourcePath, $sourceStamp) }
+        try { [System.IO.File]::WriteAllText($sourcePath, (& $readStamp)) }
         catch { Write-SnipDiag -Message 'Icon source stamp could not be written' -ErrorRecord $_ }
     }
     $script:SnipIconEnsuredPath = $p

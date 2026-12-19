@@ -2190,22 +2190,31 @@ Describe 'Desktop shortcut rewrite gating' {
             $script:SnipIconEnsuredPath = $null
             $ico = Get-SnipITIconPath
             Should-BeTrue (Test-Path -LiteralPath $ico)
-            Should-Be ([IO.File]::ReadAllText("$ico.source")) (Get-SnipITIconSourceStamp)
             $realHash = [IO.File]::ReadAllText("$ico.sha256")
+            $stamp = "$(Get-SnipITIconSourceStamp) $realHash"
+            Should-Be ([IO.File]::ReadAllText("$ico.source")) $stamp
 
-            # A render would notice this wrong hash and rewrite it, so a hash
-            # that survives the next launch proves nothing was rendered.
+            # A render rewrites the stamp, so a stamp left untouched by the
+            # next launch proves nothing was rendered.
+            $old = [datetime]::new(2000, 1, 1, 0, 0, 0, [DateTimeKind]::Utc)
+            [IO.File]::SetLastWriteTimeUtc("$ico.source", $old)
+            $script:SnipIconEnsuredPath = $null
+            [void](Get-SnipITIconPath)
+            Should-Be ([IO.File]::GetLastWriteTimeUtc("$ico.source")) $old
+
+            # Another build rewrote the .ico and its hash but not the stamp.
             [IO.File]::WriteAllText("$ico.sha256", 'BAD')
             $script:SnipIconEnsuredPath = $null
             [void](Get-SnipITIconPath)
-            Should-Be ([IO.File]::ReadAllText("$ico.sha256")) 'BAD'
+            Should-Be ([IO.File]::ReadAllText("$ico.sha256")) $realHash
+            Should-Be ([IO.File]::ReadAllText("$ico.source")) $stamp
 
             # New artwork or drawing code means a new fingerprint: render again.
             [IO.File]::WriteAllText("$ico.source", 'older build')
             $script:SnipIconEnsuredPath = $null
             [void](Get-SnipITIconPath)
             Should-Be ([IO.File]::ReadAllText("$ico.sha256")) $realHash
-            Should-Be ([IO.File]::ReadAllText("$ico.source")) (Get-SnipITIconSourceStamp)
+            Should-Be ([IO.File]::ReadAllText("$ico.source")) $stamp
         } finally {
             $script:AppHomeDir = $priorHome
             $script:SnipIconEnsuredPath = $priorEnsured
