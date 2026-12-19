@@ -6854,7 +6854,6 @@ Describe 'Task 7 authoritative annotation draft close cleanup' {
         Should-Be $observed.After ($observed.Before + 1)
         Should-Be $observed.Context.Draft $null
         Should-Be $observed.Context.Interaction $null
-        Should-BeFalse $observed.Context.EditorState.Drawing
     }
 }
 
@@ -9207,13 +9206,11 @@ $null = Show-PreviewWindow -Bitmap $bmp -TestAction {
 
                 $expectedTopId = $kit.State.Annotations[1].Id
                 Should-Be $kit.Context.SelectedAnnotationId $expectedTopId
-                Should-Be $kit.State.SelectionId $expectedTopId
                 Should-Be $kit.State.UndoStack.Count $historyBeforeSelection
                 Should-Be $kit.PropertyIsland.Visibility ([System.Windows.Visibility]::Visible)
 
                 & $raiseCanvasClick ([System.Windows.Point]::new(500,400))
                 Should-Be $kit.Context.SelectedAnnotationId $null
-                Should-Be $kit.State.SelectionId $null
                 Should-Be $kit.State.UndoStack.Count $historyBeforeSelection
             } finally {
                 & $clearCanvasContent
@@ -9529,25 +9526,18 @@ $null = Show-PreviewWindow -Bitmap $bmp -TestAction {
                     Should-BeTrue ($null -ne $kit.Context.Draft)
                     Should-Be $kit.Context.Draft.Kind 'Annotation'
                     Should-Be $kit.Context.Draft.Tool $case.SemanticTool
-                    Should-BeTrue ([object]::ReferenceEquals(
-                        $kit.Context.Draft,$kit.State.Draft))
                     Should-BeTrue ($null -ne $kit.Context.Interaction)
                     Should-Be $kit.Context.Interaction.Kind 'Annotation'
                     Should-Be $kit.Context.Interaction.Mode 'Create'
                     Should-BeTrue ([object]::ReferenceEquals(
                         $kit.Context.Draft,$kit.Context.Interaction.Draft))
-                    Should-BeTrue $kit.State.Drawing
-                    Should-BeTrue ([object]::ReferenceEquals(
-                        $kit.Context.Draft.Visual,$kit.State.DraftRect))
+                    Should-BeTrue ($null -ne $kit.Context.Draft.Visual)
 
                     $firstEscape = & $raiseCanvasKey ([System.Windows.Input.Key]::Escape)
                     Should-BeTrue $firstEscape.Handled
                     Should-Be $kit.Context.CommandRouter.LastCommand 'CancelDraft'
                     Should-Be $kit.Context.Draft $null
                     Should-Be $kit.Context.Interaction $null
-                    Should-Be $kit.State.Draft $null
-                    Should-BeFalse $kit.State.Drawing
-                    Should-Be $kit.State.DraftRect $null
                     Should-Be $kit.Context.Annotations.Count $annotationCount
                     Should-Be $kit.Context.UndoStack.Count $historyCount
                     Should-Be $kit.Context.ActiveTool $case.Tool
@@ -10315,7 +10305,7 @@ $null = Show-PreviewWindow -Bitmap $bmp -TestAction {
 
             & $kit.HandleMouseDown ([System.Windows.Point]::new(120,130)) `
                 ([System.Windows.Point]::new(120,130))
-            Should-Be $kit.State.DrawingTool 'ellipse'
+            Should-Be $kit.Context.Draft.Tool 'ellipse'
             & $kit.UpdateDraw ([System.Windows.Point]::new(260,240))
             & $kit.FinishDraw
             Should-Be $kit.State.Annotations.Count 1
@@ -10342,7 +10332,7 @@ $null = Show-PreviewWindow -Bitmap $bmp -TestAction {
 
             & $kit.HandleMouseDown ([System.Windows.Point]::new(300,300)) `
                 ([System.Windows.Point]::new(300,300))
-            Should-Be $kit.State.DrawingTool 'line'
+            Should-Be $kit.Context.Draft.Tool 'line'
             & $kit.UpdateDraw ([System.Windows.Point]::new(500,420))
             & $kit.FinishDraw
             Should-Be $kit.State.Annotations.Count 1
@@ -10366,7 +10356,7 @@ $null = Show-PreviewWindow -Bitmap $bmp -TestAction {
             Should-Be $kit.Context.ActiveTool 'Pen'
             & $kit.HandleMouseDown ([System.Windows.Point]::new(200,200)) `
                 ([System.Windows.Point]::new(200,200))
-            Should-Be $kit.State.DrawingTool 'pen'
+            Should-Be $kit.Context.Draft.Tool 'pen'
             # The middle sample is one pixel from the previous one, so the
             # min-distance filter must drop it.
             foreach ($sample in @(@(210,200), @(210,201), @(230,220), @(250,200))) {
@@ -10402,7 +10392,7 @@ $null = Show-PreviewWindow -Bitmap $bmp -TestAction {
             Should-Be $kit.Context.ActiveTool 'Steps'
             & $kit.HandleMouseDown ([System.Windows.Point]::new(200,200)) `
                 ([System.Windows.Point]::new(200,200))
-            Should-BeFalse $kit.State.Drawing
+            Should-Be $kit.Context.Draft $null
             Should-Be $kit.State.Annotations.Count 1
             $first = $kit.State.Annotations[0]
             Should-Be $first.Kind 'Step'
@@ -10465,7 +10455,7 @@ $null = Show-PreviewWindow -Bitmap $bmp -TestAction {
                 # honest obscuring changes pixels near it.
                 & $kit.HandleMouseDown ([System.Windows.Point]::new(460,150)) `
                     ([System.Windows.Point]::new(460,150))
-                Should-Be $kit.State.DrawingTool $case.Tool
+                Should-Be $kit.Context.Draft.Tool $case.Tool
                 & $kit.UpdateDraw ([System.Windows.Point]::new(560,250))
                 & $kit.FinishDraw
                 Should-Be $kit.State.Annotations.Count 1
@@ -10950,8 +10940,8 @@ $null = Show-PreviewWindow -Bitmap $bmp -TestAction {
             $kit.HighlightBtn.IsChecked = $true
             $countBefore = $kit.HighlightLayer.Children.Count
             & $kit.HandleMouseDown ([System.Windows.Point]::new(100, 100)) ([System.Windows.Point]::new(100, 100))
-            Should-BeTrue $kit.State.Drawing
-            Should-Be $kit.State.DrawingTool 'highlight'
+            Should-Be $kit.Context.Draft.Kind 'Annotation'
+            Should-Be $kit.Context.Draft.Tool 'highlight'
             & $kit.FinishDraw
             $kit.HighlightBtn.IsChecked = $false
         }
@@ -10978,14 +10968,14 @@ $null = Show-PreviewWindow -Bitmap $bmp -TestAction {
             $kit.HighlightBtn.IsChecked = $true
             # Bitmap is 1200x800, so (-50,-50) is out of bounds
             & $kit.HandleMouseDown ([System.Windows.Point]::new(-50, -50)) ([System.Windows.Point]::new(-50, -50))
-            Should-BeFalse $kit.State.Drawing
+            Should-Be $kit.Context.Draft $null
             $kit.HighlightBtn.IsChecked = $false
         }
         It 'click while EditingText is ignored (no tool dispatch)' {
             $kit.State.EditingText = $true
             $kit.HighlightBtn.IsChecked = $true
             & $kit.HandleMouseDown ([System.Windows.Point]::new(10, 10)) ([System.Windows.Point]::new(10, 10))
-            Should-BeFalse $kit.State.Drawing
+            Should-Be $kit.Context.Draft $null
             $kit.State.EditingText = $false
             $kit.HighlightBtn.IsChecked = $false
         }

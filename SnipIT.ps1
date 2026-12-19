@@ -13280,18 +13280,11 @@ function Show-PreviewWindow {
         Annotations  = $previewContext.Annotations
         UndoStack    = $previewContext.UndoStack
         RedoStack    = $previewContext.RedoStack
-        SelectionId  = $previewContext.SelectedAnnotationId
-        CropRectangle = $previewContext.CropRectangle
-        Draft        = $previewContext.Draft
         ActiveColor  = $script:SnipMarkDefaultColor
         # False until the user picks a colour. Until then, while the active
         # colour is still the coral default, the highlighter draws in
         # $highlightDefaultColor instead.
         ColorPicked  = $false
-        Drawing      = $false
-        DrawingTool  = $null
-        AnchorCanvas = $null
-        DraftRect    = $null
         EditingText  = $false
         Zoom         = 1.0
         # Pan (Hand) mode: active when no annotation tool is checked.
@@ -13500,7 +13493,6 @@ function Show-PreviewWindow {
             if ($null -eq $selected) {
                 if ($null -ne $previewContext.SelectedAnnotationId) {
                     $previewContext.SelectedAnnotationId = $null
-                    $state.SelectionId = $null
                 }
                 break layout
             }
@@ -13916,8 +13908,7 @@ function Show-PreviewWindow {
         $previewContext.Annotations.Clear()
         $previewContext.Annotations.AddRange($snapshot.Annotations)
         $previewContext.CropRectangle = $snapshot.CropRectangle
-        $state.CropRectangle = $previewContext.CropRectangle
-        $previewContext.Draft = $null; $state.Draft = $null
+        $previewContext.Draft = $null
         $previewContext.Interaction = $null
         if ($null -eq (Get-PreviewAnnotationById $previewContext.SelectedAnnotationId)) {
             # Through the one selection setter, so Duplicate/Delete and the
@@ -13926,7 +13917,6 @@ function Show-PreviewWindow {
                 & $setSelectedAnnotation $null | Out-Null
             } else {
                 $previewContext.SelectedAnnotationId = $null
-                $state.SelectionId = $null
             }
         }
         Render-Annotations
@@ -14208,24 +14198,17 @@ function Show-PreviewWindow {
     }.GetNewClosure()
 
     # Context owns annotation draft semantics and the active interaction.
-    # The legacy state fields are kept as reference mirrors for older preview
-    # helpers and the interactive harness; no caller writes them independently.
     $setAnnotationDraft = {
         param([AllowNull()]$Draft)
         $clearedAnnotation = $null -eq $Draft -and
             $null -ne $previewContext.Draft -and
             $previewContext.Draft.Kind -eq 'Annotation'
         $previewContext.Draft = $Draft
-        $state.Draft = $Draft
         if ($null -eq $Draft) {
             if ($null -ne $previewContext.Interaction -and
                 $previewContext.Interaction.Kind -eq 'Annotation') {
                 $previewContext.Interaction = $null
             }
-            $state.Drawing = $false
-            $state.DrawingTool = $null
-            $state.AnchorCanvas = $null
-            $state.DraftRect = $null
             if ($clearedAnnotation) {
                 $previewContext.AnnotationDraftClearCount++
             }
@@ -14236,10 +14219,6 @@ function Show-PreviewWindow {
             Mode = 'Create'
             Draft = $Draft
         }
-        $state.Drawing = $true
-        $state.DrawingTool = $Draft.Tool
-        $state.AnchorCanvas = $Draft.Anchor
-        $state.DraftRect = $Draft.Visual
     }.GetNewClosure()
 
     # Maps a draw-tool token onto the property-row bucket that owns its
@@ -14714,7 +14693,6 @@ function Show-PreviewWindow {
             $Id = $null
         }
         $previewContext.SelectedAnnotationId = $Id
-        $state.SelectionId = $Id
         $win.FindName('DuplicateBtn').IsEnabled = `
             -not [string]::IsNullOrWhiteSpace($Id)
         $win.FindName('DeleteBtn').IsEnabled = `
@@ -14866,7 +14844,6 @@ function Show-PreviewWindow {
                 Preset=$previewContext.ToolProperties.Crop.Preset
                 ResizeHandle=$resizeHandle
             }
-            $state.Draft=$previewContext.Draft
             $previewContext.Interaction=[pscustomobject]@{Kind='Crop'}
             try{$highlightLayer.CaptureMouse()|Out-Null}catch{}
             Render-PreviewInteraction
@@ -14885,7 +14862,6 @@ function Show-PreviewWindow {
             Kind='Crop'; Anchor=$anchor; BaseCandidate=$baseCandidate
             Candidate=$candidate; Preset=$previewContext.ToolProperties.Crop.Preset
         }
-        $state.Draft = $previewContext.Draft
         $previewContext.Interaction = [pscustomobject]@{ Kind='Crop' }
         try { $highlightLayer.CaptureMouse() | Out-Null } catch {}
         Render-PreviewInteraction
@@ -14952,7 +14928,6 @@ function Show-PreviewWindow {
             Kind='Crop'; Anchor=$null; BaseCandidate=$baseCandidate
             Candidate=$candidate; Preset=$Preset
         }
-        $state.Draft = $previewContext.Draft
         foreach ($item in @($previewContext.PropertyControls.Aspect.MenuItems.Values)) {
             $item.IsChecked = [string]$item.Header -eq $Preset
         }
@@ -14961,7 +14936,7 @@ function Show-PreviewWindow {
 
     $cancelCropDraft = {
         if ($null -ne $previewContext.Draft -and $previewContext.Draft.Kind -eq 'Crop') {
-            $previewContext.Draft = $null; $state.Draft = $null
+            $previewContext.Draft = $null
             $previewContext.Interaction = $null
             try { $highlightLayer.ReleaseMouseCapture() } catch {}
             Render-PreviewInteraction
@@ -14979,9 +14954,8 @@ function Show-PreviewWindow {
         if (-not (Test-PreviewCropEqual $previewContext.CropRectangle $applied)) {
             Snapshot-State
             $previewContext.CropRectangle = $applied
-            $state.CropRectangle = $applied
         }
-        $previewContext.Draft = $null; $state.Draft = $null
+        $previewContext.Draft = $null
         $previewContext.Interaction = $null
         try { $highlightLayer.ReleaseMouseCapture() } catch {}
         Render-PreviewInteraction
@@ -14994,7 +14968,6 @@ function Show-PreviewWindow {
         $previewContext.CropRectangle = Set-SnipCrop -Action Reset `
             -Candidate $previewContext.CropRectangle `
             -SourceWidth $Bitmap.Width -SourceHeight $Bitmap.Height
-        $state.CropRectangle = $previewContext.CropRectangle
         Render-PreviewInteraction
     }.GetNewClosure()
 
@@ -15169,7 +15142,7 @@ function Show-PreviewWindow {
 
     $highlightLayer.Add_MouseLeftButtonDown({
         & $handleMouseDown ($_.GetPosition($highlightLayer)) ($_.GetPosition($scroller))
-        if ($state.Panning -or $state.Drawing -or $state.EditingText -or
+        if ($state.Panning -or $state.EditingText -or
             $null -ne $previewContext.Interaction -or $null -ne $previewContext.Draft) {
             $_.Handled = $true
         }
