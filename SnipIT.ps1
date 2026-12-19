@@ -3203,75 +3203,19 @@ function Copy-SnipAnnotation {
     $kind = Get-SnipRecordValue -InputObject $Annotation -Name Kind
     $geometry = Get-SnipRecordValue -InputObject $Annotation -Name Geometry
     $id = [string](Get-SnipRecordValue -InputObject $Annotation -Name Id)
-    if (-not [string]::IsNullOrWhiteSpace([string]$kind) -and $null -ne $geometry) {
-        if ([string]::IsNullOrWhiteSpace($id)) {
-            throw [ArgumentException]::new(
-                'A canonical annotation must already own a nonempty stable Id.', 'Annotation')
-        }
-        $arguments = @{
-            Kind = [string]$kind
-            Geometry = $geometry
-            Color = [string](Get-SnipRecordValue -InputObject $Annotation -Name Color -Default '')
-            StrokeWidth = [double](Get-SnipRecordValue -InputObject $Annotation -Name StrokeWidth -Default 1.0)
-            Opacity = [double](Get-SnipRecordValue -InputObject $Annotation -Name Opacity -Default 1.0)
-            Properties = Get-SnipRecordValue -InputObject $Annotation -Name Properties -Default ([ordered]@{})
-            Z = [double](Get-SnipRecordValue -InputObject $Annotation -Name Z -Default 0)
-            Id = $id
-        }
-        return New-SnipAnnotation @arguments
+    if ([string]::IsNullOrWhiteSpace([string]$kind) -or $null -eq $geometry) {
+        throw [ArgumentException]::new('An annotation must own a Kind and a Geometry.', 'Annotation')
     }
-
-    $legacyType = [string](Get-SnipRecordValue -InputObject $Annotation -Name Type -Required)
-    $x = [int](Get-SnipRecordValue -InputObject $Annotation -Name X -Required)
-    $y = [int](Get-SnipRecordValue -InputObject $Annotation -Name Y -Required)
-    $width = [int](Get-SnipRecordValue -InputObject $Annotation -Name W -Required)
-    $height = [int](Get-SnipRecordValue -InputObject $Annotation -Name H -Required)
-    $properties = [ordered]@{}
-    switch ($legacyType.ToLowerInvariant()) {
-        'highlight' {
-            $canonicalKind = 'Highlight'
-            $canonicalGeometry = [pscustomobject]@{
-                Type='Bounds'; X=$x; Y=$y; Width=$width; Height=$height
-            }
-        }
-        'rect' {
-            $canonicalKind = 'Rectangle'
-            $canonicalGeometry = [pscustomobject]@{
-                Type='Bounds'; X=$x; Y=$y; Width=$width; Height=$height
-            }
-        }
-        'arrow' {
-            $canonicalKind = 'Arrow'
-            $canonicalGeometry = [pscustomobject]@{
-                Type='Line'
-                Start=[pscustomobject]@{X=$x;Y=$y}
-                End=[pscustomobject]@{X=($x + $width);Y=($y + $height)}
-            }
-        }
-        'text' {
-            $canonicalKind = 'Text'
-            $canonicalGeometry = [pscustomobject]@{
-                Type='TextBounds'; X=$x; Y=$y; Width=$width; Height=$height
-            }
-            $properties.Text = Get-SnipRecordValue -InputObject $Annotation -Name Text
-            $properties.FontSize = Get-SnipRecordValue -InputObject $Annotation -Name FontSize -Default 0
-        }
-        default {
-            throw [ArgumentException]::new("Unsupported legacy annotation type '$legacyType'.", 'Annotation')
-        }
+    if ([string]::IsNullOrWhiteSpace($id)) {
+        throw [ArgumentException]::new(
+            'A canonical annotation must already own a nonempty stable Id.', 'Annotation')
     }
-
-    $arguments = @{
-        Kind = $canonicalKind
-        Geometry = $canonicalGeometry
-        Color = [string](Get-SnipRecordValue -InputObject $Annotation -Name Color -Default '')
-        StrokeWidth = [double](Get-SnipRecordValue -InputObject $Annotation -Name StrokeWidth -Default 1.0)
-        Opacity = [double](Get-SnipRecordValue -InputObject $Annotation -Name Opacity -Default 1.0)
-        Properties = $properties
-        Z = [double](Get-SnipRecordValue -InputObject $Annotation -Name Z -Default 0)
-    }
-    if (-not [string]::IsNullOrWhiteSpace($id)) { $arguments.Id = $id }
-    New-SnipAnnotation @arguments
+    New-SnipAnnotation -Kind ([string]$kind) -Geometry $geometry `
+        -Color ([string](Get-SnipRecordValue -InputObject $Annotation -Name Color -Default '')) `
+        -StrokeWidth ([double](Get-SnipRecordValue -InputObject $Annotation -Name StrokeWidth -Default 1.0)) `
+        -Opacity ([double](Get-SnipRecordValue -InputObject $Annotation -Name Opacity -Default 1.0)) `
+        -Properties (Get-SnipRecordValue -InputObject $Annotation -Name Properties -Default ([ordered]@{})) `
+        -Z ([double](Get-SnipRecordValue -InputObject $Annotation -Name Z -Default 0)) -Id $id
 }
 
 # Annotation records are values: no code changes one in place. An edit makes a
@@ -3280,7 +3224,7 @@ function Copy-SnipAnnotation {
 # the list. That is what lets history, the canvas visuals and the export share
 # records instead of copying them. A record is shareable as is when it is not
 # a dictionary and carries a nonempty Kind and Id and a Geometry; anything else
-# (legacy shapes, records without an Id) goes through Copy-SnipAnnotation.
+# goes through Copy-SnipAnnotation.
 function Test-SnipSharedAnnotation {
     param([AllowNull()] $Annotation)
     if ($null -eq $Annotation -or $Annotation -is [System.Collections.IDictionary]) {
@@ -3430,21 +3374,17 @@ function Get-SnipAnnotationHitView {
 
     $kind = Get-SnipRecordValue -InputObject $Annotation -Name Kind
     $geometry = Get-SnipRecordValue -InputObject $Annotation -Name Geometry
-    if (-not [string]::IsNullOrWhiteSpace([string]$kind) -and $null -ne $geometry) {
-        $id = [string](Get-SnipRecordValue -InputObject $Annotation -Name Id)
-        if ([string]::IsNullOrWhiteSpace($id)) {
-            throw [ArgumentException]::new(
-                'A canonical annotation must own a nonempty stable Id.', 'Annotation')
-        }
-        return [pscustomobject]@{
-            Geometry = $geometry
-            Z = [double](Get-SnipRecordValue -InputObject $Annotation -Name Z -Default 0)
-        }
+    $id = [string](Get-SnipRecordValue -InputObject $Annotation -Name Id)
+    if ([string]::IsNullOrWhiteSpace([string]$kind) -or $null -eq $geometry -or
+        [string]::IsNullOrWhiteSpace($id)) {
+        throw [ArgumentException]::new(
+            'A canonical annotation must own a Kind, a Geometry and a nonempty stable Id.',
+            'Annotation')
     }
-
-    # A legacy record hits where its canonical form would.
-    $canonical = Copy-SnipAnnotation -Annotation $Annotation
-    [pscustomobject]@{ Geometry = $canonical.Geometry; Z = $canonical.Z }
+    [pscustomobject]@{
+        Geometry = $geometry
+        Z = [double](Get-SnipRecordValue -InputObject $Annotation -Name Z -Default 0)
+    }
 }
 
 # Solves one arrow into a shaft segment plus a filled triangular head.
@@ -12734,33 +12674,9 @@ function Set-SnipPreviewResponsiveMode {
     }
 }
 
-function Initialize-SnipPreviewAnnotations {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory)] [System.Collections.IList]$Annotations
-    )
-
-    for ($index = 0; $index -lt $Annotations.Count; $index++) {
-        $annotation = $Annotations[$index]
-        if (Test-SnipSharedAnnotation $annotation) { continue }
-        $kind = Get-SnipRecordValue -InputObject $annotation -Name Kind
-        $geometry = Get-SnipRecordValue -InputObject $annotation -Name Geometry
-        $id = [string](Get-SnipRecordValue -InputObject $annotation -Name Id)
-        if (-not [string]::IsNullOrWhiteSpace([string]$kind) -and
-            $null -ne $geometry -and
-            -not [string]::IsNullOrWhiteSpace($id)) {
-            continue
-        }
-        $Annotations[$index] = Copy-SnipAnnotation -Annotation $annotation
-    }
-    $Annotations
-}
-
 function New-SnipPreviewWindow {
     [CmdletBinding()]
     param([Parameter(Mandatory)] $Context)
-
-    Initialize-SnipPreviewAnnotations -Annotations $Context.Annotations | Out-Null
 
     $window = New-SnipXamlWindow -Name PreviewWindow
     $window.Left = [double]$Context.InitialBounds.X
@@ -13671,8 +13587,6 @@ function Show-PreviewWindow {
     # stable projection. Sorting the wrapper records leaves the authoritative
     # annotation list and its canonical record identities untouched.
     $getOrderedAnnotations = {
-        Initialize-SnipPreviewAnnotations `
-            -Annotations $previewContext.Annotations | Out-Null
         $source = $previewContext.Annotations
         $count = $source.Count
         $ordered = [object[]]::new($count)

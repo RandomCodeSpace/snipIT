@@ -381,43 +381,19 @@ It 'returns an empty ArrayList for an empty input' {
     $r = (New-SnipEditorSnapshot -Annotations @()).Annotations
     ShouldBe $r.Count 0
 }
-It 'normalizes a single legacy highlight annotation' {
-    $src = @([pscustomobject]@{ Type='highlight'; Color='yellow'; X=10; Y=20; W=100; H=50; Text=$null; FontSize=0 })
-    $r = (New-SnipEditorSnapshot -Annotations $src).Annotations
-    ShouldBe $r.Count 1
-    ShouldBe $r[0].Kind 'Highlight'
-    ShouldBe $r[0].Geometry.Type 'Bounds'
-    ShouldBe $r[0].Geometry.X 10
-}
-It 'normalizing a legacy record leaves the original untouched' {
-    $orig = @([pscustomobject]@{ Type='rect'; Color='red'; X=5; Y=5; W=50; H=50; Text=$null; FontSize=0 })
-    $copy = (New-SnipEditorSnapshot -Annotations $orig).Annotations
-    $copy[0].Geometry.X = 999
-    ShouldBe $orig[0].X 5    # original untouched
-    ShouldBe $copy[0].Geometry.X 999
-}
-It 'preserves mixed annotation types (highlight + rect + arrow + text)' {
-    $src = @(
-        [pscustomobject]@{ Type='highlight'; Color='yellow'; X=0;  Y=0;  W=10; H=10; Text=$null;   FontSize=0 }
-        [pscustomobject]@{ Type='rect';      Color='blue';   X=10; Y=10; W=20; H=20; Text=$null;   FontSize=0 }
-        [pscustomobject]@{ Type='arrow';     Color='red';    X=20; Y=20; W=30; H=30; Text=$null;   FontSize=0 }
-        [pscustomobject]@{ Type='text';      Color='green';  X=30; Y=30; W=40; H=40; Text='hello'; FontSize=24 }
-    )
-    $r = (New-SnipEditorSnapshot -Annotations $src).Annotations
-    ShouldBe $r.Count 4
-    ShouldBe $r[0].Kind 'Highlight'
-    ShouldBe $r[1].Kind 'Rectangle'
-    ShouldBe $r[2].Kind 'Arrow'
-    ShouldBe $r[3].Kind 'Text'
-    ShouldBe $r[2].Geometry.Type 'Line'
-    ShouldBe $r[2].Geometry.End.X 50
-    ShouldBe $r[3].Properties.Text 'hello'
-    ShouldBe $r[3].Properties.FontSize 24
+It 'rejects the retired Type/X/Y/W/H annotation shape' {
+    $retired = [pscustomobject]@{ Type='rect'; Color='red'; X=5; Y=5; W=50; H=50; Text=$null; FontSize=0 }
+    $message = try { New-SnipEditorSnapshot -Annotations @($retired) | Out-Null; '' } catch { $_.Exception.Message }
+    ShouldBeTrue ($message -like '*must own a Kind and a Geometry*')
 }
 It 'undo-then-redo round trip: a sequence of copies yields identical content' {
     $original = @(
-        [pscustomobject]@{ Type='highlight'; Color='yellow'; X=1; Y=2; W=3; H=4; Text=$null; FontSize=0 }
-        [pscustomobject]@{ Type='text';      Color='red';    X=5; Y=6; W=7; H=8; Text='hi';  FontSize=16 }
+        New-SnipAnnotation -Kind Highlight -Geometry ([pscustomobject]@{
+            Type='Bounds'; X=1; Y=2; Width=3; Height=4 }) -Color yellow -StrokeWidth 1 `
+            -Opacity 1 -Properties ([ordered]@{}) -Z 0
+        New-SnipAnnotation -Kind Text -Geometry ([pscustomobject]@{
+            Type='TextBounds'; X=5; Y=6; Width=7; Height=8 }) -Color red -StrokeWidth 1 `
+            -Opacity 1 -Properties ([ordered]@{ Text='hi'; FontSize=16 }) -Z 0
     )
     $snap1 = (New-SnipEditorSnapshot -Annotations $original).Annotations      # undo entry
     $snap2 = (New-SnipEditorSnapshot -Annotations $snap1).Annotations         # redo entry after "undo"
@@ -425,10 +401,9 @@ It 'undo-then-redo round trip: a sequence of copies yields identical content' {
     ShouldBe $snap3.Count 2
     ShouldBe $snap3[0].Geometry.X 1
     ShouldBe $snap3[1].Properties.Text 'hi'
-    ShouldBe $snap3[0].Id $snap1[0].Id
-    ShouldBe $snap3[1].Id $snap1[1].Id
-    # And the original is untouched throughout
-    ShouldBe $original[0].X 1
+    ShouldBe $snap3[0].Id $original[0].Id
+    ShouldBe $snap3[1].Id $original[1].Id
+    ShouldBeFalse ([object]::ReferenceEquals($snap1, $snap3))
 }
 
 Describe 'Get-ClampedAnnotationRect'
@@ -2458,57 +2433,37 @@ It 'editor snapshots share canonical records and own their list' {
     $live.Clear()
     ShouldBe $snapshot.Annotations.Count 1
 }
-It 'editor snapshots normalize legacy records and keep the ArrayList shape' {
-    $legacyId = [guid]::NewGuid().ToString()
-    $legacy = [pscustomobject]@{
-        Id=$legacyId; Type='arrow'; Color='red'; X=2; Y=3; W=10; H=-2
-        Text=$null; FontSize=0
+It 'editor snapshots copy dictionary records into canonical ones and keep the ArrayList shape' {
+    # A dictionary is not shared (Test-SnipSharedAnnotation); it is copied
+    # into a canonical record that keeps its Id, with the canonical defaults.
+    $dictionary = @{
+        Id='dictionary-rect'; Kind='Rectangle'; Color='red'
+        Geometry=[pscustomobject]@{ Type='Bounds'; X=1; Y=2; Width=10; Height=12 }
     }
     $canonical = New-SnipAnnotation -Kind Text -Geometry ([pscustomobject]@{
         Type='TextBounds'; X=20; Y=30; Width=40; Height=10
     }) -Color='green' -StrokeWidth 1 -Opacity 1 -Properties ([ordered]@{
         Text='hello'; FontSize=14
     }) -Z 5
-    $copy = (New-SnipEditorSnapshot -Annotations @($legacy, $canonical)).Annotations
+    $copy = (New-SnipEditorSnapshot -Annotations @($dictionary, $canonical)).Annotations
 
     ShouldBeTrue ($copy -is [Collections.ArrayList])
     ShouldBe $copy.Count 2
-    ShouldBe $copy[0].Id $legacyId
-    ShouldBe $copy[0].Kind 'Arrow'
-    ShouldBe $copy[0].Geometry.Type 'Line'
-    ShouldBe $copy[0].Geometry.Start.X 2
-    ShouldBe $copy[0].Geometry.End.X 12
-    ShouldBe $copy[0].Geometry.End.Y 1
+    ShouldBeFalse ($copy[0] -is [Collections.IDictionary])
+    ShouldBe $copy[0].Id 'dictionary-rect'
+    ShouldBe $copy[0].Kind 'Rectangle'
+    ShouldBe $copy[0].Geometry.Type 'Bounds'
+    ShouldBe $copy[0].Geometry.Height 12
+    ShouldBe $copy[0].StrokeWidth 1
+    ShouldBe $copy[0].Opacity 1
+    ShouldBeFalse ($null -eq $copy[0].Properties)
+    ShouldBe $copy[0].Z 0
     ShouldBe $copy[1].Id $canonical.Id
     ShouldBeTrue ([object]::ReferenceEquals($canonical, $copy[1]))
-}
-It 'normalizes no-ID legacy records once with stable IDs and canonical defaults' {
-    $legacy = @(
-        [pscustomobject]@{Type='rect';Color='red';X=1;Y=2;W=10;H=12;Text=$null;FontSize=0}
-        [pscustomobject]@{Type='arrow';Color='green';X=20;Y=22;W=5;H=6;Text=$null;FontSize=0}
-    )
-    $normalized = (New-SnipEditorSnapshot -Annotations $legacy).Annotations
-    $firstId = [guid]::Empty
-    $secondId = [guid]::Empty
-    ShouldBeTrue ([guid]::TryParse([string]$normalized[0].Id, [ref]$firstId))
-    ShouldBeTrue ([guid]::TryParse([string]$normalized[1].Id, [ref]$secondId))
-    ShouldBeFalse ($normalized[0].Id -eq $normalized[1].Id)
-    ShouldBe $normalized[0].Kind 'Rectangle'
-    ShouldBe $normalized[0].Geometry.Type 'Bounds'
-    ShouldBe $normalized[1].Kind 'Arrow'
-    ShouldBe $normalized[1].Geometry.Type 'Line'
-    foreach ($annotation in $normalized) {
-        ShouldBe $annotation.StrokeWidth 1
-        ShouldBe $annotation.Opacity 1
-        ShouldBeFalse ($null -eq $annotation.Properties)
-        ShouldBe $annotation.Z 0
-    }
 
-    $again = (New-SnipEditorSnapshot -Annotations $normalized).Annotations
-    ShouldBe $again[0].Id $normalized[0].Id
-    ShouldBe $again[1].Id $normalized[1].Id
-    ShouldBe (Select-SnipAnnotation -Annotations $again -ImageX 5 -ImageY 5 -Tolerance 0) $again[0].Id
-    ShouldBe (Find-SnipAnnotation -Annotations $again -ImageX 22 -ImageY 24 -Tolerance 1).Id $again[1].Id
+    $again = (New-SnipEditorSnapshot -Annotations $copy).Annotations
+    ShouldBeTrue ([object]::ReferenceEquals($copy[0], $again[0]))
+    ShouldBe (Select-SnipAnnotation -Annotations $again -ImageX 5 -ImageY 5 -Tolerance 0) 'dictionary-rect'
 }
 It 'editor snapshots preserve IDs, share records and isolate the crop record' {
     $annotation = New-SnipAnnotation -Kind Pen -Geometry ([pscustomobject]@{
@@ -2599,21 +2554,29 @@ It 'Find-SnipAnnotation uses half-open bounds and segment tolerance' {
     ShouldBe (Find-SnipAnnotation -Annotations @($line) -ImageX 35 -ImageY 12 -Tolerance 1) $null
     ShouldBe (Find-SnipAnnotation -Annotations @($line) -ImageX 35 -ImageY 12 -Tolerance 2).Id $line.Id
 }
-It 'Find-SnipAnnotation accepts current legacy highlight rect arrow and text records' {
-    $legacy = @(
-        [pscustomobject]@{Id='legacy-highlight';Type='highlight';Color='yellow';X=0;Y=0;W=10;H=10;Text=$null;FontSize=0;Z=0}
-        [pscustomobject]@{Id='legacy-rect';Type='rect';Color='red';X=20;Y=0;W=10;H=10;Text=$null;FontSize=0;Z=0}
-        [pscustomobject]@{Id='legacy-arrow';Type='arrow';Color='green';X=40;Y=0;W=10;H=10;Text=$null;FontSize=0;Z=0}
-        [pscustomobject]@{Id='legacy-text';Type='text';Color='white';X=60;Y=0;W=20;H=10;Text='hello';FontSize=14;Z=0}
+It 'Find-SnipAnnotation hits highlight rect arrow and text records' {
+    $records = @(
+        New-SnipAnnotation -Id 'hit-highlight' -Kind Highlight -Geometry ([pscustomobject]@{
+            Type='Bounds'; X=0; Y=0; Width=10; Height=10 }) -Color yellow -StrokeWidth 1 `
+            -Opacity 1 -Properties ([ordered]@{}) -Z 0
+        New-SnipAnnotation -Id 'hit-rect' -Kind Rectangle -Geometry ([pscustomobject]@{
+            Type='Bounds'; X=20; Y=0; Width=10; Height=10 }) -Color red -StrokeWidth 1 `
+            -Opacity 1 -Properties ([ordered]@{}) -Z 0
+        New-SnipAnnotation -Id 'hit-arrow' -Kind Arrow -Geometry ([pscustomobject]@{
+            Type='Line'; Start=[pscustomobject]@{X=40;Y=0}; End=[pscustomobject]@{X=50;Y=10} }) `
+            -Color green -StrokeWidth 1 -Opacity 1 -Properties ([ordered]@{}) -Z 0
+        New-SnipAnnotation -Id 'hit-text' -Kind Text -Geometry ([pscustomobject]@{
+            Type='TextBounds'; X=60; Y=0; Width=20; Height=10 }) -Color white -StrokeWidth 1 `
+            -Opacity 1 -Properties ([ordered]@{ Text='hello'; FontSize=14 }) -Z 0
     )
-    $probes = @(
-        @{X=5;Y=5;Id='legacy-highlight';Kind='Highlight'}
-        @{X=25;Y=5;Id='legacy-rect';Kind='Rectangle'}
-        @{X=45;Y=5;Id='legacy-arrow';Kind='Arrow'}
-        @{X=65;Y=5;Id='legacy-text';Kind='Text'}
-    )
-    foreach ($probe in $probes) {
-        $hit = Find-SnipAnnotation -Annotations $legacy -ImageX $probe.X -ImageY $probe.Y -Tolerance 1
+    ForEachCase @(
+        @{X=5;Y=5;Id='hit-highlight';Kind='Highlight'}
+        @{X=25;Y=5;Id='hit-rect';Kind='Rectangle'}
+        @{X=45;Y=5;Id='hit-arrow';Kind='Arrow'}
+        @{X=65;Y=5;Id='hit-text';Kind='Text'}
+    ) {
+        param($probe)
+        $hit = Find-SnipAnnotation -Annotations $records -ImageX $probe.X -ImageY $probe.Y -Tolerance 1
         ShouldBe $hit.Id $probe.Id
         ShouldBe $hit.Kind $probe.Kind
     }

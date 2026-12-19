@@ -8960,7 +8960,7 @@ $null = Show-PreviewWindow -Bitmap $bmp -TestAction {
             Should-Be $kit.State.ActiveStudioTool 'Select'
         }
 
-        It 'render and zoom preserve canonical record identity while legacy normalization runs once' {
+        It 'render and zoom preserve canonical record identity' {
             try {
                 & $clearCanvasContent
                 $record = New-SnipAnnotation -Kind Rectangle -Geometry ([pscustomobject]@{
@@ -8980,21 +8980,6 @@ $null = Show-PreviewWindow -Bitmap $bmp -TestAction {
                     $record,$kit.Context.Annotations[0]))
                 Should-Be ($kit.Context.Annotations[0] |
                     ConvertTo-Json -Depth 20 -Compress) $semanticBefore
-
-                $kit.Context.Annotations.Clear()
-                $legacyRecord = [pscustomobject]@{
-                    Type='highlight'; Color='Yellow'; X=4; Y=6; W=30; H=20
-                    Text=$null; FontSize=0
-                }
-                $kit.Context.Annotations.Add($legacyRecord) | Out-Null
-                & $kit.Render
-                $normalized = $kit.Context.Annotations[0]
-                Should-BeFalse ([string]::IsNullOrWhiteSpace([string]$normalized.Id))
-                Should-BeFalse ([object]::ReferenceEquals($legacyRecord,$normalized))
-                & $kit.Render
-                Should-BeTrue ([object]::ReferenceEquals(
-                    $normalized,$kit.Context.Annotations[0]))
-                Should-Be $kit.Context.Annotations[0].Id $normalized.Id
             } finally {
                 & $clearCanvasContent
             }
