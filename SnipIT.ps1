@@ -163,9 +163,6 @@ public static class Native {
     // Cursor pos in screen pixels
     [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT p);
 
-    // GDI cleanup for handles returned by Bitmap.GetHbitmap()
-    [DllImport("gdi32.dll")] public static extern bool DeleteObject(IntPtr hObject);
-
     // Shell change notification. Explorer caches the bitmap it drew for a
     // shortcut and does not re-read the icon source just because that file's
     // bytes changed under an unchanged path, so a regenerated SnipIT.ico stays
@@ -703,6 +700,102 @@ public class HotkeyWindow : NativeWindow {
 }
 '@
 
+# Monitor enumeration for the display-topology cache, the DWM wait the capture
+# path uses, and a display-change counter the widget polls.
+$script:SnipCaptureNativeSource = @'
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using Microsoft.Win32;
+
+public static class SnipCaptureNative {
+    public sealed class Monitor {
+        public string DeviceName;
+        public int X, Y, Width, Height, WorkX, WorkY, WorkWidth, WorkHeight;
+        public uint DpiX, DpiY;
+        public bool IsPrimary;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct RECT { public int Left, Top, Right, Bottom; }
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct MONITORINFOEX {
+        public int cbSize; public RECT rcMonitor; public RECT rcWork; public uint dwFlags;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string szDevice;
+    }
+    delegate bool MonitorEnumProc(IntPtr monitor, IntPtr hdc, IntPtr clip, IntPtr data);
+    [DllImport("user32.dll")]
+    static extern bool EnumDisplayMonitors(IntPtr hdc, IntPtr clip, MonitorEnumProc proc, IntPtr data);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern bool GetMonitorInfo(IntPtr monitor, ref MONITORINFOEX info);
+    [DllImport("shcore.dll")]
+    static extern int GetDpiForMonitor(IntPtr monitor, int dpiType, out uint dpiX, out uint dpiY);
+
+    // What Screen.AllScreens reports (same calls), without its cache, which is
+    // only invalidated when this thread pumps a WM_DISPLAYCHANGE. DPI is the
+    // effective DPI, 96 when the call fails.
+    public static Monitor[] GetMonitors() {
+        var list = new List<Monitor>(4);
+        MonitorEnumProc proc = (handle, hdc, clip, data) => {
+            var info = new MONITORINFOEX();
+            info.cbSize = Marshal.SizeOf(typeof(MONITORINFOEX));
+            if (!GetMonitorInfo(handle, ref info)) { return true; }
+            uint dpiX, dpiY;
+            try {
+                if (GetDpiForMonitor(handle, 0, out dpiX, out dpiY) != 0) { dpiX = 96; dpiY = 96; }
+            } catch (Exception) { dpiX = 96; dpiY = 96; }
+            list.Add(new Monitor {
+                DeviceName = info.szDevice,
+                X = info.rcMonitor.Left, Y = info.rcMonitor.Top,
+                Width = info.rcMonitor.Right - info.rcMonitor.Left,
+                Height = info.rcMonitor.Bottom - info.rcMonitor.Top,
+                WorkX = info.rcWork.Left, WorkY = info.rcWork.Top,
+                WorkWidth = info.rcWork.Right - info.rcWork.Left,
+                WorkHeight = info.rcWork.Bottom - info.rcWork.Top,
+                DpiX = dpiX, DpiY = dpiY,
+                IsPrimary = (info.dwFlags & 1) != 0
+            });
+            return true;
+        };
+        EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, proc, IntPtr.Zero);
+        GC.KeepAlive(proc);
+        return list.ToArray();
+    }
+
+    // Everything a topology is built from, as one comparable string.
+    public static string GetLayoutKey(Monitor[] monitors) {
+        var key = new StringBuilder(96 * monitors.Length);
+        foreach (var m in monitors) {
+            key.Append(m.DeviceName).Append('|').Append(m.X).Append(',').Append(m.Y).Append(',')
+               .Append(m.Width).Append(',').Append(m.Height).Append('|').Append(m.WorkX).Append(',')
+               .Append(m.WorkY).Append(',').Append(m.WorkWidth).Append(',').Append(m.WorkHeight)
+               .Append('|').Append(m.DpiX).Append(',').Append(m.DpiY).Append('|')
+               .Append(m.IsPrimary ? '1' : '0').Append(';');
+        }
+        return key.ToString();
+    }
+
+    // Blocks until DWM presents its next frame: after own windows are hidden,
+    // the composed desktop the grab reads no longer contains them.
+    [DllImport("dwmapi.dll")]
+    public static extern int DwmFlush();
+
+    // Bumped on every display or work-area change, so a poller (the widget)
+    // can tell "nothing changed" from one integer read. Handlers are compiled:
+    // SystemEvents may raise them where no PowerShell runspace exists.
+    static long displayGeneration;
+    static int watching;
+    public static long DisplayGeneration { get { return Interlocked.Read(ref displayGeneration); } }
+    public static void WatchDisplayChanges() {
+        if (Interlocked.Exchange(ref watching, 1) == 1) { return; }
+        SystemEvents.DisplaySettingsChanged += (sender, e) => Interlocked.Increment(ref displayGeneration);
+        SystemEvents.UserPreferenceChanged += (sender, e) => Interlocked.Increment(ref displayGeneration);
+    }
+}
+'@
+
 $script:SnipNativeSources = @(
     $script:SnipDpiBootstrapSource
     $script:SnipConsoleHiderSource
@@ -711,6 +804,7 @@ $script:SnipNativeSources = @(
     $script:SnipPixelKernelsSource
     $script:SnipTrayPaintingSource
     $script:SnipHotkeyWindowSource
+    $script:SnipCaptureNativeSource
 )
 
 # 'InMemory', 'Present' (already compiled in this process) or 'Failed', with the
@@ -749,7 +843,12 @@ function Get-SnipNativeReferencePath {
     foreach ($name in 'System.Windows.Forms', 'System.Windows.Forms.Primitives',
         'System.ComponentModel.Primitives', 'System.Drawing.Common',
         'System.Drawing.Primitives', 'System.Private.Windows.GdiPlus',
-        'System.Private.Windows.Core') {
+        'System.Private.Windows.Core', 'Microsoft.Win32.SystemEvents',
+        # Reference assemblies, as Add-Type itself resolves these names: once
+        # any reference is named it no longer adds the ones List<T> and
+        # Interlocked need (SnipCaptureNative).
+        'ref\System.Runtime', 'ref\System.Collections',
+        'ref\System.Runtime.InteropServices', 'ref\System.Threading') {
         $path = Join-Path $PSHOME "$name.dll"
         if ([System.IO.File]::Exists($path)) { $path }
     }
@@ -8444,109 +8543,17 @@ function Get-SnipMonitorFriendlyNameMap {
     $map
 }
 
-# Monitor enumeration for the display-topology cache, plus the DWM wait the
-# capture path uses. Kept apart from [Native] and compiled on first use (or by
-# Initialize-SnipCaptureWarmup), so it can be cached on its own.
-$script:SnipCaptureNativeSource = @'
-using System;
-using System.Collections.Generic;
-using System.Runtime.InteropServices;
-using System.Text;
-using System.Threading;
-using Microsoft.Win32;
+$script:SnipCaptureNativeReady = $false
 
-public static class SnipCaptureNative {
-    public sealed class Monitor {
-        public string DeviceName;
-        public int X, Y, Width, Height, WorkX, WorkY, WorkWidth, WorkHeight;
-        public uint DpiX, DpiY;
-        public bool IsPrimary;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    struct RECT { public int Left, Top, Right, Bottom; }
-    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-    struct MONITORINFOEX {
-        public int cbSize; public RECT rcMonitor; public RECT rcWork; public uint dwFlags;
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string szDevice;
-    }
-    delegate bool MonitorEnumProc(IntPtr monitor, IntPtr hdc, IntPtr clip, IntPtr data);
-    [DllImport("user32.dll")]
-    static extern bool EnumDisplayMonitors(IntPtr hdc, IntPtr clip, MonitorEnumProc proc, IntPtr data);
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-    static extern bool GetMonitorInfo(IntPtr monitor, ref MONITORINFOEX info);
-    [DllImport("shcore.dll")]
-    static extern int GetDpiForMonitor(IntPtr monitor, int dpiType, out uint dpiX, out uint dpiY);
-
-    // What Screen.AllScreens reports (same calls), without its cache, which is
-    // only invalidated when this thread pumps a WM_DISPLAYCHANGE. DPI is the
-    // effective DPI, 96 when the call fails.
-    public static Monitor[] GetMonitors() {
-        var list = new List<Monitor>(4);
-        MonitorEnumProc proc = (handle, hdc, clip, data) => {
-            var info = new MONITORINFOEX();
-            info.cbSize = Marshal.SizeOf(typeof(MONITORINFOEX));
-            if (!GetMonitorInfo(handle, ref info)) { return true; }
-            uint dpiX, dpiY;
-            try {
-                if (GetDpiForMonitor(handle, 0, out dpiX, out dpiY) != 0) { dpiX = 96; dpiY = 96; }
-            } catch (Exception) { dpiX = 96; dpiY = 96; }
-            list.Add(new Monitor {
-                DeviceName = info.szDevice,
-                X = info.rcMonitor.Left, Y = info.rcMonitor.Top,
-                Width = info.rcMonitor.Right - info.rcMonitor.Left,
-                Height = info.rcMonitor.Bottom - info.rcMonitor.Top,
-                WorkX = info.rcWork.Left, WorkY = info.rcWork.Top,
-                WorkWidth = info.rcWork.Right - info.rcWork.Left,
-                WorkHeight = info.rcWork.Bottom - info.rcWork.Top,
-                DpiX = dpiX, DpiY = dpiY,
-                IsPrimary = (info.dwFlags & 1) != 0
-            });
-            return true;
-        };
-        EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, proc, IntPtr.Zero);
-        GC.KeepAlive(proc);
-        return list.ToArray();
-    }
-
-    // Everything a topology is built from, as one comparable string.
-    public static string GetLayoutKey(Monitor[] monitors) {
-        var key = new StringBuilder(96 * monitors.Length);
-        foreach (var m in monitors) {
-            key.Append(m.DeviceName).Append('|').Append(m.X).Append(',').Append(m.Y).Append(',')
-               .Append(m.Width).Append(',').Append(m.Height).Append('|').Append(m.WorkX).Append(',')
-               .Append(m.WorkY).Append(',').Append(m.WorkWidth).Append(',').Append(m.WorkHeight)
-               .Append('|').Append(m.DpiX).Append(',').Append(m.DpiY).Append('|')
-               .Append(m.IsPrimary ? '1' : '0').Append(';');
-        }
-        return key.ToString();
-    }
-
-    // Blocks until DWM presents its next frame: after own windows are hidden,
-    // the composed desktop the grab reads no longer contains them.
-    [DllImport("dwmapi.dll")]
-    public static extern int DwmFlush();
-
-    // Bumped on every display or work-area change, so a poller (the widget)
-    // can tell "nothing changed" from one integer read. Handlers are compiled:
-    // SystemEvents may raise them where no PowerShell runspace exists.
-    static long displayGeneration;
-    static int watching;
-    public static long DisplayGeneration { get { return Interlocked.Read(ref displayGeneration); } }
-    public static void WatchDisplayChanges() {
-        if (Interlocked.Exchange(ref watching, 1) == 1) { return; }
-        SystemEvents.DisplaySettingsChanged += (sender, e) => Interlocked.Increment(ref displayGeneration);
-        SystemEvents.UserPreferenceChanged += (sender, e) => Interlocked.Increment(ref displayGeneration);
-    }
-}
-'@
-
+# SnipCaptureNative is compiled with the other native types at the top of the
+# file; this only starts its display-change counter, once.
 function Initialize-SnipCaptureNative {
-    if ($null -ne ('SnipCaptureNative' -as [type])) { return }
-    Add-Type -TypeDefinition $script:SnipCaptureNativeSource -ReferencedAssemblies @(
-        'System.Runtime', 'System.Collections', 'System.Runtime.InteropServices',
-        'System.Threading', [Microsoft.Win32.SystemEvents].Assembly.Location)
+    if ($script:SnipCaptureNativeReady) { return }
+    if ($null -eq ('SnipCaptureNative' -as [type])) {
+        throw "SnipIT's native helpers are not compiled: $script:SnipNativeCompileError"
+    }
     [SnipCaptureNative]::WatchDisplayChanges()
+    $script:SnipCaptureNativeReady = $true
 }
 
 function Get-SnipMonitorDescriptors {
@@ -8859,7 +8866,7 @@ function New-ScreenBitmap {
 
 function Initialize-SnipCaptureWarmup {
     # Pays the one-time costs of the capture path ahead of the first capture,
-    # so it is as fast as the fifth: compiling SnipCaptureNative, the display
+    # so it is as fast as the fifth: the display-change watch, the display
     # topology with its WMI monitor names, the remote-session probes, the
     # first DWM wait, and a first full-size grab and conversion (GDI+, WPF
     # imaging and the large allocations; about 100 ms of work). Meant
