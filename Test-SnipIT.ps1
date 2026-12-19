@@ -4502,7 +4502,6 @@ It 'treats a non-positive timeout as watchdog disabled' {
 Describe 'Test-SnipRemoteSession'
 # Every probe answers "local" unless a test says otherwise.
 $script:LocalProbes = @{
-    CitrixProtocol = { $null }
     SessionName = 'Console'
     Probe = { $false }
     RenderTier = { 2 }
@@ -4511,15 +4510,15 @@ It 'honours SNIPIT_REMOTE_SESSION=1 and =0 over every probe' {
     $p = $script:LocalProbes
     ShouldBeTrue (Test-SnipRemoteSession -Override '1' @p)
     ShouldBeTrue (Test-SnipRemoteSession -Override 'true' @p)
-    ShouldBeFalse (Test-SnipRemoteSession -Override '0' -CitrixProtocol { 1 } `
+    ShouldBeFalse (Test-SnipRemoteSession -Override '0' `
         -SessionName 'ICA-CGP#1' -Probe { $true } -RenderTier { 0 })
-    ShouldBeFalse (Test-SnipRemoteSession -Override 'FALSE' -CitrixProtocol { 2 } `
+    ShouldBeFalse (Test-SnipRemoteSession -Override 'FALSE' `
         -SessionName 'RDP-Tcp#3' -Probe { $true } -RenderTier { 0 })
 }
 It 'never runs a probe when the override answers' {
     $state = @{ Calls = 0 }
     $count = { $state.Calls++; $true }.GetNewClosure()
-    ShouldBeFalse (Test-SnipRemoteSession -Override '0' -CitrixProtocol $count `
+    ShouldBeFalse (Test-SnipRemoteSession -Override '0' `
         -SessionName '' -Probe $count -RenderTier $count)
     ShouldBe $state.Calls 0
 }
@@ -4527,15 +4526,6 @@ It 'is local when every probe says local' {
     $p = $script:LocalProbes
     ShouldBeFalse (Test-SnipRemoteSession -Override '' @p)
     ShouldBeFalse (Test-SnipRemoteSession -Override 'maybe' @p)
-}
-It 'trusts Citrix WFGetActiveProtocol for ICA and RDP, not for the console' {
-    $p = $script:LocalProbes.Clone()
-    $p.CitrixProtocol = { 1 }
-    ShouldBeTrue (Test-SnipRemoteSession -Override '' @p)
-    $p.CitrixProtocol = { 2 }
-    ShouldBeTrue (Test-SnipRemoteSession -Override '' @p)
-    $p.CitrixProtocol = { 0 }
-    ShouldBeFalse (Test-SnipRemoteSession -Override '' @p)
 }
 It 'reads ICA- and RDP- session names when SM_REMOTESESSION says local' {
     $p = $script:LocalProbes.Clone()
@@ -4559,9 +4549,11 @@ It 'falls back to SM_REMOTESESSION, then render tier 0' {
     ShouldBeFalse (Test-SnipRemoteSession -Override '' @p)
 }
 It 'skips a probe that throws or returns nothing' {
-    ShouldBeFalse (Test-SnipRemoteSession -Override '' -CitrixProtocol { throw 'no wfapi' } `
+    ShouldBeFalse (Test-SnipRemoteSession -Override '' `
         -SessionName 'Console' -Probe { throw 'no forms' } -RenderTier { })
-    ShouldBeTrue (Test-SnipRemoteSession -Override '' -CitrixProtocol { throw 'no wfapi' } `
+    ShouldBeFalse (Test-SnipRemoteSession -Override '' `
+        -SessionName 'Console' -Probe { $false } -RenderTier { throw 'no WPF' })
+    ShouldBeTrue (Test-SnipRemoteSession -Override '' `
         -SessionName 'Console' -Probe { throw 'no forms' } -RenderTier { 0 })
 }
 It 'reads the environment override and SESSIONNAME by default' {
@@ -4569,12 +4561,12 @@ It 'reads the environment override and SESSIONNAME by default' {
     $savedSession = $env:SESSIONNAME
     try {
         $env:SNIPIT_REMOTE_SESSION = '1'
-        ShouldBeTrue (Test-SnipRemoteSession -CitrixProtocol { $null } -Probe { $false } -RenderTier { 2 })
+        ShouldBeTrue (Test-SnipRemoteSession -Probe { $false } -RenderTier { 2 })
         $env:SNIPIT_REMOTE_SESSION = '0'
-        ShouldBeFalse (Test-SnipRemoteSession -CitrixProtocol { 1 } -Probe { $true } -RenderTier { 0 })
+        ShouldBeFalse (Test-SnipRemoteSession -Probe { $true } -RenderTier { 0 })
         $env:SNIPIT_REMOTE_SESSION = ''
         $env:SESSIONNAME = 'ICA-CGP#7'
-        ShouldBeTrue (Test-SnipRemoteSession -CitrixProtocol { $null } -Probe { $false } -RenderTier { 2 })
+        ShouldBeTrue (Test-SnipRemoteSession -Probe { $false } -RenderTier { 2 })
     } finally {
         $env:SNIPIT_REMOTE_SESSION = $savedOverride
         $env:SESSIONNAME = $savedSession
