@@ -2819,6 +2819,35 @@ function Get-ClampedAnnotationRect {
     [pscustomobject]@{ X = $nx; Y = $ny; Width = $nw; Height = $nh }
 }
 
+# The resize handle of -Bounds whose centre lies within -Tolerance of (X, Y):
+# one of the four corners or four edge midpoints by name, or $null.
+function Find-SnipHandleAt {
+    param(
+        [Parameter(Mandatory)] $Bounds,
+        [Parameter(Mandatory)] [double]$X,
+        [Parameter(Mandatory)] [double]$Y,
+        [Parameter(Mandatory)] [double]$Tolerance
+    )
+    $left = [double]$Bounds.X; $top = [double]$Bounds.Y
+    $width = [double]$Bounds.Width; $height = [double]$Bounds.Height
+    $centers = [ordered]@{
+        TopLeft = @($left, $top)
+        Top = @(($left + ($width / 2.0)), $top)
+        TopRight = @(($left + $width), $top)
+        Right = @(($left + $width), ($top + ($height / 2.0)))
+        BottomRight = @(($left + $width), ($top + $height))
+        Bottom = @(($left + ($width / 2.0)), ($top + $height))
+        BottomLeft = @($left, ($top + $height))
+        Left = @($left, ($top + ($height / 2.0)))
+    }
+    foreach ($entry in $centers.GetEnumerator()) {
+        $dx = $X - $entry.Value[0]
+        $dy = $Y - $entry.Value[1]
+        if ([math]::Sqrt($dx * $dx + $dy * $dy) -le $Tolerance) { return [string]$entry.Key }
+    }
+    $null
+}
+
 function Get-SnipZoomAnchoredOffset {
     # Scroll offset that puts image pixel (ImageX, ImageY) back under the
     # cursor once the zoom has been applied and laid out. The image does not
@@ -5882,6 +5911,21 @@ function Invoke-SnipPreviewTransfer {
         $errorRecord = $surfaceResult.ErrorRecord
     } catch {
         $result = 'Failed'
+        $errorRecord = $_
+    } finally {
+        if (-not $ownership.Accepted) {
+            try { Invoke-SnipResourceDispose -Resource $Bitmap }
+            catch { if ($null -eq $errorRecord) { $errorRecord = $_ } }
+        }
+    }
+
+    [pscustomobject][ordered]@{
+        Result = $result
+        OwnershipTransferred = [bool]$ownership.Accepted
+        ErrorRecord = $errorRecord
+    }
+}
+
 # Asks a surface to close with -Result: through its Close scriptblock, or its
 # Close() method with RequestedResult set first. $false when it has neither.
 function Close-SnipSurfaceObject {
@@ -5914,21 +5958,6 @@ function Start-SnipPendingRequest {
     $Coordinator.PendingRequest = $null
     $Coordinator.Phase = 'CaptureStarting'
     Send-SnipCapturePump -Coordinator $Coordinator
-}
-
-        $errorRecord = $_
-    } finally {
-        if (-not $ownership.Accepted) {
-            try { Invoke-SnipResourceDispose -Resource $Bitmap }
-            catch { if ($null -eq $errorRecord) { $errorRecord = $_ } }
-        }
-    }
-
-    [pscustomobject][ordered]@{
-        Result = $result
-        OwnershipTransferred = [bool]$ownership.Accepted
-        ErrorRecord = $errorRecord
-    }
 }
 
 function Set-SnipAuxiliarySurface {
@@ -11332,25 +11361,17 @@ function Set-SnipPreviewMenuStyle {
         PopupKeyRouteHandler = $null
         PopupKeyRouteAttached = $false
         PopupKeyRouteAttachCount = 0
-        PopupKeyRouteInvocationCount = 0
-        LastPopupKeyOrigin = $null
-        LastPopupRouteCommand = $null
         LastPopupRouteHandled = $false
         HandlersAttached = $true
     }
     $popupKeyRouteHandler = [System.Windows.Input.KeyEventHandler]({
         param($sender,$eventArgs)
-        $lifecycle.PopupKeyRouteInvocationCount++
-        $lifecycle.LastPopupKeyOrigin = $eventArgs.OriginalSource
         $previousRouteMenu = $Context.PopupRouteMenu
         $Context.PopupRouteMenu = $Menu
         try {
             if ($null -ne $Context.RoutePreviewKeyDown) {
                 & $Context.RoutePreviewKeyDown $eventArgs
             }
-            $lifecycle.LastPopupRouteCommand = if ($null -ne $Context.CommandRouter) {
-                $Context.CommandRouter.LastCommand
-            } else { $null }
         } finally {
             $lifecycle.LastPopupRouteHandled = [bool]$eventArgs.Handled
             $Context.PopupRouteMenu = $previousRouteMenu
@@ -12615,6 +12636,50 @@ function Get-SnipInspectorColorName {
     $colorName
 }
 
+# The box an annotation covers in image pixels: its bounds, or the box around
+# a line's ends or a stroke's points (at least 1 x 1). $null for an empty stroke.
+function Get-PreviewAnnotationBounds {
+    param($Annotation)
+    if ($null -eq $Annotation -or $null -eq $Annotation.Geometry) { return $null }
+    $geometry = $Annotation.Geometry
+    switch ([string]$geometry.Type) {
+        { $_ -in @('Bounds','TextBounds','StepBounds') } {
+            return [pscustomobject]@{
+                X=[double]$geometry.X; Y=[double]$geometry.Y
+                Width=[double]$geometry.Width; Height=[double]$geometry.Height
+            }
+        }
+        'Line' {
+            $left = [math]::Min([double]$geometry.Start.X,[double]$geometry.End.X)
+            $top = [math]::Min([double]$geometry.Start.Y,[double]$geometry.End.Y)
+            return [pscustomobject]@{
+                X=$left; Y=$top
+                Width=[math]::Max(1.0,[math]::Abs([double]$geometry.End.X-[double]$geometry.Start.X))
+                Height=[math]::Max(1.0,[math]::Abs([double]$geometry.End.Y-[double]$geometry.Start.Y))
+            }
+        }
+        'Points' {
+            $points = @($geometry.Points)
+            if ($points.Count -eq 0) { return $null }
+            $left = [double]$points[0].X; $right = $left
+            $top = [double]$points[0].Y; $bottom = $top
+            foreach ($point in $points) {
+                $pointX = [double]$point.X; $pointY = [double]$point.Y
+                if ($pointX -lt $left) { $left = $pointX }
+                if ($pointX -gt $right) { $right = $pointX }
+                if ($pointY -lt $top) { $top = $pointY }
+                if ($pointY -gt $bottom) { $bottom = $pointY }
+            }
+            return [pscustomobject]@{
+                X=$left; Y=$top
+                Width=[math]::Max(1.0,$right-$left)
+                Height=[math]::Max(1.0,$bottom-$top)
+            }
+        }
+    }
+    $null
+}
+
 # Kind, position and size text for the selected annotation's inspector.
 function Get-SnipSelectionReadout {
     [CmdletBinding()]
@@ -12625,35 +12690,7 @@ function Get-SnipSelectionReadout {
     foreach ($annotation in $Context.Annotations) {
         if ([string]$annotation.Id -eq $selectedId) { $selectedRecord = $annotation; break }
     }
-    $geometry = $null
-    if ($null -ne $selectedRecord) {
-        $sourceGeometry = $selectedRecord.Geometry
-        if ($sourceGeometry.Type -in @('Bounds','TextBounds','StepBounds')) {
-            $geometry = $sourceGeometry
-        } elseif ($sourceGeometry.Type -eq 'Line') {
-            $geometry = [pscustomobject]@{
-                X=[math]::Min($sourceGeometry.Start.X,$sourceGeometry.End.X)
-                Y=[math]::Min($sourceGeometry.Start.Y,$sourceGeometry.End.Y)
-                Width=[math]::Max(1,[math]::Abs($sourceGeometry.End.X-$sourceGeometry.Start.X))
-                Height=[math]::Max(1,[math]::Abs($sourceGeometry.End.Y-$sourceGeometry.Start.Y))
-            }
-        } elseif ($sourceGeometry.Type -eq 'Points' -and @($sourceGeometry.Points).Count -gt 0) {
-            $minimumX = [double]::PositiveInfinity; $maximumX = [double]::NegativeInfinity
-            $minimumY = [double]::PositiveInfinity; $maximumY = [double]::NegativeInfinity
-            foreach ($point in $sourceGeometry.Points) {
-                $pointX = [double]$point.X; $pointY = [double]$point.Y
-                if ($pointX -lt $minimumX) { $minimumX = $pointX }
-                if ($pointX -gt $maximumX) { $maximumX = $pointX }
-                if ($pointY -lt $minimumY) { $minimumY = $pointY }
-                if ($pointY -gt $maximumY) { $maximumY = $pointY }
-            }
-            $geometry = [pscustomobject]@{
-                X=$minimumX; Y=$minimumY
-                Width=[math]::Max(1,$maximumX-$minimumX)
-                Height=[math]::Max(1,$maximumY-$minimumY)
-            }
-        }
-    }
+    $geometry = Get-PreviewAnnotationBounds $selectedRecord
     [pscustomobject]@{
         Kind = if ($null -ne $selectedRecord) {
             "Selected: $([string]$selectedRecord.Kind)"
@@ -13236,27 +13273,12 @@ function New-SnipPreviewWindow {
         Undo=$undo; Redo=$redo
     }
     $Context.Shell = [pscustomobject][ordered]@{
-        Window=$window; StudioRoot=$window.FindName('StudioRoot'); Scroller=$window.FindName('Scroller')
-        ImageHost=$window.FindName('ImageHost'); PreviewImage=$window.FindName('PreviewImage')
-        AnnotationLayer=$window.FindName('AnnotationLayer')
-        InteractionLayer=$window.FindName('InteractionLayer')
-        SelectionLayer=$window.FindName('SelectionLayer')
-        HighlightLayer=$window.FindName('HighlightLayer')
+        Window=$window; StudioRoot=$window.FindName('StudioRoot')
         PropertyIsland=$window.FindName('PropertyIsland')
-        ToolDock=$window.FindName('PreviewToolRail'); ViewportIsland=$window.FindName('ViewportIsland')
-        StatusIsland=$window.FindName('StatusIsland'); ToolPanel=$toolRail
         PropertyPanel=$window.FindName('PropertyPanel')
-        CoordinateText=$window.FindName('CoordinateText'); ZoomOutButton=$window.FindName('ZoomOutBtn')
-        ZoomInButton=$window.FindName('ZoomInBtn'); StatusText=$window.FindName('StatusText')
-        PreviewTopBar=$window.FindName('PreviewTopBar')
-        PreviewToolRail=$window.FindName('PreviewToolRail'); ToolRailPanel=$toolRail
-        PreviewActionTray=$window.FindName('PreviewActionTray')
-        PreviewFooter=$window.FindName('PreviewFooter')
-        PreviewActionToolBar=$actionBar
-        PreviewInspector=$window.FindName('PreviewInspector')
-        PreviewStatusBar=$window.FindName('PreviewStatusBar')
-        CaptureTitleText=$window.FindName('CaptureTitleText')
-        CaptureSubtitleText=$window.FindName('DimText')
+        ToolDock=$window.FindName('PreviewToolRail'); ToolRailPanel=$toolRail
+        ViewportIsland=$window.FindName('ViewportIsland')
+        StatusIsland=$window.FindName('StatusIsland'); StatusText=$window.FindName('StatusText')
     }
     $setPropertyIslandPresentation = ${function:Set-SnipPropertyIsland}
     $Context.ApplyPropertyPresentation = {
@@ -13279,10 +13301,9 @@ function New-SnipPreviewWindow {
             -FocusedRole $FocusedRole -EditorState $EditorState `
             -Key $Key -Modifiers @($Modifiers)
     }.GetNewClosure()
-    $clearStatus = {
-        $result = Invoke-SnipPresentationIntent `
-            -State $Context.PresentationState `
-            -Intent ([pscustomobject]@{ Type='ClearStatus' })
+    $applyStatusIntent = {
+        param($Intent)
+        $result = Invoke-SnipPresentationIntent -State $Context.PresentationState -Intent $Intent
         $Context.PresentationState = $result.State
         foreach ($effect in @($result.Effects)) {
             if ([string]$effect.Name -eq 'RefreshStatus') {
@@ -13290,21 +13311,16 @@ function New-SnipPreviewWindow {
             }
         }
     }.GetNewClosure()
+    $clearStatus = {
+        & $applyStatusIntent ([pscustomobject]@{ Type='ClearStatus' })
+    }.GetNewClosure()
     $setStatus = {
         param([string]$Text, [string]$Kind = 'Info')
         if ([string]::IsNullOrWhiteSpace($Text)) {
             & $clearStatus
             return
         }
-        $result = Invoke-SnipPresentationIntent `
-            -State $Context.PresentationState `
-            -Intent ([pscustomobject]@{ Type='SetStatus'; Kind=$Kind; Text=$Text })
-        $Context.PresentationState = $result.State
-        foreach ($effect in @($result.Effects)) {
-            if ([string]$effect.Name -eq 'RefreshStatus') {
-                Set-SnipPreviewStatusPresentation -Context $Context
-            }
-        }
+        & $applyStatusIntent ([pscustomobject]@{ Type='SetStatus'; Kind=$Kind; Text=$Text })
     }.GetNewClosure()
     $Context.ClearStatus = $clearStatus
     $Context.SetStatus = $setStatus
@@ -13507,64 +13523,9 @@ function Show-PreviewWindow {
     }
     $previewContext.EditorState = $state
 
-    function script:Get-DisplayedImageBounds {
-        # Canvas coordinates are in natural image-pixel space — the
-        # LayoutTransform only affects rendering, not local coords. Image
-        # and Canvas are both sized to Bitmap.Width x Bitmap.Height.
-        [pscustomobject]@{
-            X     = 0
-            Y     = 0
-            W     = $Bitmap.Width
-            H     = $Bitmap.Height
-            Scale = 1.0
-        }
-    }
-
     function script:To-WpfColor {
         param([int]$A, [int]$R, [int]$G, [int]$B)
         [System.Windows.Media.Color]::FromArgb($A, $R, $G, $B)
-    }
-
-    function script:Get-PreviewAnnotationBounds {
-        param($Annotation)
-        if ($null -eq $Annotation -or $null -eq $Annotation.Geometry) { return $null }
-        $geometry = $Annotation.Geometry
-        switch ([string]$geometry.Type) {
-            { $_ -in @('Bounds','TextBounds','StepBounds') } {
-                return [pscustomobject]@{
-                    X=[double]$geometry.X; Y=[double]$geometry.Y
-                    Width=[double]$geometry.Width; Height=[double]$geometry.Height
-                }
-            }
-            'Line' {
-                $left = [math]::Min([double]$geometry.Start.X,[double]$geometry.End.X)
-                $top = [math]::Min([double]$geometry.Start.Y,[double]$geometry.End.Y)
-                return [pscustomobject]@{
-                    X=$left; Y=$top
-                    Width=[math]::Max(1.0,[math]::Abs([double]$geometry.End.X-[double]$geometry.Start.X))
-                    Height=[math]::Max(1.0,[math]::Abs([double]$geometry.End.Y-[double]$geometry.Start.Y))
-                }
-            }
-            'Points' {
-                $points = @($geometry.Points)
-                if ($points.Count -eq 0) { return $null }
-                $left = [double]$points[0].X; $right = $left
-                $top = [double]$points[0].Y; $bottom = $top
-                foreach ($point in $points) {
-                    $pointX = [double]$point.X; $pointY = [double]$point.Y
-                    if ($pointX -lt $left) { $left = $pointX }
-                    if ($pointX -gt $right) { $right = $pointX }
-                    if ($pointY -lt $top) { $top = $pointY }
-                    if ($pointY -gt $bottom) { $bottom = $pointY }
-                }
-                return [pscustomobject]@{
-                    X=$left; Y=$top
-                    Width=[math]::Max(1.0,$right-$left)
-                    Height=[math]::Max(1.0,$bottom-$top)
-                }
-            }
-        }
-        $null
     }
 
     function script:Get-PreviewAnnotationById {
@@ -14166,12 +14127,7 @@ function Show-PreviewWindow {
         if ($null -ne $previewContext.RefreshTitleBlock) {
             & $previewContext.RefreshTitleBlock
         }
-        if ($null -ne $syncPresentationCommandState) {
-            & $syncPresentationCommandState | Out-Null
-            return
-        }
-        $win.FindName('UndoBtn').IsEnabled = $previewContext.UndoStack.Count -gt 0
-        $win.FindName('RedoBtn').IsEnabled = $previewContext.RedoStack.Count -gt 0
+        & $syncPresentationCommandState | Out-Null
     }
 
     function script:Restore-State {
@@ -14773,8 +14729,6 @@ function Show-PreviewWindow {
 
     $openText = {
         param([System.Windows.Point]$P)
-        $b = Get-DisplayedImageBounds
-        if (-not $b) { return $null }
 
         # Locals the inner $commit closure needs to capture. PS's chained
         # GetNewClosure() does not propagate outer-closure captures into a
@@ -14785,7 +14739,6 @@ function Show-PreviewWindow {
         $hlLayerL  = $highlightLayer
         $textBtnL  = $textBtn
         $paletteL  = $palette
-        $bL        = $b
         $getNextAnnotationZL = $getNextAnnotationZ
 
         # The Text tool's inspector values: size, weight and plate.
@@ -14832,9 +14785,10 @@ function Show-PreviewWindow {
             try { $winL.Focus() | Out-Null } catch {}
             [void]$hlLayerL.Children.Remove($tb)
             if ([string]::IsNullOrWhiteSpace($text)) { return }
-            $imgX = [int][math]::Round(($P.X - $bL.X) / $bL.Scale)
-            $imgY = [int][math]::Round(($P.Y - $bL.Y) / $bL.Scale)
-            $fontSize = [int][math]::Round([double]$textStyleL.FontSize / $bL.Scale)
+            # The canvas is in image pixels: the zoom is a LayoutTransform.
+            $imgX = [int][math]::Round([double]$P.X)
+            $imgY = [int][math]::Round([double]$P.Y)
+            $fontSize = [int][math]::Round([double]$textStyleL.FontSize)
             Snapshot-State
             $textProperties = [ordered]@{ Text=$text; FontSize=$fontSize }
             $textWidth = [math]::Max(1,[int][math]::Ceiling(
@@ -14907,11 +14861,8 @@ function Show-PreviewWindow {
         }
         & $setAnnotationDraft $null
         try { $highlightLayer.ReleaseMouseCapture() } catch {}
-        $b = Get-DisplayedImageBounds
-        if (-not $b) {
-            Render-PreviewInteraction
-            return
-        }
+        # The canvas is in image pixels (the zoom is a LayoutTransform), so the
+        # draft converts by rounding alone.
         $candidate = $draft.Candidate
         if ($draft.Tool -in @('arrow','line')) {
             $start = $candidate.Geometry.Start
@@ -14921,10 +14872,10 @@ function Show-PreviewWindow {
                 Render-PreviewInteraction
                 return
             }
-            $x1 = [int][math]::Round(($start.X - $b.X) / $b.Scale)
-            $y1 = [int][math]::Round(($start.Y - $b.Y) / $b.Scale)
-            $x2 = [int][math]::Round(($end.X - $b.X) / $b.Scale)
-            $y2 = [int][math]::Round(($end.Y - $b.Y) / $b.Scale)
+            $x1 = [int][math]::Round([double]$start.X)
+            $y1 = [int][math]::Round([double]$start.Y)
+            $x2 = [int][math]::Round([double]$end.X)
+            $y2 = [int][math]::Round([double]$end.Y)
             Snapshot-State
             [void]$previewContext.Annotations.Add((New-SnipAnnotation `
                 -Kind ([string]$candidate.Kind) `
@@ -14944,9 +14895,9 @@ function Show-PreviewWindow {
             foreach ($point in $candidate.Geometry.Points) {
                 $imagePoints.Add([pscustomobject]@{
                     X = [int][math]::Max(0,[math]::Min($maxX,
-                        [math]::Round(([double]$point.X - $b.X) / $b.Scale)))
+                        [math]::Round([double]$point.X)))
                     Y = [int][math]::Max(0,[math]::Min($maxY,
-                        [math]::Round(([double]$point.Y - $b.Y) / $b.Scale)))
+                        [math]::Round([double]$point.Y)))
                 })
             }
             # One tap is a dot, not a stroke; drop it rather than store a
@@ -14969,12 +14920,10 @@ function Show-PreviewWindow {
             Render-PreviewInteraction
             return
         }
-        $canvasX = [double]$candidate.Geometry.X
-        $canvasY = [double]$candidate.Geometry.Y
-        $rawX = [int][math]::Round(($canvasX - $b.X) / $b.Scale)
-        $rawY = [int][math]::Round(($canvasY - $b.Y) / $b.Scale)
-        $rawW = [int][math]::Round($candidate.Geometry.Width  / $b.Scale)
-        $rawH = [int][math]::Round($candidate.Geometry.Height / $b.Scale)
+        $rawX = [int][math]::Round([double]$candidate.Geometry.X)
+        $rawY = [int][math]::Round([double]$candidate.Geometry.Y)
+        $rawW = [int][math]::Round([double]$candidate.Geometry.Width)
+        $rawH = [int][math]::Round([double]$candidate.Geometry.Height)
         $clamped = Get-ClampedAnnotationRect -X $rawX -Y $rawY -Width $rawW -Height $rawH `
             -BitmapWidth $Bitmap.Width -BitmapHeight $Bitmap.Height
         Snapshot-State
@@ -14994,11 +14943,9 @@ function Show-PreviewWindow {
     # creation order at render time, so deleting or undoing one renumbers the rest.
     $placeStep = {
         param([System.Windows.Point]$P)
-        $b = Get-DisplayedImageBounds
-        if (-not $b) { return $null }
         $toolProperties = & $getToolProperties 'step'
-        $centerX = ([double]$P.X - $b.X) / $b.Scale
-        $centerY = ([double]$P.Y - $b.Y) / $b.Scale
+        $centerX = [double]$P.X
+        $centerY = [double]$P.Y
         $badge = Get-SnipStepBadgeGeometry -CenterX $centerX -CenterY $centerY `
             -StrokeWidth ([double]$toolProperties.Width)
         $clamped = Get-ClampedAnnotationRect -X $badge.X -Y $badge.Y `
@@ -15058,28 +15005,7 @@ function Show-PreviewWindow {
         }
         $bounds = Get-PreviewAnnotationBounds $annotation
         if ($null -eq $bounds) { return $null }
-        $centers = [ordered]@{
-            TopLeft=@(([double]$bounds.X),([double]$bounds.Y))
-            Top=@(([double]$bounds.X+([double]$bounds.Width/2.0)),([double]$bounds.Y))
-            TopRight=@(([double]$bounds.X+[double]$bounds.Width),([double]$bounds.Y))
-            Right=@(([double]$bounds.X+[double]$bounds.Width),
-                ([double]$bounds.Y+([double]$bounds.Height/2.0)))
-            BottomRight=@(([double]$bounds.X+[double]$bounds.Width),
-                ([double]$bounds.Y+[double]$bounds.Height))
-            Bottom=@(([double]$bounds.X+([double]$bounds.Width/2.0)),
-                ([double]$bounds.Y+[double]$bounds.Height))
-            BottomLeft=@(([double]$bounds.X),([double]$bounds.Y+[double]$bounds.Height))
-            Left=@(([double]$bounds.X),
-                ([double]$bounds.Y+([double]$bounds.Height/2.0)))
-        }
-        foreach ($entry in $centers.GetEnumerator()) {
-            $dx=$Point.X-[double]$entry.Value[0]
-            $dy=$Point.Y-[double]$entry.Value[1]
-            if ([math]::Sqrt($dx*$dx+$dy*$dy) -le $tolerance) {
-                return [string]$entry.Key
-            }
-        }
-        $null
+        Find-SnipHandleAt -Bounds $bounds -X $Point.X -Y $Point.Y -Tolerance $tolerance
     }.GetNewClosure()
 
     $beginSelectGesture = {
@@ -15175,27 +15101,7 @@ function Show-PreviewWindow {
         } else { $previewContext.CropRectangle }
         if ($null -eq $crop) { return $null }
         $zoom=[math]::Max(0.05,[double]$layoutScale.ScaleX)
-        $tolerance=7.0/$zoom
-        $centers=[ordered]@{
-            TopLeft=@(([double]$crop.X),([double]$crop.Y))
-            Top=@(([double]$crop.X+([double]$crop.Width/2.0)),([double]$crop.Y))
-            TopRight=@(([double]$crop.X+[double]$crop.Width),([double]$crop.Y))
-            Right=@(([double]$crop.X+[double]$crop.Width),
-                ([double]$crop.Y+([double]$crop.Height/2.0)))
-            BottomRight=@(([double]$crop.X+[double]$crop.Width),
-                ([double]$crop.Y+[double]$crop.Height))
-            Bottom=@(([double]$crop.X+([double]$crop.Width/2.0)),
-                ([double]$crop.Y+[double]$crop.Height))
-            BottomLeft=@(([double]$crop.X),([double]$crop.Y+[double]$crop.Height))
-            Left=@(([double]$crop.X),
-                ([double]$crop.Y+([double]$crop.Height/2.0)))
-        }
-        foreach($entry in $centers.GetEnumerator()){
-            $dx=$Point.X-[double]$entry.Value[0]
-            $dy=$Point.Y-[double]$entry.Value[1]
-            if([math]::Sqrt($dx*$dx+$dy*$dy) -le $tolerance){return [string]$entry.Key}
-        }
-        $null
+        Find-SnipHandleAt -Bounds $crop -X $Point.X -Y $Point.Y -Tolerance (7.0/$zoom)
     }.GetNewClosure()
 
     $beginCropDraft = {
@@ -15446,10 +15352,9 @@ function Show-PreviewWindow {
         )
         if ($state.EditingText) { return }
         if ($state.Panning) { return }
-        $b = Get-DisplayedImageBounds; if (-not $b) { return }
         $p = $HlPoint
-        if ($p.X -lt $b.X -or $p.Y -lt $b.Y -or
-            $p.X -gt $b.X + $b.W -or $p.Y -gt $b.Y + $b.H) { return }
+        if ($p.X -lt 0 -or $p.Y -lt 0 -or
+            $p.X -gt $Bitmap.Width -or $p.Y -gt $Bitmap.Height) { return }
 
         switch ([string]$previewContext.ActiveTool) {
             'Select' { & $beginSelectGesture $p; return }
@@ -16083,9 +15988,9 @@ function Show-PreviewWindow {
                 if (-not $rgb) { continue }
                 $alpha = [int][math]::Round(255.0 *
                     [math]::Max(0.0,[math]::Min(1.0,[double]$a.Opacity)))
+                $markColor = [System.Drawing.Color]::FromArgb($alpha, $rgb.R, $rgb.G, $rgb.B)
                 if ($a.Kind -eq 'Highlight') {
-                    $brush = New-Object System.Drawing.SolidBrush(
-                        [System.Drawing.Color]::FromArgb($alpha, $rgb.R, $rgb.G, $rgb.B))
+                    $brush = New-Object System.Drawing.SolidBrush($markColor)
                     $g.FillRectangle($brush, [int]$a.Geometry.X, [int]$a.Geometry.Y,
                         [int]$a.Geometry.Width, [int]$a.Geometry.Height)
                     $brush.Dispose()
@@ -16101,8 +16006,7 @@ function Show-PreviewWindow {
                         -Height ([int]$a.Geometry.Height) -StrokeWidth ([double]$a.StrokeWidth)
                     if ([bool](Get-SnipRecordValue -InputObject $a.Properties `
                         -Name Fill -Default $false)) {
-                        $fillBrush = New-Object System.Drawing.SolidBrush(
-                            [System.Drawing.Color]::FromArgb($alpha, $rgb.R, $rgb.G, $rgb.B))
+                        $fillBrush = New-Object System.Drawing.SolidBrush($markColor)
                         if ($a.Kind -eq 'Ellipse') {
                             $g.FillEllipse($fillBrush, [single]$shape.X, [single]$shape.Y,
                                 [single]$shape.Width, [single]$shape.Height)
@@ -16112,9 +16016,7 @@ function Show-PreviewWindow {
                         }
                         $fillBrush.Dispose()
                     }
-                    $pen = New-Object System.Drawing.Pen(
-                        [System.Drawing.Color]::FromArgb($alpha, $rgb.R, $rgb.G, $rgb.B),
-                        [single]$a.StrokeWidth)
+                    $pen = New-Object System.Drawing.Pen($markColor, [single]$a.StrokeWidth)
                     if ($a.Kind -eq 'Ellipse') {
                         $g.DrawEllipse($pen, [single]$shape.X, [single]$shape.Y,
                             [single]$shape.Width, [single]$shape.Height)
@@ -16124,9 +16026,7 @@ function Show-PreviewWindow {
                     }
                     $pen.Dispose()
                 } elseif ($a.Kind -in @('Arrow','Line')) {
-                    $strokeColor = [System.Drawing.Color]::FromArgb(
-                        $alpha, $rgb.R, $rgb.G, $rgb.B)
-                    $pen = New-Object System.Drawing.Pen($strokeColor, [single]$a.StrokeWidth)
+                    $pen = New-Object System.Drawing.Pen($markColor, [single]$a.StrokeWidth)
                     $pen.StartCap = [System.Drawing.Drawing2D.LineCap]::Round
                     $pen.EndCap = [System.Drawing.Drawing2D.LineCap]::Round
                     # Same solver as Render-Annotations, so export matches the screen.
@@ -16142,7 +16042,7 @@ function Show-PreviewWindow {
                         $g.DrawLine($pen, [single]$a.Geometry.Start.X,
                             [single]$a.Geometry.Start.Y,
                             [single]$arrowGeometry.ShaftEndX, [single]$arrowGeometry.ShaftEndY)
-                        $headBrush = New-Object System.Drawing.SolidBrush($strokeColor)
+                        $headBrush = New-Object System.Drawing.SolidBrush($markColor)
                         $g.FillPolygon($headBrush, [System.Drawing.PointF[]]@(
                             [System.Drawing.PointF]::new(
                                 [single]$arrowGeometry.TipX, [single]$arrowGeometry.TipY),
@@ -16180,8 +16080,7 @@ function Show-PreviewWindow {
                     if ($textStyle.Weight -eq 'Regular') {
                         $fontStyle = [System.Drawing.FontStyle]::Regular
                     }
-                    $brush = New-Object System.Drawing.SolidBrush(
-                        [System.Drawing.Color]::FromArgb($alpha, $rgb.R, $rgb.G, $rgb.B))
+                    $brush = New-Object System.Drawing.SolidBrush($markColor)
                     $font = New-Object System.Drawing.Font 'Segoe UI', ([single]$textStyle.FontSize),
                         $fontStyle, ([System.Drawing.GraphicsUnit]::Pixel)
                     $g.DrawString([string]$a.Properties.Text, $font, $brush, $textX, $textY)
@@ -16193,8 +16092,7 @@ function Show-PreviewWindow {
                     $bounds = New-Object System.Drawing.RectangleF(
                         [single][int]$a.Geometry.X, [single][int]$a.Geometry.Y,
                         $diameter, [single][int]$a.Geometry.Height)
-                    $badgeBrush = New-Object System.Drawing.SolidBrush(
-                        [System.Drawing.Color]::FromArgb($alpha, $rgb.R, $rgb.G, $rgb.B))
+                    $badgeBrush = New-Object System.Drawing.SolidBrush($markColor)
                     $g.FillEllipse($badgeBrush, $bounds)
                     $ringPen = New-Object System.Drawing.Pen(
                         [System.Drawing.Color]::White,
@@ -16250,9 +16148,7 @@ function Show-PreviewWindow {
                 } elseif ($a.Geometry.Type -eq 'Points') {
                     $points = @($a.Geometry.Points)
                     if ($points.Count -gt 1) {
-                        $pen = New-Object System.Drawing.Pen(
-                            [System.Drawing.Color]::FromArgb($alpha,$rgb.R,$rgb.G,$rgb.B),
-                            [single]$a.StrokeWidth)
+                        $pen = New-Object System.Drawing.Pen($markColor, [single]$a.StrokeWidth)
                         $pen.StartCap = [System.Drawing.Drawing2D.LineCap]::Round
                         $pen.EndCap = [System.Drawing.Drawing2D.LineCap]::Round
                         $pen.LineJoin = [System.Drawing.Drawing2D.LineJoin]::Round
