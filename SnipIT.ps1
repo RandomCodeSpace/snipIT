@@ -16887,6 +16887,14 @@ function Set-SnipHotkeyBinding {
     if ($null -ne $hwndProperty -and $null -ne $hwndProperty.Value) {
         $hwnd = [IntPtr]$hwndProperty.Value
     }
+    # Failures are logged beside the settings file; a context without one
+    # logs to the default diagnostics path.
+    $diagPath = $null
+    $settingsPathProperty = $Context.PSObject.Properties['SettingsPath']
+    if ($null -ne $settingsPathProperty -and
+        -not [string]::IsNullOrWhiteSpace([string]$settingsPathProperty.Value)) {
+        $diagPath = Join-Path (Split-Path $settingsPathProperty.Value -Parent) 'logs\snipit.log'
+    }
 
     $previousBinding = $null
     if ($null -ne $Context.RegisteredHotkey) {
@@ -16940,12 +16948,6 @@ function Set-SnipHotkeyBinding {
             $Context.RegisteredHotkey = $null
         }
 
-        $diagPath = $null
-        $settingsPathProperty = $Context.PSObject.Properties['SettingsPath']
-        if ($null -ne $settingsPathProperty -and
-            -not [string]::IsNullOrWhiteSpace([string]$settingsPathProperty.Value)) {
-            $diagPath = Join-Path (Split-Path $settingsPathProperty.Value -Parent) 'logs\snipit.log'
-        }
         $message = "Hotkey replacement failed: $candidateError"
         if ($rollbackError) { $message += " Rollback failed: $rollbackError" }
         Write-SnipDiag -Message $message -Path $diagPath
@@ -16999,7 +17001,6 @@ function Set-SnipHotkeyBinding {
                 $activeBinding = $null
             }
         }
-        $diagPath = Join-Path (Split-Path $Context.SettingsPath -Parent) 'logs\snipit.log'
         $message = "Hotkey persistence failed: $candidateError"
         if ($rollbackError) { $message += " Rollback failed: $rollbackError" }
         Write-SnipDiag -Message $message -Path $diagPath

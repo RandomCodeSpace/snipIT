@@ -1552,6 +1552,31 @@ Describe 'Hotkey registration and replacement' {
         Should-BeFalse (Test-Path -LiteralPath $blockedSettingsPath)
     }
 
+    It 'logs and rolls back a persistence failure for a context without a settings path' {
+        $context = [pscustomobject]@{
+            Settings = Get-SnipDefaultSettings -PicturesDir $pictures
+            RegisteredHotkey = [pscustomobject]@{ Modifiers = 0x4007; VirtualKey = 0x51 }
+        }
+        $defaultLog = Join-Path ([IO.Path]::GetTempPath()) 'snipit-test-logs\snipit.log'
+        $logBefore = if (Test-Path -LiteralPath $defaultLog) {
+            (Get-Content -Raw -LiteralPath $defaultLog).Length
+        } else { 0 }
+        $registerCalls = [System.Collections.ArrayList]::new()
+        $result = Set-SnipHotkeyBinding -Context $context `
+            -Candidate @{ Modifiers = 0x4007; VirtualKey = 0x56 } `
+            -Register { param($hwnd, $id, $mods, $vk) [void]$registerCalls.Add($vk); $true }.GetNewClosure() `
+            -Unregister { $true }
+
+        Should-BeFalse $result.Success
+        Should-BeTrue $result.CandidateError.StartsWith(
+            'The new hotkey registered but its settings could not be saved')
+        Should-Be $result.ActiveBinding.VirtualKey 0x51
+        Should-Be $context.RegisteredHotkey.VirtualKey 0x51
+        Should-Be ($registerCalls -join ',') '86,81'
+        $logText = (Get-Content -Raw -LiteralPath $defaultLog).Substring($logBefore)
+        Should-BeTrue $logText.Contains('Hotkey persistence failed')
+    }
+
     It 'preserves an unsaved candidate when native cleanup cannot confirm it was removed' {
         $lockedSettingsPath = Join-Path $root 'locked-settings.json'
         $settings = Get-SnipDefaultSettings -PicturesDir $pictures
