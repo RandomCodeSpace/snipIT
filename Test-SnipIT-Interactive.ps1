@@ -673,6 +673,56 @@ Describe 'Fluent theme foundation' {
             Should-BeFalse $dictionary.Contains([System.Windows.Controls.PasswordBox])
         } finally { $window.Close() }
     }
+    It 'covers every Fluent colour key this runtime ships, or leaves it on purpose' {
+        # The Darkroom tables are static, so a Fluent release that adds a
+        # surface or accent key must fail here rather than ship a stock grey or
+        # the Windows accent. A key the tables do not list is fine only when
+        # every colour it holds is one the theme leaves alone by design: fully
+        # transparent, a hue of its own (status colours, the #FF00FF system
+        # placeholders), a near-black smoke or shadow wash, or a neutral wash on
+        # an accent-named key -- and never a member of the Windows accent family.
+        $listed = [System.Collections.Generic.HashSet[string]]::new()
+        foreach ($table in $script:SnipFluentBrushTokens, $script:SnipFluentColorTokens) {
+            foreach ($group in $table.Values) { foreach ($key in -split $group) { [void]$listed.Add($key) } }
+        }
+        foreach ($key in $script:SnipFluentGradientTokens.Keys) { [void]$listed.Add($key) }
+        $accent = [System.Collections.Generic.HashSet[string]]::new()
+        foreach ($property in 'AccentColorDark3', 'AccentColorDark2', 'AccentColorDark1',
+                'AccentColor', 'AccentColorLight1', 'AccentColorLight2', 'AccentColorLight3') {
+            $color = [System.Windows.SystemColors]::$property
+            [void]$accent.Add(('#{0:X2}{1:X2}{2:X2}' -f $color.R, $color.G, $color.B))
+        }
+        $window = & $script:NewStockFluentWindow 'Dark'
+        try {
+            $fluent = $window.Resources.MergedDictionaries[0]
+            Should-BeTrue ($fluent.Count -gt 500)
+            $uncovered = [System.Collections.ArrayList]::new()
+            foreach ($key in @($fluent.Keys)) {
+                $name = [string]$key
+                if ($listed.Contains($name)) { continue }
+                $value = $null
+                try { $value = $fluent[$key] } catch { continue }
+                $colors = if ($value -is [System.Windows.Media.Color]) { @($value) }
+                    elseif ($value -is [System.Windows.Media.SolidColorBrush]) { @($value.Color) }
+                    elseif ($value -is [System.Windows.Media.GradientBrush]) {
+                        @($value.GradientStops | ForEach-Object { $_.Color }) }
+                    else { @() }
+                foreach ($color in $colors) {
+                    $rgb = '#{0:X2}{1:X2}{2:X2}' -f $color.R, $color.G, $color.B
+                    $neutral = $color.R -eq $color.G -and $color.G -eq $color.B
+                    $nearBlack = $neutral -and $color.R -lt 16 -and ($color.A -lt 255 -or $color.R -eq 0)
+                    $leftAlone = $color.A -eq 0 -or -not $neutral -or $nearBlack -or $name -like '*Accent*'
+                    if ($accent.Contains($rgb) -or -not $leftAlone) {
+                        [void]$uncovered.Add("$name = $color")
+                        break
+                    }
+                }
+            }
+            if ($uncovered.Count) {
+                throw "Fluent keys the Darkroom tables do not cover: $(($uncovered | Select-Object -First 10) -join ', ')"
+            }
+        } finally { $window.Close() }
+    }
     It 'warms the theme up front without showing a window' {
         $saved = $script:SnipThemeDictionary
         try {

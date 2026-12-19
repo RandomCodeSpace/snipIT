@@ -2159,6 +2159,11 @@ function Get-SnipDarkroomResourceKey {
 # of each key is Fluent's, not ours. A gradient is a copy of Fluent's own brush
 # with its stops repainted in order; '-' keeps Fluent's stop.
 #
+# The tables cover the union of the keys .NET 9's and .NET 10's Fluent Dark
+# dictionaries carry (PowerShell 7.5 and 7.6); a key one runtime lacks is an
+# unused resource there. The interactive suite fails on any colour key a
+# runtime's Fluent adds that the tables neither cover nor deliberately leave.
+#
 # Get-SnipThemeDictionary turns the tables into one frozen dictionary per
 # process, and Initialize-SnipWindowTheme merges it after Fluent's, so it wins
 # every lookup without writing a single key into Fluent.
@@ -2205,7 +2210,7 @@ $script:SnipFluentBrushTokens = [ordered]@{
         ToggleSwitchFillOffPointerOver ToolTipBackground ToolTipBackgroundBrush'
     Raised = '
         ButtonBackground CalendarViewItemBackgroundPointerOver
-        CheckBoxCheckBackgroundFillUncheckedPressed ComboBoxBackground
+        CheckBoxCheckBackgroundFillUncheckedPressed ComboBoxBackground ComboBoxBackgroundFocused
         ComboBoxDropDownBackgroundPointerOver ComboBoxFocusedDropDownBackgroundPointerPressed
         ComboBoxItemBackgroundSelected ControlAltFillColorQuarternaryBrush
         ControlFillColorDefaultBrush DataGridHeaderBackgroundPointerOver DatePickerBackground
