@@ -1794,7 +1794,7 @@ public sealed class SnipOverlaySession : IDisposable
     {
         Rectangle r = Rectangle.Intersect(clip, area);
         if (r.Width <= 0 || r.Height <= 0) return;
-        SnipOverlayNative.AlphaBlend(hdc, r.X, r.Y, r.Width, r.Height, colour.Dc, 0, 0, 1, 1, alpha << 16);
+        SnipOverlayNative.GdiAlphaBlend(hdc, r.X, r.Y, r.Width, r.Height, colour.Dc, 0, 0, 1, 1, alpha << 16);
     }
 
     static void Overlay(IntPtr hdc, Rectangle clip, Rectangle area, SnipDib image)
@@ -1802,7 +1802,7 @@ public sealed class SnipOverlaySession : IDisposable
         if (image == null) return;
         Rectangle r = Rectangle.Intersect(clip, area);
         if (r.Width <= 0 || r.Height <= 0) return;
-        SnipOverlayNative.AlphaBlend(hdc, r.X, r.Y, r.Width, r.Height, image.Dc, r.X - area.X, r.Y - area.Y,
+        SnipOverlayNative.GdiAlphaBlend(hdc, r.X, r.Y, r.Width, r.Height, image.Dc, r.X - area.X, r.Y - area.Y,
             r.Width, r.Height, (255 << 16) | (1 << 24));
     }
 
@@ -2231,8 +2231,8 @@ public static class SnipOverlayNative
     [DllImport("gdi32.dll")] public static extern int GetRegionData(IntPtr region, int size, byte[] data);
     [DllImport("gdi32.dll")] public static extern bool BitBlt(IntPtr hdc, int x, int y, int w, int h, IntPtr src, int sx, int sy, int rop);
     [DllImport("gdi32.dll")] public static extern bool GdiFlush();
-    [DllImport("msimg32.dll")]
-    public static extern bool AlphaBlend(IntPtr hdc, int x, int y, int w, int h, IntPtr src, int sx, int sy, int sw, int sh, int blend);
+    [DllImport("gdi32.dll")]
+    public static extern bool GdiAlphaBlend(IntPtr hdc, int x, int y, int w, int h, IntPtr src, int sx, int sy, int sw, int sh, int blend);
 }
 '@
 
