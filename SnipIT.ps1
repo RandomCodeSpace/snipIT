@@ -7723,21 +7723,26 @@ $script:SingleInstanceMutex = $null
 # runs it once the tray is up, one action per idle moment of the UI thread.
 $script:SnipIdleWarmupActions = [System.Collections.Generic.List[scriptblock]]::new()
 
+# True once the capture coordinator has finished a capture of any kind.
+function Test-SnipCaptureHasRun {
+    $null -ne $script:CaptureCoordinator -and $null -ne $script:CaptureCoordinator.LastResult
+}
+
 # The capture path first: right after launch a capture is the likeliest thing
-# a user does. Then the theme every window is built on (overlay, editor,
-# Settings), and last the WMI monitor names, which only the tray's Display
-# menu and the widget show. Each step holds the UI thread for roughly 30-250
-# ms. The grab is skipped once a capture has run, since that paid for it.
+# a user does. Then the native overlay, then the imaging a capture is handed
+# to the editor with and the theme the editor and Settings are built on (the
+# overlay uses neither), and last the WMI monitor names, which only the tray's
+# Display menu and the widget show. Each step holds the UI thread for well
+# under 250 ms. The grab and the overlay steps are skipped once a capture has
+# run, since that paid for them.
 $script:SnipIdleWarmupActions.AddRange([scriptblock[]]@(
     { [void](Initialize-SnipCaptureWarmup -Step Native) }
     { [void](Initialize-SnipCaptureWarmup -Step Layout) }
     { [void](Initialize-SnipCaptureWarmup -Step RemoteSession) }
-    {
-        if ($null -eq $script:CaptureCoordinator -or
-            $null -eq $script:CaptureCoordinator.LastResult) {
-            [void](Initialize-SnipCaptureWarmup -Step Grab)
-        }
-    }
+    { if (-not (Test-SnipCaptureHasRun)) { [void](Initialize-SnipCaptureWarmup -Step Grab) } }
+    { if (-not (Test-SnipCaptureHasRun)) { [void](Initialize-SnipOverlayWarmup -Step Class) } }
+    { if (-not (Test-SnipCaptureHasRun)) { [void](Initialize-SnipOverlayWarmup -Step Session) } }
+    { [void](Initialize-SnipCaptureWarmup -Step Imaging) }
     { Initialize-SnipThemeWarmup -Step Icon }
     { Initialize-SnipThemeWarmup -Step Fluent }
     { Initialize-SnipThemeWarmup -Step Dictionary }
@@ -10004,14 +10009,15 @@ function Initialize-SnipCaptureWarmup {
     # so it is as fast as the fifth, in steps: the display-change watch and
     # the first DWM wait (Native), the display layout a capture reads
     # (Layout), the remote-session probes (RemoteSession), a first full-size
-    # grab and conversion: GDI+, WPF imaging and the large allocations (Grab),
-    # and the WMI monitor names only the tray's Display menu and the widget
-    # show (Names). -Step runs the ones named, in that order; the idle warm-up
-    # runs one per idle moment. Never throws; returns the time each step took.
+    # grab: GDI+ and the large allocations (Grab), the WPF imaging a capture
+    # is handed to the editor with (Imaging), and the WMI monitor names only
+    # the tray's Display menu and the widget show (Names). -Step runs the ones
+    # named, in that order; the idle warm-up runs one per idle moment. Never
+    # throws; returns the time each step took.
     [CmdletBinding()]
     param(
-        [ValidateSet('Native', 'Layout', 'RemoteSession', 'Grab', 'Names')]
-        [string[]]$Step = @('Native', 'Layout', 'RemoteSession', 'Grab', 'Names')
+        [ValidateSet('Native', 'Layout', 'RemoteSession', 'Grab', 'Imaging', 'Names')]
+        [string[]]$Step = @('Native', 'Layout', 'RemoteSession', 'Grab', 'Imaging', 'Names')
     )
 
     $steps = [ordered]@{
@@ -10024,8 +10030,14 @@ function Initialize-SnipCaptureWarmup {
         RemoteSession = { [void](Test-SnipRemoteSession) }
         Grab = {
             $bounds = (Get-SnipDisplayTopology -SkipNameLookup).VirtualPhysicalBounds
-            $bitmap = New-ScreenBitmap -X $bounds.X -Y $bounds.Y `
-                -Width $bounds.Width -Height $bounds.Height
+            (New-ScreenBitmap -X $bounds.X -Y $bounds.Y `
+                -Width $bounds.Width -Height $bounds.Height).Dispose()
+        }
+        # The overlay no longer needs a BitmapSource; only the editor does, so
+        # a small bitmap pays the one-time cost without a second full-size copy.
+        Imaging = {
+            $bitmap = [System.Drawing.Bitmap]::new(64, 64,
+                [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
             try { [void](Convert-BitmapToBitmapSource $bitmap) }
             finally { $bitmap.Dispose() }
         }
@@ -10055,25 +10067,57 @@ function Initialize-SnipOverlayNative {
 }
 
 function Initialize-SnipOverlayWarmup {
-    # Pays the Smart overlay's one-time costs ahead of the first capture: the
-    # compile, the window class, and GDI+'s font and text setup. Safe to call
-    # any number of times. Not called at startup; a caller opts in.
+    # Pays the native Smart overlay's one-time costs ahead of the first
+    # capture, in steps: the window class and the first z-order walk the hover
+    # targets come from (Class), and a hidden, window-less session that copies,
+    # darkens, drags and renders a small snapshot, which loads GDI+'s text and
+    # imaging paths and the parallel row loops (Session). -Step runs the ones
+    # named, in that order; the idle warm-up runs one per idle moment. Shows
+    # nothing, creates no window, never throws, and is safe to call again;
+    # returns the time each step took.
     [CmdletBinding()]
-    param()
+    param(
+        [ValidateSet('Class', 'Session')]
+        [string[]]$Step = @('Class', 'Session')
+    )
 
-    Initialize-SnipOverlayNative
-    [SnipOverlayNative]::EnsureClass()
-    $session = [SnipOverlaySession]::new($null, [System.Drawing.Rectangle]::new(0, 0, 400, 300),
-        [string[]]@('warmup'), [System.Drawing.Rectangle[]]@([System.Drawing.Rectangle]::new(0, 0, 400, 300)),
-        [double[]]@(1.0), $false, $false, (Get-SnipOverlayPalette))
-    try {
-        $session.PointerSource = [Func[System.Drawing.Point]]{ [System.Drawing.Point]::new(10, 10) }
-        $session.Start([System.Drawing.Point]::new(10, 10))
-        [void]$session.BeginDrag([System.Drawing.Point]::new(10, 10))
-        $session.Render(0).Dispose()
-    } finally {
-        $session.Dispose()
+    $steps = [ordered]@{
+        Class = {
+            Initialize-SnipOverlayNative
+            [SnipOverlayNative]::EnsureClass()
+            [void][SnipOverlaySession]::SnapshotWindows([IntPtr[]]@())
+        }
+        Session = {
+            Initialize-SnipOverlayNative
+            $area = [System.Drawing.Rectangle]::new(0, 0, 400, 300)
+            $snapshot = [System.Drawing.Bitmap]::new(400, 300,
+                [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+            $session = $null
+            try {
+                $session = [SnipOverlaySession]::new($snapshot, $area, [string[]]@('warmup'),
+                    [System.Drawing.Rectangle[]]@($area), [double[]]@(1.0), $false, $false,
+                    (Get-SnipOverlayPalette))
+                $session.PointerSource = [Func[System.Drawing.Point]]{ [System.Drawing.Point]::new(10, 10) }
+                $session.Start([System.Drawing.Point]::new(10, 10))
+                [void]$session.BeginDrag([System.Drawing.Point]::new(10, 10))
+                $session.Render(0).Dispose()
+                $session.Crop([System.Drawing.Rectangle]::new(0, 0, 8, 8)).Dispose()
+            } finally {
+                if ($null -ne $session) { $session.Dispose() }
+                $snapshot.Dispose()
+            }
+        }
     }
+    $timings = [ordered]@{}
+    $stopwatch = [Diagnostics.Stopwatch]::new()
+    foreach ($name in $steps.Keys) {
+        if ($Step -notcontains $name) { continue }
+        $stopwatch.Restart()
+        try { & $steps[$name] }
+        catch { Write-SnipDiag -Message "Overlay warm-up step '$name' failed" -ErrorRecord $_ }
+        $timings[$name] = [math]::Round($stopwatch.Elapsed.TotalMilliseconds, 1)
+    }
+    [pscustomobject]$timings
 }
 
 function Get-SnipOverlayPalette {

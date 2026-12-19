@@ -2337,18 +2337,35 @@ Describe 'Idle warm-up' {
         } finally { $script:CaptureCoordinator = $saved }
     }
 
-    It 'registers the capture warm-up ahead of the theme warm-up' {
+    It 'registers the capture and overlay warm-up ahead of the editor and theme warm-up' {
         $text = @($script:SnipIdleWarmupActions | ForEach-Object { $_.ToString() })
-        Should-Be $text.Count 8
-        $firstTheme = [array]::FindIndex([string[]]$text, [Predicate[string]]{ param($s) $s -match 'Initialize-SnipThemeWarmup' })
-        Should-BeTrue ($text[0] -match 'Initialize-SnipCaptureWarmup -Step Native')
-        Should-BeTrue ($firstTheme -gt 3)
-        foreach ($step in 'Native', 'Layout', 'RemoteSession', 'Grab', 'Names') {
-            Should-Be @($text | Where-Object { $_ -match "Initialize-SnipCaptureWarmup -Step $step\b" }).Count 1
+        $steps = foreach ($action in $text) {
+            if ($action -match 'Initialize-Snip(\w+)Warmup -Step (\w+)') { "$($Matches[1]).$($Matches[2])" }
+            else { '?' }
         }
-        foreach ($step in 'Icon', 'Fluent', 'Dictionary') {
-            Should-Be @($text | Where-Object { $_ -match "Initialize-SnipThemeWarmup -Step $step\b" }).Count 1
-        }
+        Should-Be ($steps -join ',') ('Capture.Native,Capture.Layout,Capture.RemoteSession,' +
+            'Capture.Grab,Overlay.Class,Overlay.Session,Capture.Imaging,' +
+            'Theme.Icon,Theme.Fluent,Theme.Dictionary,Capture.Names')
+        # A capture that already ran paid for the grab and the overlay.
+        foreach ($index in 3, 4, 5) { Should-BeTrue ($text[$index] -match 'Test-SnipCaptureHasRun') }
+    }
+
+    It 'skips the grab and the overlay warm-up once a capture has run' {
+        $saved = $script:CaptureCoordinator
+        try {
+            $script:CaptureCoordinator = $null
+            Should-BeFalse (Test-SnipCaptureHasRun)
+            $script:CaptureCoordinator = [pscustomobject]@{ Phase = 'Idle'; LastResult = $null }
+            Should-BeFalse (Test-SnipCaptureHasRun)
+            $script:CaptureCoordinator.LastResult = [pscustomobject]@{ Result = 'UserCancelled' }
+            Should-BeTrue (Test-SnipCaptureHasRun)
+        } finally { $script:CaptureCoordinator = $saved }
+    }
+
+    It 'warms the native overlay in the steps asked for, in the fixed order' {
+        $timings = Initialize-SnipOverlayWarmup -Step Session, Class
+        Should-Be (@($timings.PSObject.Properties.Name) -join ',') 'Class,Session'
+        foreach ($property in $timings.PSObject.Properties) { Should-BeTrue ($property.Value -ge 0) }
     }
 
     It 'runs every registered action through the idle hook without a failure' {
@@ -2367,7 +2384,7 @@ Describe 'Idle warm-up' {
             }
             Start-SnipIdleWarmup -Actions $wrapped
             & $drain
-            Should-Be ($ran -join ',') '0,1,2,3,4,5,6,7'
+            Should-Be ($ran -join ',') '0,1,2,3,4,5,6,7,8,9,10'
             Should-BeTrue ($script:SnipThemeDictionary -is [System.Windows.ResourceDictionary])
             Should-BeTrue $script:SnipDisplayTopologyCache.NamesResolved
             Should-BeTrue ($null -eq $script:SnipThemeWarmupWindow)
@@ -2807,7 +2824,7 @@ Describe 'Display topology cache' {
     It 'warms the capture path without throwing and leaves a named topology cached' {
         $script:SnipDisplayTopologyCache = $null
         $timings = Initialize-SnipCaptureWarmup
-        Should-Be (@($timings.PSObject.Properties.Name) -join ',') 'Native,Layout,RemoteSession,Grab,Names'
+        Should-Be (@($timings.PSObject.Properties.Name) -join ',') 'Native,Layout,RemoteSession,Grab,Imaging,Names'
         foreach ($property in $timings.PSObject.Properties) { Should-BeTrue ($property.Value -ge 0) }
         Should-BeTrue $script:SnipDisplayTopologyCache.NamesResolved
         $cached = $script:SnipDisplayTopologyCache.Topology
