@@ -9326,6 +9326,23 @@ function Remove-SnipOverlayWindowEvents {
     try { $Overlay.Window.Remove_Closed($Overlay.ClosedHandler) } catch {}
 }
 
+$script:SnipOverlayTokenDictionaries = @{}
+
+function Get-SnipOverlayTokenDictionary {
+    # The Darkroom tokens as one frozen-brush dictionary, built once per process
+    # and theme kind, then merged into every overlay window.
+    [CmdletBinding()]
+    param([bool]$HighContrast = $false)
+
+    $dictionary = $script:SnipOverlayTokenDictionaries[$HighContrast]
+    if ($null -eq $dictionary) {
+        $dictionary = [System.Windows.ResourceDictionary]::new()
+        [void](Register-SnipDarkroomResources -Resources $dictionary -HighContrast $HighContrast)
+        $script:SnipOverlayTokenDictionaries[$HighContrast] = $dictionary
+    }
+    $dictionary
+}
+
 function New-SnipOverlayWindow {
     [CmdletBinding()]
     param(
@@ -9336,10 +9353,13 @@ function New-SnipOverlayWindow {
     [xml]$xaml = [xml](Get-SnipXamlText -Name 'SmartOverlay')
     $reader = [System.Xml.XmlNodeReader]::new($xaml)
     $window = [System.Windows.Markup.XamlReader]::Load($reader)
-    # Publishes the Snip* tokens so the hint, size chip, loupe, guides and
-    # marquees resolve their DynamicResource keys. The AllowsTransparency guard
-    # inside keeps the window itself transparent.
-    [void](Initialize-SnipWindowTheme -Window $window)
+    # The overlay uses no Fluent control, only the Snip* tokens its hint, size
+    # chip, loupe, guides and marquees name, so it skips the Fluent theme walks
+    # (hundreds of milliseconds per window) and merges one shared dictionary.
+    $window.Resources.MergedDictionaries.Add(
+        (Get-SnipOverlayTokenDictionary -HighContrast ([bool]$Context.HighContrast)))
+    $windowIcon = Get-SnipWindowIconSource
+    if ($null -ne $windowIcon) { $window.Icon = $windowIcon }
     $window.Left = [double]$MonitorLayout.DipX
     $window.Top = [double]$MonitorLayout.DipY
     $window.Width = [double]$MonitorLayout.DipWidth
