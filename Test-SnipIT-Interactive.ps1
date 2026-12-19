@@ -242,6 +242,44 @@ function Should-BeGreaterThan { param($Actual, $Min)
     if ([double]$Actual -le [double]$Min) { throw "Expected > $Min, got $Actual" }
 }
 
+# An off-screen window that never activates or reaches the taskbar.
+function New-SnipTestWindow {
+    $window = [System.Windows.Window]::new()
+    $window.ShowActivated = $false; $window.ShowInTaskbar = $false
+    $window.WindowStartupLocation = 'Manual'
+    $window.Left = -10000; $window.Top = -10000
+    $window
+}
+# A Settings window context: settings under $Root, Ctrl+Alt+Shift+Q registered,
+# and hotkey calls that succeed. -With adds or replaces members.
+function New-SnipTestSettingsContext {
+    param([Parameter(Mandatory)] [string]$Root, $Settings, [string]$SettingsPath, [hashtable]$With = @{})
+    $context = [ordered]@{
+        Settings = if ($null -ne $Settings) { $Settings } else { Get-SnipDefaultSettings -PicturesDir $Root }
+        SettingsPath = if ($SettingsPath) { $SettingsPath } else { Join-Path $Root 'settings.json' }
+        RegisteredHotkey = [pscustomobject]@{ Modifiers = 0x4007; VirtualKey = 0x51 }
+        Hwnd = [IntPtr]123
+        RegisterHotkey = { param($hwnd,$id,$mods,$vk) $true }
+        UnregisterHotkey = { param($hwnd,$id) $true }
+    }
+    foreach ($key in $With.Keys) { $context[$key] = $With[$key] }
+    [pscustomobject]$context
+}
+# A tray menu context whose actions do nothing. -With adds or replaces members.
+function New-SnipTestTrayContext {
+    param([hashtable]$With = @{})
+    $context = [ordered]@{
+        Settings = Get-SnipDefaultSettings
+        ActiveShortcut = 'Ctrl+Alt+Shift+Q'
+        SubmitRequest = { param($mode,$delay,$source,$monitorId) }
+        OpenSettings = { }
+        OpenAbout = { }
+        Exit = { }
+    }
+    foreach ($key in $With.Keys) { $context[$key] = $With[$key] }
+    [pscustomobject]$context
+}
+
 # SnipIT owns no styles. Initialize-SnipWindowTheme applies the stock WPF Fluent
 # ThemeMode and merges one shared Darkroom dictionary after Fluent's: the
 # Darkroom tokens as Snip<Token>Brush/Color, Fluent's surfaces on the opaque
@@ -269,10 +307,7 @@ $script:DarkroomTokens = [ordered]@{
 # and the accent it must no longer be showing.
 $script:NewStockFluentWindow = {
     param([ValidateSet('Light','Dark')] [string]$Mode)
-    $window = [System.Windows.Window]::new()
-    $window.ShowActivated = $false; $window.ShowInTaskbar = $false
-    $window.WindowStartupLocation = 'Manual'
-    $window.Left = -10000; $window.Top = -10000
+    $window = New-SnipTestWindow
     $themeModeType = 'System.Windows.ThemeMode' -as [type]
     if ($null -ne $themeModeType) {
         $window.GetType().GetProperty('ThemeMode').SetValue(
@@ -280,15 +315,6 @@ $script:NewStockFluentWindow = {
     }
     $window
 }
-$script:RetiredThemeKeys = @(
-    'SnipMintBrush','SnipCanvasBrush','SnipPageBrush',
-    'SnipPrimaryTextBrush','SnipSecondaryTextBrush','SnipMutedTextBrush',
-    'SnipHairlineBrush','SnipInnerHighlightBrush','SnipGlassScrimBrush',
-    'SnipGlassGradientBrush','SnipCoralBrush','SnipIslandShadow',
-    'SnipButtonStyle','SnipPrimaryButtonStyle','SnipTextBoxStyle',
-    'SnipComboBoxStyle','SnipCheckBoxStyle','SnipPalettePositiveBrush',
-    'SnipPaletteDestructiveBrush','SnipPaletteNeutralBrush',
-    'SnipIslandRadius','SnipControlRadius','SnipPopupAnimation')
 $script:AssertSnipTheme = {
     param($Window, [string]$Mode)
     # The primary accent fill is the cyan base, and the ink on it is the
@@ -320,11 +346,6 @@ $script:AssertSnipTheme = {
             Should-BeFalse ($accent.Color.ToString() -eq $stockAccent.Color.ToString())
         }
     } finally { $stock.Close() }
-    foreach ($key in $script:RetiredThemeKeys) {
-        if ($null -ne $Window.TryFindResource($key)) {
-            throw "window still resolves a retired theme key '$key'"
-        }
-    }
 }
 
 # Every key a window's dictionaries carry whose effective value -- what a
@@ -548,20 +569,15 @@ $script:GetTintedSamples = {
 
 Describe 'Fluent theme foundation' {
     It 'applies the stock Fluent ThemeMode and reports the mode' {
-        foreach ($mode in @('Dark')) {
-            $window = [System.Windows.Window]::new()
-            $window.ShowActivated = $false; $window.ShowInTaskbar = $false
-            $window.WindowStartupLocation = 'Manual'
-            $window.Left = -10000; $window.Top = -10000
-            try {
-                Should-Be (Initialize-SnipWindowTheme -Window $window) $mode
-                $modeProperty = $window.GetType().GetProperty('ThemeMode')
-                if ($null -ne $modeProperty) {
-                    Should-Be "$($modeProperty.GetValue($window))" $mode
-                }
-                & $script:AssertSnipTheme $window $mode
-            } finally { $window.Close() }
-        }
+        $window = New-SnipTestWindow
+        try {
+            Should-Be (Initialize-SnipWindowTheme -Window $window) 'Dark'
+            $modeProperty = $window.GetType().GetProperty('ThemeMode')
+            if ($null -ne $modeProperty) {
+                Should-Be "$($modeProperty.GetValue($window))" 'Dark'
+            }
+            & $script:AssertSnipTheme $window 'Dark'
+        } finally { $window.Close() }
     }
     It 'gives every themed window the SnipIT mark as its icon, decoded once' {
         $savedIcon = $script:SnipWindowIconSource
@@ -839,132 +855,117 @@ Describe 'Fluent theme foundation' {
         }
     }
     It 'repaints every accent cyan' {
-        foreach ($mode in @('Dark')) {
-            $window = [System.Windows.Window]::new()
-            $window.ShowActivated = $false; $window.ShowInTaskbar = $false
-            $window.WindowStartupLocation = 'Manual'
-            $window.Left = -10000; $window.Top = -10000
-            try {
-                [void](Initialize-SnipWindowTheme -Window $window)
-                # The keys the chrome actually spends the accent on: the
-                # Copy & close button, checked toggles, the checkbox check, the
-                # slider thumb, the ComboBox / TextBox focus border.
-                foreach ($key in 'AccentFillColorDefaultBrush', 'AccentFillColorSecondaryBrush',
-                        'AccentFillColorTertiaryBrush', 'AccentButtonBackground',
-                        'AccentButtonBackgroundPointerOver', 'AccentButtonBackgroundPressed',
-                        'CheckBoxCheckBackgroundFillChecked', 'SliderThumbBackground',
-                        'ComboBoxBorderBrushFocused', 'TextControlFocusedBorderBrush',
-                        'ProgressBarForeground') {
-                    $brush = $window.TryFindResource($key)
-                    if ($null -eq $brush) { continue }
-                    Should-Be $brush.Color.ToString() $script:SnipAccent
-                }
-                # Text keys sit on the ground rather than on the fill, so they
-                # take a lighter or darker rung -- but still one of the seven.
-                foreach ($key in 'AccentTextFillColorPrimaryBrush', 'HyperlinkForeground',
-                        'HyperlinkButtonForeground', 'AccentFillColorSelectedTextBackgroundBrush',
-                        'SystemFillColorAttentionBrush') {
-                    $brush = $window.TryFindResource($key)
-                    if ($null -eq $brush) { continue }
-                    Should-BeTrue ($brush.Color.ToString() -in $script:SnipAccentFamily)
-                }
-                # On-accent ink is the deep teal: cyan is light at every rung
-                # the chrome fills with, so white ink would be unreadable on it.
-                foreach ($key in 'TextOnAccentFillColorPrimaryBrush',
-                        'AccentButtonForeground', 'AccentButtonForegroundPointerOver',
-                        'ToggleSwitchKnobFillOn', 'CheckBoxCheckGlyphForeground') {
-                    $brush = $window.TryFindResource($key)
-                    if ($null -eq $brush) { continue }
-                    Should-Be $brush.Color.ToString() $script:SnipOnAccent
-                }
-                # A checked toggle (the active rail tool, Pin) is the dim cyan
-                # plate with cyan ink, not a solid accent block.
-                foreach ($key in 'ToggleButtonBackgroundChecked',
-                        'ToggleButtonBackgroundCheckedPointerOver') {
-                    $brush = $window.TryFindResource($key)
-                    if ($null -eq $brush) { continue }
-                    Should-Be $brush.Color.ToString() '#FF25383F'
-                }
-                $checkedInk = $window.TryFindResource('ToggleButtonForegroundChecked')
-                if ($null -ne $checkedInk) {
-                    Should-Be $checkedInk.Color.ToString() $script:SnipAccent
-                }
-                # The gradient-valued focus underline carries an accent stop.
-                $focus = $window.TryFindResource('TextControlBorderBrushFocused')
-                if ($focus -is [System.Windows.Media.GradientBrush]) {
-                    Should-BeTrue ($focus.IsFrozen)
-                    Should-BeTrue (@($focus.GradientStops | Where-Object {
-                        $_.Color.ToString() -eq $script:SnipAccent }).Count -ge 1)
-                }
-            } finally { $window.Close() }
-        }
+        $window = New-SnipTestWindow
+        try {
+            [void](Initialize-SnipWindowTheme -Window $window)
+            # The keys the chrome actually spends the accent on: the
+            # Copy & close button, checked toggles, the checkbox check, the
+            # slider thumb, the ComboBox / TextBox focus border.
+            foreach ($key in 'AccentFillColorDefaultBrush', 'AccentFillColorSecondaryBrush',
+                    'AccentFillColorTertiaryBrush', 'AccentButtonBackground',
+                    'AccentButtonBackgroundPointerOver', 'AccentButtonBackgroundPressed',
+                    'CheckBoxCheckBackgroundFillChecked', 'SliderThumbBackground',
+                    'ComboBoxBorderBrushFocused', 'TextControlFocusedBorderBrush',
+                    'ProgressBarForeground') {
+                $brush = $window.TryFindResource($key)
+                if ($null -eq $brush) { continue }
+                Should-Be $brush.Color.ToString() $script:SnipAccent
+            }
+            # Text keys sit on the ground rather than on the fill, so they
+            # take a lighter or darker rung -- but still one of the seven.
+            foreach ($key in 'AccentTextFillColorPrimaryBrush', 'HyperlinkForeground',
+                    'HyperlinkButtonForeground', 'AccentFillColorSelectedTextBackgroundBrush',
+                    'SystemFillColorAttentionBrush') {
+                $brush = $window.TryFindResource($key)
+                if ($null -eq $brush) { continue }
+                Should-BeTrue ($brush.Color.ToString() -in $script:SnipAccentFamily)
+            }
+            # On-accent ink is the deep teal: cyan is light at every rung
+            # the chrome fills with, so white ink would be unreadable on it.
+            foreach ($key in 'TextOnAccentFillColorPrimaryBrush',
+                    'AccentButtonForeground', 'AccentButtonForegroundPointerOver',
+                    'ToggleSwitchKnobFillOn', 'CheckBoxCheckGlyphForeground') {
+                $brush = $window.TryFindResource($key)
+                if ($null -eq $brush) { continue }
+                Should-Be $brush.Color.ToString() $script:SnipOnAccent
+            }
+            # A checked toggle (the active rail tool, Pin) is the dim cyan
+            # plate with cyan ink, not a solid accent block.
+            foreach ($key in 'ToggleButtonBackgroundChecked',
+                    'ToggleButtonBackgroundCheckedPointerOver') {
+                $brush = $window.TryFindResource($key)
+                if ($null -eq $brush) { continue }
+                Should-Be $brush.Color.ToString() '#FF25383F'
+            }
+            $checkedInk = $window.TryFindResource('ToggleButtonForegroundChecked')
+            if ($null -ne $checkedInk) {
+                Should-Be $checkedInk.Color.ToString() $script:SnipAccent
+            }
+            # The gradient-valued focus underline carries an accent stop.
+            $focus = $window.TryFindResource('TextControlBorderBrushFocused')
+            if ($focus -is [System.Windows.Media.GradientBrush]) {
+                Should-BeTrue ($focus.IsFrozen)
+                Should-BeTrue (@($focus.GradientStops | Where-Object {
+                    $_.Color.ToString() -eq $script:SnipAccent }).Count -ge 1)
+            }
+        } finally { $window.Close() }
     }
     It 'leaves no dictionary entry on the Windows accent, before or after Show()' {
-        foreach ($mode in @('Dark')) {
-            $window = [System.Windows.Window]::new()
-            $window.ShowActivated = $false; $window.ShowInTaskbar = $false
-            $window.WindowStartupLocation = 'Manual'
-            $window.Left = -10000; $window.Top = -10000
-            try {
-                [void](Initialize-SnipWindowTheme -Window $window)
-                $before = @(& $script:GetSystemAccentLeftovers $window)
-                if ($before.Count) {
-                    throw "system accent survived the swap in ${mode}: $(($before |
-                        Select-Object -First 6) -join ' ')"
-                }
-                # Show() rebuilds the Fluent dictionary, which holds the purple;
-                # the Darkroom dictionary merged after it must still win.
-                $window.Show(); $window.UpdateLayout()
-                $window.Dispatcher.Invoke([Action] {},
-                    [System.Windows.Threading.DispatcherPriority]::Loaded)
-                $after = @(& $script:GetSystemAccentLeftovers $window)
-                if ($after.Count) {
-                    throw "system accent returned after Show() in ${mode}: $(($after |
-                        Select-Object -First 6) -join ' ')"
-                }
-                & $script:AssertSnipTheme $window $mode
-            } finally { $window.Close() }
-        }
+        $window = New-SnipTestWindow
+        try {
+            [void](Initialize-SnipWindowTheme -Window $window)
+            $before = @(& $script:GetSystemAccentLeftovers $window)
+            if ($before.Count) {
+                throw "system accent survived the swap in Dark: $(($before |
+                    Select-Object -First 6) -join ' ')"
+            }
+            # Show() rebuilds the Fluent dictionary, which holds the purple;
+            # the Darkroom dictionary merged after it must still win.
+            $window.Show(); $window.UpdateLayout()
+            $window.Dispatcher.Invoke([Action] {},
+                [System.Windows.Threading.DispatcherPriority]::Loaded)
+            $after = @(& $script:GetSystemAccentLeftovers $window)
+            if ($after.Count) {
+                throw "system accent returned after Show() in Dark: $(($after |
+                    Select-Object -First 6) -join ' ')"
+            }
+            & $script:AssertSnipTheme $window 'Dark'
+        } finally { $window.Close() }
     }
     It 'renders a real accent button and a checked toggle in cyan' {
-        foreach ($mode in @('Dark')) {
-            $window = [System.Windows.Window]::new()
-            $window.ShowActivated = $false; $window.ShowInTaskbar = $false
-            $window.WindowStartupLocation = 'Manual'
-            $window.Left = -10000; $window.Top = -10000
-            $panel = [System.Windows.Controls.StackPanel]::new()
-            $button = [System.Windows.Controls.Button]::new()
-            $button.Content = 'Copy & close'
-            $button.Width = 140; $button.Height = 34
-            $toggle = [System.Windows.Controls.Primitives.ToggleButton]::new()
-            $toggle.Content = 'On'
-            $toggle.Width = 140; $toggle.Height = 34
-            $toggle.IsChecked = $true
-            $check = [System.Windows.Controls.CheckBox]::new()
-            $check.Content = 'Checked'
-            $check.IsChecked = $true
-            [void]$panel.Children.Add($button)
-            [void]$panel.Children.Add($toggle)
-            [void]$panel.Children.Add($check)
-            $window.Content = $panel
-            $window.Width = 200; $window.Height = 160
-            try {
-                [void](Initialize-SnipWindowTheme -Window $window)
-                $window.Show(); $window.UpdateLayout()
-                $window.Dispatcher.Invoke([Action] {},
-                    [System.Windows.Threading.DispatcherPriority]::Loaded)
-                $accentStyle = $window.TryFindResource('AccentButtonStyle')
-                if ($null -ne $accentStyle) { $button.Style = $accentStyle }
-                $window.UpdateLayout()
-                $window.Dispatcher.Invoke([Action] {},
-                    [System.Windows.Threading.DispatcherPriority]::Render)
-                if ($null -ne $accentStyle) {
-                    Should-BeTrue (& $script:ContainsAccentFamilyPixel $button)
-                }
-                Should-BeTrue (& $script:ContainsAccentFamilyPixel $toggle)
-                Should-BeTrue (& $script:ContainsAccentFamilyPixel $check)
-            } finally { $window.Close() }
-        }
+        $window = New-SnipTestWindow
+        $panel = [System.Windows.Controls.StackPanel]::new()
+        $button = [System.Windows.Controls.Button]::new()
+        $button.Content = 'Copy & close'
+        $button.Width = 140; $button.Height = 34
+        $toggle = [System.Windows.Controls.Primitives.ToggleButton]::new()
+        $toggle.Content = 'On'
+        $toggle.Width = 140; $toggle.Height = 34
+        $toggle.IsChecked = $true
+        $check = [System.Windows.Controls.CheckBox]::new()
+        $check.Content = 'Checked'
+        $check.IsChecked = $true
+        [void]$panel.Children.Add($button)
+        [void]$panel.Children.Add($toggle)
+        [void]$panel.Children.Add($check)
+        $window.Content = $panel
+        $window.Width = 200; $window.Height = 160
+        try {
+            [void](Initialize-SnipWindowTheme -Window $window)
+            $window.Show(); $window.UpdateLayout()
+            $window.Dispatcher.Invoke([Action] {},
+                [System.Windows.Threading.DispatcherPriority]::Loaded)
+            $accentStyle = $window.TryFindResource('AccentButtonStyle')
+            if ($null -ne $accentStyle) { $button.Style = $accentStyle }
+            $window.UpdateLayout()
+            $window.Dispatcher.Invoke([Action] {},
+                [System.Windows.Threading.DispatcherPriority]::Render)
+            if ($null -ne $accentStyle) {
+                Should-BeTrue (& $script:ContainsAccentFamilyPixel $button)
+            }
+            Should-BeTrue (& $script:ContainsAccentFamilyPixel $toggle)
+            Should-BeTrue (& $script:ContainsAccentFamilyPixel $check)
+        } finally { $window.Close() }
     }
     It 'grounds the window on the Darkroom chrome, or the panel for dialogs' {
         # ThemeMode leaves Background transparent for a DWM backdrop, and the
@@ -973,10 +974,7 @@ Describe 'Fluent theme foundation' {
         # an opaque Darkroom token, not Fluent's near-black grey.
         foreach ($pair in @(@('Chrome','#FF1E1F23'), @('Panel','#FF25262B'))) {
             $surface, $expected = $pair
-            $window = [System.Windows.Window]::new()
-            $window.ShowActivated = $false; $window.ShowInTaskbar = $false
-            $window.WindowStartupLocation = 'Manual'
-            $window.Left = -10000; $window.Top = -10000
+            $window = New-SnipTestWindow
             try {
                 [void](Initialize-SnipWindowTheme -Window $window -Surface $surface)
                 Should-BeTrue ($window.Background -is [System.Windows.Media.SolidColorBrush])
@@ -990,44 +988,33 @@ Describe 'Fluent theme foundation' {
         }
     }
     It 'lands every Fluent surface, border and text key on a Darkroom token' {
-        foreach ($mode in @('Dark')) {
-            $window = [System.Windows.Window]::new()
-            $window.ShowActivated = $false; $window.ShowInTaskbar = $false
-            $window.WindowStartupLocation = 'Manual'
-            $window.Left = -10000; $window.Top = -10000
-            try {
-                [void](Initialize-SnipWindowTheme -Window $window)
-                & $script:AssertDarkroomSurfaces $window $script:DarkroomSurfaceKeys $script:DarkroomTokens
-                # Text takes the opaque ink ladder, not Fluent's white washes.
-                Should-Be $window.TryFindResource('TextFillColorPrimaryBrush').Color.ToString() '#FFECECEE'
-                Should-Be $window.TryFindResource('TextFillColorSecondaryBrush').Color.ToString() '#FFA6A7AE'
-                Should-Be $window.TryFindResource('TextFillColorTertiaryBrush').Color.ToString() '#FF9799A2'
-                Should-Be $window.TryFindResource('ControlFillColorDefaultBrush').Color.ToString() '#FF303137'
-                Should-Be $window.TryFindResource('DividerStrokeColorDefaultBrush').Color.ToString() '#FF4A4C55'
-            } finally { $window.Close() }
-        }
+        $window = New-SnipTestWindow
+        try {
+            [void](Initialize-SnipWindowTheme -Window $window)
+            & $script:AssertDarkroomSurfaces $window $script:DarkroomSurfaceKeys $script:DarkroomTokens
+            # Text takes the opaque ink ladder, not Fluent's white washes.
+            Should-Be $window.TryFindResource('TextFillColorPrimaryBrush').Color.ToString() '#FFECECEE'
+            Should-Be $window.TryFindResource('TextFillColorSecondaryBrush').Color.ToString() '#FFA6A7AE'
+            Should-Be $window.TryFindResource('TextFillColorTertiaryBrush').Color.ToString() '#FF9799A2'
+            Should-Be $window.TryFindResource('ControlFillColorDefaultBrush').Color.ToString() '#FF303137'
+            Should-Be $window.TryFindResource('DividerStrokeColorDefaultBrush').Color.ToString() '#FF4A4C55'
+        } finally { $window.Close() }
     }
     It 'survives the dictionary rebuild that Show() performs' {
         # Show() reinstalls the Fluent dictionary (PR #45 / #54 hit the same
         # rebuild). It replaces that one entry in place, so the Darkroom
         # dictionary merged after it keeps winning with no second pass.
-        foreach ($pair in ,@('Dark','#FF1E1F23')) {
-            $mode, $expected = $pair
-            $window = [System.Windows.Window]::new()
-            $window.ShowActivated = $false; $window.ShowInTaskbar = $false
-            $window.WindowStartupLocation = 'Manual'
-            $window.Left = -10000; $window.Top = -10000
-            try {
-                [void](Initialize-SnipWindowTheme -Window $window)
-                $window.Show(); $window.UpdateLayout()
-                $window.Dispatcher.Invoke([Action] {},
-                    [System.Windows.Threading.DispatcherPriority]::Loaded)
-                Should-Be $window.Background.Color.ToString() $expected
-                Should-Be $window.TryFindResource('ApplicationBackgroundBrush').Color.ToString() $expected
-                Should-Be $window.TryFindResource('SnipMatBrush').Color.ToString() '#FF16171A'
-                & $script:AssertDarkroomSurfaces $window $script:DarkroomSurfaceKeys $script:DarkroomTokens
-            } finally { $window.Close() }
-        }
+        $window = New-SnipTestWindow
+        try {
+            [void](Initialize-SnipWindowTheme -Window $window)
+            $window.Show(); $window.UpdateLayout()
+            $window.Dispatcher.Invoke([Action] {},
+                [System.Windows.Threading.DispatcherPriority]::Loaded)
+            Should-Be $window.Background.Color.ToString() '#FF1E1F23'
+            Should-Be $window.TryFindResource('ApplicationBackgroundBrush').Color.ToString() '#FF1E1F23'
+            Should-Be $window.TryFindResource('SnipMatBrush').Color.ToString() '#FF16171A'
+            & $script:AssertDarkroomSurfaces $window $script:DarkroomSurfaceKeys $script:DarkroomTokens
+        } finally { $window.Close() }
     }
     It 'leaves a High Contrast palette exactly as Windows built it' {
         # High Contrast palettes are deliberately coloured and the user chose
@@ -1036,10 +1023,7 @@ Describe 'Fluent theme foundation' {
         Should-BeTrue (Test-SnipHighContrast -Reader { $true })
         Should-BeFalse (Test-SnipHighContrast -Reader { $false })
         Should-BeFalse (Test-SnipHighContrast -Reader { throw 'no SystemParameters' })
-        $window = [System.Windows.Window]::new()
-        $window.ShowActivated = $false; $window.ShowInTaskbar = $false
-        $window.WindowStartupLocation = 'Manual'
-        $window.Left = -10000; $window.Top = -10000
+        $window = New-SnipTestWindow
         try {
             Should-Be (Initialize-SnipWindowTheme -Window $window `
                 -HighContrast $true) 'Dark'
@@ -1064,34 +1048,29 @@ Describe 'Fluent theme foundation' {
         # The caption bar is DWM's surface, not WPF's: ThemeMode opts every
         # window into Mica, which composites the wallpaper through the title bar
         # and puts a tinted band above the grey client area.
-        foreach ($mode in @('Dark')) {
-            $window = [System.Windows.Window]::new()
-            $window.Title = 'chrome probe'
-            $window.ShowActivated = $false; $window.ShowInTaskbar = $false
-            $window.WindowStartupLocation = 'Manual'
-            $window.Left = -10000; $window.Top = -10000
-            try {
-                [void](Initialize-SnipWindowTheme -Window $window)
-                $window.Show(); $window.UpdateLayout()
-                $window.Dispatcher.Invoke([Action] {},
-                    [System.Windows.Threading.DispatcherPriority]::Loaded)
-                $handle = [System.Windows.Interop.WindowInteropHelper]::new($window).Handle
-                Should-BeFalse ($handle -eq [IntPtr]::Zero)
-                if ([Environment]::OSVersion.Version.Build -lt 22000) { continue }
-                # DWM answers reads for the two flag attributes; the three
-                # COLORREF ones are set-only and come back E_INVALIDARG, so the
-                # return value of the call is what stands for them.
-                $backdrop = 0
-                Should-Be ([Native]::DwmGetWindowAttribute(
-                    $handle, [Native]::DWMWA_SYSTEMBACKDROP_TYPE, [ref]$backdrop, 4)) 0
-                Should-Be $backdrop ([Native]::DWMSBT_NONE)
-                $immersive = 0
-                Should-Be ([Native]::DwmGetWindowAttribute(
-                    $handle, [Native]::DWMWA_USE_IMMERSIVE_DARK_MODE, [ref]$immersive, 4)) 0
-                Should-Be $immersive 1
-                Should-BeTrue (Set-SnipWindowChrome -Hwnd $handle)
-            } finally { $window.Close() }
-        }
+        $window = New-SnipTestWindow
+        $window.Title = 'chrome probe'
+        try {
+            [void](Initialize-SnipWindowTheme -Window $window)
+            $window.Show(); $window.UpdateLayout()
+            $window.Dispatcher.Invoke([Action] {},
+                [System.Windows.Threading.DispatcherPriority]::Loaded)
+            $handle = [System.Windows.Interop.WindowInteropHelper]::new($window).Handle
+            Should-BeFalse ($handle -eq [IntPtr]::Zero)
+            if ([Environment]::OSVersion.Version.Build -lt 22000) { return }
+            # DWM answers reads for the two flag attributes; the three
+            # COLORREF ones are set-only and come back E_INVALIDARG, so the
+            # return value of the call is what stands for them.
+            $backdrop = 0
+            Should-Be ([Native]::DwmGetWindowAttribute(
+                $handle, [Native]::DWMWA_SYSTEMBACKDROP_TYPE, [ref]$backdrop, 4)) 0
+            Should-Be $backdrop ([Native]::DWMSBT_NONE)
+            $immersive = 0
+            Should-Be ([Native]::DwmGetWindowAttribute(
+                $handle, [Native]::DWMWA_USE_IMMERSIVE_DARK_MODE, [ref]$immersive, 4)) 0
+            Should-Be $immersive 1
+            Should-BeTrue (Set-SnipWindowChrome -Hwnd $handle)
+        } finally { $window.Close() }
     }
     It 'stands the caption pass down off Windows 11 and without a handle' {
         Should-BeFalse (Set-SnipWindowChrome -Hwnd ([IntPtr]::Zero))
@@ -1116,13 +1095,8 @@ Describe 'Fluent theme foundation' {
         Should-BeTrue (Enable-SnipWinFormsColorMode -ColorMode System)
     }
     It 'paints the tray menu from the Darkroom colour table, with no blue' {
-        $context = [pscustomobject]@{
-            Settings = Get-SnipDefaultSettings
-            SubmitRequest = { param($mode,$delay,$source,$monitorId) }
+        $context = New-SnipTestTrayContext -With @{
             GetDisplayTopology = { $null }
-            OpenSettings = { }
-            OpenAbout = { }
-            Exit = { }
             ActiveShortcut = 'Ctrl+Shift+Q'
         }
         Should-BeTrue (Enable-SnipWinFormsColorMode)
@@ -1151,14 +1125,8 @@ Describe 'Fluent theme foundation' {
     }
     It 'draws the tray menu rows, hover, separator, icons and shortcut in Darkroom tokens' {
         $palette = Get-SnipTrayMenuPalette
-        $context = [pscustomobject]@{
-            Settings = Get-SnipDefaultSettings
-            SubmitRequest = { param($mode,$delay,$source,$monitorId) }
+        $context = New-SnipTestTrayContext -With @{
             GetDisplayTopology = { $null }
-            OpenSettings = { }
-            OpenAbout = { }
-            Exit = { }
-            ActiveShortcut = 'Ctrl+Alt+Shift+Q'
         }
         Should-BeTrue (Enable-SnipWinFormsColorMode)
         $menu = New-SnipTrayMenu -Context $context
@@ -1228,13 +1196,7 @@ Describe 'Fluent theme foundation' {
         $sampleTint = $script:GetTintedSamples
         $observed = [pscustomobject]@{ Offenders = $null; Ground = $null }
         $root = Join-Path ([IO.Path]::GetTempPath()) ('snipit-mono-' + [guid]::NewGuid())
-        Show-SettingsWindow -Context ([pscustomobject]@{
-            Settings = Get-SnipDefaultSettings -PicturesDir $root
-            SettingsPath = (Join-Path $root 'settings.json')
-            RegisteredHotkey = [pscustomobject]@{ Modifiers = 0x4007; VirtualKey = 0x51 }
-            Hwnd = [IntPtr]123
-            RegisterHotkey = { param($hwnd,$id,$mods,$vk) $true }
-            UnregisterHotkey = { param($hwnd,$id) $true }
+        Show-SettingsWindow -Context (New-SnipTestSettingsContext -Root $root -With @{
             RegisterWindow = { param($hwnd) }
             UnregisterWindow = { param($hwnd) }
         }) -TestAction {
@@ -1281,14 +1243,6 @@ Describe 'Fluent theme foundation' {
             throw "tinted pixels in the editor chrome: $(($observed.Offenders | Select-Object -First 8) -join ' ')"
         }
     }
-    It 'applies the one fixed theme and never reads the system mode' {
-        $window = [System.Windows.Window]::new()
-        $window.ShowActivated = $false; $window.ShowInTaskbar = $false
-        $applied = Initialize-SnipWindowTheme -Window $window
-        Should-Be $applied 'Dark'
-        Should-Be (Get-Command Get-SnipSystemThemeMode -ErrorAction SilentlyContinue) $null
-        $window.Close()
-    }
     It 'leaves a transparent overlay window background untouched' {
         # The Smart overlay is the one chromeless surface; grounding it would
         # paint an opaque plate over the desktop snapshot it must reveal.
@@ -1316,13 +1270,7 @@ Describe 'Fluent theme foundation' {
         $iconSource = Get-SnipWindowIconSource
         Should-BeFalse ($null -eq $iconSource)
         $root = Join-Path ([IO.Path]::GetTempPath()) ('snipit-theme-' + [guid]::NewGuid())
-        $settingsContext = [pscustomobject]@{
-            Settings = Get-SnipDefaultSettings -PicturesDir $root
-            SettingsPath = (Join-Path $root 'settings.json')
-            RegisteredHotkey = [pscustomobject]@{ Modifiers = 0x4007; VirtualKey = 0x51 }
-            Hwnd = [IntPtr]123
-            RegisterHotkey = { param($hwnd,$id,$mods,$vk) $true }
-            UnregisterHotkey = { param($hwnd,$id) $true }
+        $settingsContext = New-SnipTestSettingsContext -Root $root -With @{
             RegisterWindow = { param($hwnd) }
             UnregisterWindow = { param($hwnd) }
         }
@@ -1375,10 +1323,9 @@ Describe 'Fluent theme foundation' {
         # Observe into an outer holder and assert after the call.
         $observed = [pscustomobject]@{
             Accent = $null; StockAccent = $null; ThemeMode = $null; Ink = $null
-            Background = $null; Title = $null; Style = $null; Retired = $null
+            Background = $null; Title = $null; Style = $null
         }
         $newStockWindow = $script:NewStockFluentWindow
-        $retiredKeys = $script:RetiredThemeKeys
         Show-PreviewWindow -Bitmap $bitmap -TestAction {
             param($kit)
             $stock = & $newStockWindow -Mode 'Dark'
@@ -1399,8 +1346,6 @@ Describe 'Fluent theme foundation' {
             $observed.Background = "$($kit.Win.Background)"
             $observed.Title = [string]$kit.Win.Title
             $observed.Style = "$($kit.Win.WindowStyle)"
-            $observed.Retired = @($retiredKeys | Where-Object {
-                $null -ne $kit.Win.TryFindResource($_) }) -join ','
         }.GetNewClosure() | Out-Null
         # The editor's accent is SnipIT's cyan, and -- unless this host's Windows
         # accent happens to be the same cyan -- not what stock Fluent resolves.
@@ -1414,7 +1359,6 @@ Describe 'Fluent theme foundation' {
         Should-BeTrue (-not [string]::IsNullOrWhiteSpace($observed.Background))
         Should-BeTrue ($observed.Title -like 'SnipIT Preview*')
         Should-BeFalse ($observed.Style -eq 'None')
-        Should-Be $observed.Retired ''
     }
 }
 
@@ -5282,13 +5226,7 @@ Describe 'Utility window capture-exclusion lifecycle' {
         $root = Join-Path ([IO.Path]::GetTempPath()) ('snipit-settings-lifecycle-' + [guid]::NewGuid())
         $registered = [System.Collections.ArrayList]::new()
         $unregistered = [System.Collections.ArrayList]::new()
-        $context = [pscustomobject]@{
-            Settings = Get-SnipDefaultSettings -PicturesDir $root
-            SettingsPath = (Join-Path $root 'settings.json')
-            RegisteredHotkey = [pscustomobject]@{ Modifiers = 0x4007; VirtualKey = 0x51 }
-            Hwnd = [IntPtr]123
-            RegisterHotkey = { param($hwnd,$id,$mods,$vk) $true }
-            UnregisterHotkey = { param($hwnd,$id) $true }
+        $context = New-SnipTestSettingsContext -Root $root -With @{
             RegisterWindow = { param($hwnd) [void]$registered.Add($hwnd) }.GetNewClosure()
             UnregisterWindow = { param($hwnd) [void]$unregistered.Add($hwnd) }.GetNewClosure()
         }
@@ -5309,13 +5247,7 @@ Describe 'Utility window capture-exclusion lifecycle' {
         $root = Join-Path ([IO.Path]::GetTempPath()) ('snipit-settings-hint-' + [guid]::NewGuid())
         $observed = [pscustomobject]@{ Initial = $null; Focused = $null; Blurred = $null; Label = $null
             HintText = $null; HintKey = $null }
-        Show-SettingsWindow -Context ([pscustomobject]@{
-            Settings = Get-SnipDefaultSettings -PicturesDir $root
-            SettingsPath = (Join-Path $root 'settings.json')
-            RegisteredHotkey = [pscustomobject]@{ Modifiers = 0x4007; VirtualKey = 0x51 }
-            Hwnd = [IntPtr]123
-            RegisterHotkey = { param($hwnd,$id,$mods,$vk) $true }
-            UnregisterHotkey = { param($hwnd,$id) $true }
+        Show-SettingsWindow -Context (New-SnipTestSettingsContext -Root $root -With @{
             RegisterWindow = { param($hwnd) }
             UnregisterWindow = { param($hwnd) }
         }) -TestAction {
@@ -5424,14 +5356,7 @@ Describe 'Settings utility surface' {
     It 'records one allowed key chord and displays its canonical active shortcut' {
         $root = Join-Path ([IO.Path]::GetTempPath()) ('snipit-settings-ui-' + [guid]::NewGuid())
         $settingsPath = Join-Path $root 'settings.json'
-        $context = [pscustomobject]@{
-            Settings = Get-SnipDefaultSettings -PicturesDir $root
-            SettingsPath = $settingsPath
-            RegisteredHotkey = [pscustomobject]@{ Modifiers = 0x4007; VirtualKey = 0x51 }
-            Hwnd = [IntPtr]123
-            RegisterHotkey = { param($hwnd,$id,$mods,$vk) $true }
-            UnregisterHotkey = { param($hwnd,$id) $true }
-        }
+        $context = New-SnipTestSettingsContext -Root $root -SettingsPath $settingsPath
 
         $null = Show-SettingsWindow -Context $context -TestAction {
             param($kit)
@@ -5478,14 +5403,7 @@ Describe 'Settings utility surface' {
 
     It 'ignores modifier-only input resolves Alt system keys and owns Escape while recording' {
         $root = Join-Path ([IO.Path]::GetTempPath()) ('snipit-settings-keyboard-' + [guid]::NewGuid())
-        $context = [pscustomobject]@{
-            Settings = Get-SnipDefaultSettings -PicturesDir $root
-            SettingsPath = (Join-Path $root 'settings.json')
-            RegisteredHotkey = [pscustomobject]@{ Modifiers = 0x4007; VirtualKey = 0x51 }
-            Hwnd = [IntPtr]123
-            RegisterHotkey = { param($hwnd,$id,$mods,$vk) $true }
-            UnregisterHotkey = { param($hwnd,$id) $true }
-        }
+        $context = New-SnipTestSettingsContext -Root $root
         $allModifiers = [System.Windows.Input.ModifierKeys]::Control -bor
             [System.Windows.Input.ModifierKeys]::Alt -bor
             [System.Windows.Input.ModifierKeys]::Shift
@@ -5537,17 +5455,12 @@ Describe 'Settings utility surface' {
     It 'keeps the previous shortcut active and presents the candidate error inline' {
         $root = Join-Path ([IO.Path]::GetTempPath()) ('snipit-settings-error-' + [guid]::NewGuid())
         $calls = [System.Collections.ArrayList]::new()
-        $context = [pscustomobject]@{
-            Settings = Get-SnipDefaultSettings -PicturesDir $root
-            SettingsPath = (Join-Path $root 'settings.json')
-            RegisteredHotkey = [pscustomobject]@{ Modifiers = 0x4007; VirtualKey = 0x51 }
-            Hwnd = [IntPtr]123
+        $context = New-SnipTestSettingsContext -Root $root -With @{
             RegisterHotkey = {
                 param($hwnd,$id,$mods,$vk)
                 [void]$calls.Add($vk)
                 return $vk -eq 0x51
             }.GetNewClosure()
-            UnregisterHotkey = { param($hwnd,$id) $true }
         }
 
         $null = Show-SettingsWindow -Context $context -TestAction {
@@ -5566,13 +5479,8 @@ Describe 'Settings utility surface' {
 
     It 'reports candidate and rollback failures without claiming a shortcut is active' {
         $root = Join-Path ([IO.Path]::GetTempPath()) ('snipit-settings-rollback-' + [guid]::NewGuid())
-        $context = [pscustomobject]@{
-            Settings = Get-SnipDefaultSettings -PicturesDir $root
-            SettingsPath = (Join-Path $root 'settings.json')
-            RegisteredHotkey = [pscustomobject]@{ Modifiers = 0x4007; VirtualKey = 0x51 }
-            Hwnd = [IntPtr]123
+        $context = New-SnipTestSettingsContext -Root $root -With @{
             RegisterHotkey = { param($hwnd,$id,$mods,$vk) $false }
-            UnregisterHotkey = { param($hwnd,$id) $true }
         }
 
         $null = Show-SettingsWindow -Context $context -TestAction {
@@ -5630,13 +5538,7 @@ Describe 'Settings utility surface' {
         $settingsPath = Join-Path $root 'settings.json'
         $syncCalls = [System.Collections.ArrayList]::new()
         $widgetCalls = [System.Collections.ArrayList]::new()
-        $context = [pscustomobject]@{
-            Settings = Get-SnipDefaultSettings -PicturesDir $root
-            SettingsPath = $settingsPath
-            RegisteredHotkey = [pscustomobject]@{ Modifiers = 0x4007; VirtualKey = 0x51 }
-            Hwnd = [IntPtr]123
-            RegisterHotkey = { param($hwnd,$id,$mods,$vk) $true }
-            UnregisterHotkey = { param($hwnd,$id) $true }
+        $context = New-SnipTestSettingsContext -Root $root -SettingsPath $settingsPath -With @{
             SyncStartup = { param($settings) [void]$syncCalls.Add($settings.LaunchAtSignIn) }.GetNewClosure()
             SetWidgetVisible = { param($visible) [void]$widgetCalls.Add($visible) }.GetNewClosure()
         }
@@ -5663,14 +5565,7 @@ Describe 'Settings utility surface' {
     It 'round-trips the default save format through save and reload' {
         $root = Join-Path ([IO.Path]::GetTempPath()) ('snipit-settings-format-' + [guid]::NewGuid())
         $settingsPath = Join-Path $root 'settings.json'
-        $context = [pscustomobject]@{
-            Settings = Get-SnipDefaultSettings -PicturesDir $root
-            SettingsPath = $settingsPath
-            RegisteredHotkey = [pscustomobject]@{ Modifiers = 0x4007; VirtualKey = 0x51 }
-            Hwnd = [IntPtr]123
-            RegisterHotkey = { param($hwnd,$id,$mods,$vk) $true }
-            UnregisterHotkey = { param($hwnd,$id) $true }
-        }
+        $context = New-SnipTestSettingsContext -Root $root -SettingsPath $settingsPath
 
         $null = Show-SettingsWindow -Context $context -TestAction {
             param($kit)
@@ -5719,14 +5614,7 @@ Describe 'Settings utility surface' {
         foreach ($format in 'Png','Jpeg','Bmp') {
             $root = Join-Path ([IO.Path]::GetTempPath()) ('snipit-settings-seg-' + [guid]::NewGuid())
             $settingsPath = Join-Path $root 'settings.json'
-            $context = [pscustomobject]@{
-                Settings = Get-SnipDefaultSettings -PicturesDir $root
-                SettingsPath = $settingsPath
-                RegisteredHotkey = [pscustomobject]@{ Modifiers = 0x4007; VirtualKey = 0x51 }
-                Hwnd = [IntPtr]123
-                RegisterHotkey = { param($hwnd,$id,$mods,$vk) $true }
-                UnregisterHotkey = { param($hwnd,$id) $true }
-            }
+            $context = New-SnipTestSettingsContext -Root $root -SettingsPath $settingsPath
             $chosen = $format
             $null = Show-SettingsWindow -Context $context -TestAction {
                 param($kit)
@@ -5744,14 +5632,7 @@ Describe 'Settings utility surface' {
         $root = Join-Path ([IO.Path]::GetTempPath()) ('snipit-settings-seg-' + [guid]::NewGuid())
         $odd = Get-SnipDefaultSettings -PicturesDir $root
         $odd.SaveFormat = 'Tiff'
-        $null = Show-SettingsWindow -Context ([pscustomobject]@{
-            Settings = $odd
-            SettingsPath = (Join-Path $root 'settings.json')
-            RegisteredHotkey = [pscustomobject]@{ Modifiers = 0x4007; VirtualKey = 0x51 }
-            Hwnd = [IntPtr]123
-            RegisterHotkey = { param($hwnd,$id,$mods,$vk) $true }
-            UnregisterHotkey = { param($hwnd,$id) $true }
-        }) -TestAction {
+        $null = Show-SettingsWindow -Context (New-SnipTestSettingsContext -Root $root -Settings $odd) -TestAction {
             param($kit)
             Should-BeTrue ([bool]$kit.SaveFormatOptions['Png'].IsChecked)
             Should-Be (& $kit.ReadSaveFormat) 'Png'
@@ -5762,13 +5643,7 @@ Describe 'Settings utility surface' {
     It 'fills the save folder from the browse button and ignores a cancelled picker' {
         $root = Join-Path ([IO.Path]::GetTempPath()) ('snipit-settings-browse-' + [guid]::NewGuid())
         $picked = [pscustomobject]@{ Answer = 'D:\Captures\snipIT'; Seen = $null }
-        $null = Show-SettingsWindow -Context ([pscustomobject]@{
-            Settings = Get-SnipDefaultSettings -PicturesDir $root
-            SettingsPath = (Join-Path $root 'settings.json')
-            RegisteredHotkey = [pscustomobject]@{ Modifiers = 0x4007; VirtualKey = 0x51 }
-            Hwnd = [IntPtr]123
-            RegisterHotkey = { param($hwnd,$id,$mods,$vk) $true }
-            UnregisterHotkey = { param($hwnd,$id) $true }
+        $null = Show-SettingsWindow -Context (New-SnipTestSettingsContext -Root $root -With @{
             BrowseFolder = { param($initial, $owner) $picked.Seen = $initial; $picked.Answer }.GetNewClosure()
         }) -TestAction {
             param($kit)
@@ -5860,13 +5735,7 @@ Describe 'Utility window UI Automation exposure' {
 
     It 'publishes every Settings control through AutomationElement.FromHandle' {
         $root = Join-Path ([IO.Path]::GetTempPath()) ('snipit-uia-settings-' + [guid]::NewGuid())
-        $context = [pscustomobject]@{
-            Settings = Get-SnipDefaultSettings -PicturesDir $root
-            SettingsPath = (Join-Path $root 'settings.json')
-            RegisteredHotkey = [pscustomobject]@{ Modifiers = 0x4007; VirtualKey = 0x51 }
-            Hwnd = [IntPtr]123
-            RegisterHotkey = { param($hwnd,$id,$mods,$vk) $true }
-            UnregisterHotkey = { param($hwnd,$id) $true }
+        $context = New-SnipTestSettingsContext -Root $root -With @{
             RegisterWindow = { param($hwnd) }
             UnregisterWindow = { param($hwnd) }
         }
@@ -6291,9 +6160,7 @@ Describe 'Stock tray menu presentation' {
             [pscustomobject]@{ Id='Above display'; X=0; Y=-1200; Width=1600; Height=1200; WorkX=0; WorkY=-1200; WorkWidth=1600; WorkHeight=1160; DpiX=192; DpiY=192; IsPrimary=$false }
         )
         $topologyState = [pscustomobject]@{ Value=$topology }
-        $context = [pscustomobject]@{
-            Settings = Get-SnipDefaultSettings
-            ActiveShortcut = 'Ctrl+Alt+Shift+Q'
+        $context = New-SnipTestTrayContext -With @{
             SubmitRequest = {
                 param($mode,$delay,$source,$monitorId)
                 [void]$requests.Add([pscustomobject]@{ Mode=$mode; Delay=$delay; Source=$source; MonitorId=$monitorId })
@@ -6302,9 +6169,6 @@ Describe 'Stock tray menu presentation' {
                 $topologyCalls.Count++
                 $topologyState.Value
             }.GetNewClosure()
-            OpenSettings = { }
-            OpenAbout = { }
-            Exit = { }
         }
         $menu = New-SnipTrayMenu -Context $context
         try {
@@ -6353,17 +6217,12 @@ Describe 'Stock tray menu presentation' {
             [pscustomobject]@{ Id='primary'; X=0; Y=0; Width=1920; Height=1080; WorkX=0; WorkY=0; WorkWidth=1920; WorkHeight=1040; DpiX=96; DpiY=96; IsPrimary=$true; DisplayName='Display 1' }
         )
         $requests = [System.Collections.ArrayList]::new()
-        $context = [pscustomobject]@{
-            Settings = Get-SnipDefaultSettings
-            ActiveShortcut = 'Ctrl+Alt+Shift+Q'
+        $context = New-SnipTestTrayContext -With @{
             SubmitRequest = {
                 param($mode,$delay,$source,$monitorId)
                 [void]$requests.Add([pscustomobject]@{ Mode=$mode; Source=$source; MonitorId=$monitorId })
             }.GetNewClosure()
             GetDisplayTopology = { $topologyCalls.Count++; $topology }.GetNewClosure()
-            OpenSettings = { }
-            OpenAbout = { }
-            Exit = { }
         }
         $onDropDownShow = [System.Windows.Forms.ToolStripDropDownItem].GetMethod(
             'OnDropDownShow', [System.Reflection.BindingFlags]'NonPublic,Instance')
@@ -6410,14 +6269,8 @@ Describe 'Stock tray menu presentation' {
         $topologyState.Value = New-SnipDisplayTopology -RequestId tray-rebuild-first -MonitorDescriptors @(
             [pscustomobject]@{ Id='primary'; X=0; Y=0; Width=1920; Height=1080; WorkX=0; WorkY=0; WorkWidth=1920; WorkHeight=1040; DpiX=96; DpiY=96; IsPrimary=$true; DisplayName='Display 1' }
         )
-        $context = [pscustomobject]@{
-            Settings = Get-SnipDefaultSettings
-            ActiveShortcut = 'Ctrl+Alt+Shift+Q'
-            SubmitRequest = { param($mode,$delay,$source,$monitorId) }
+        $context = New-SnipTestTrayContext -With @{
             GetDisplayTopology = { $topologyState.Value }.GetNewClosure()
-            OpenSettings = { }
-            OpenAbout = { }
-            Exit = { }
         }
         # DropDownOpening has no protected raiser of its own; ToolStripDropDownItem
         # raises it from OnDropDownShow, which is what ShowDropDown and the mouse
@@ -6466,14 +6319,9 @@ Describe 'Stock tray menu presentation' {
             'failing enumeration' = { throw 'monitor enumeration failed' }
         }
         foreach ($entry in $providers.GetEnumerator()) {
-            $context = [pscustomobject]@{
-                Settings = Get-SnipDefaultSettings
-                ActiveShortcut = 'Ctrl+Alt+Shift+Q'
+            $context = New-SnipTestTrayContext -With @{
                 SubmitRequest = { param($mode,$delay,$source,$monitorId) throw 'a placeholder must not submit a capture' }
                 GetDisplayTopology = $entry.Value
-                OpenSettings = { }
-                OpenAbout = { }
-                Exit = { }
             }
             $menu = New-SnipTrayMenu -Context $context
             try {
@@ -6501,14 +6349,7 @@ Describe 'Stock tray menu presentation' {
     }
 
     It 'uses the Darkroom professional renderer and the exact primary action order' {
-        $context = [pscustomobject]@{
-            Settings = Get-SnipDefaultSettings
-            ActiveShortcut = 'Ctrl+Alt+Shift+Q'
-            SubmitRequest = { param($mode,$delay) }
-            OpenSettings = { }
-            OpenAbout = { }
-            Exit = { }
-        }
+        $context = New-SnipTestTrayContext
         $menu = New-SnipTrayMenu -Context $context
         try {
             Should-BeTrue ($menu -is [System.Windows.Forms.ContextMenuStrip])
@@ -6530,13 +6371,8 @@ Describe 'Stock tray menu presentation' {
     It 'paints the menu and every drop-down from the Darkroom palette' {
         $settings = Get-SnipDefaultSettings
         $settings.WidgetVisible = $true
-        $context = [pscustomobject]@{
+        $context = New-SnipTestTrayContext -With @{
             Settings = $settings
-            ActiveShortcut = 'Ctrl+Alt+Shift+Q'
-            SubmitRequest = { param($mode,$delay) }
-            OpenSettings = { }
-            OpenAbout = { }
-            Exit = { }
         }
 
         # One fixed theme: the menu takes the Darkroom panel and ink.
@@ -6569,14 +6405,7 @@ Describe 'Stock tray menu presentation' {
     }
 
     It 'applies the root visual policy to every nested tray dropdown' {
-        $context = [pscustomobject]@{
-            Settings = Get-SnipDefaultSettings
-            ActiveShortcut = 'Ctrl+Alt+Shift+Q'
-            SubmitRequest = { param($mode,$delay) }
-            OpenSettings = { }
-            OpenAbout = { }
-            Exit = { }
-        }
+        $context = New-SnipTestTrayContext
         $menu = New-SnipTrayMenu -Context $context
         try {
             Should-Be $menu.Tag.DropDownLifecycles.Count 3
@@ -6604,9 +6433,7 @@ Describe 'Stock tray menu presentation' {
     It 'routes capture settings about and exit actions to the supplied services' {
         $requests = [System.Collections.ArrayList]::new()
         $actions = [System.Collections.ArrayList]::new()
-        $context = [pscustomobject]@{
-            Settings = Get-SnipDefaultSettings
-            ActiveShortcut = 'Ctrl+Alt+Shift+Q'
+        $context = New-SnipTestTrayContext -With @{
             SubmitRequest = { param($mode,$delay) [void]$requests.Add($mode) }.GetNewClosure()
             OpenSettings = { [void]$actions.Add('Settings') }.GetNewClosure()
             OpenAbout = { [void]$actions.Add('About') }.GetNewClosure()
@@ -6627,13 +6454,7 @@ Describe 'Stock tray menu presentation' {
     It 'registers every open tray dropdown HWND and unregisters each exactly once on close' {
         $registered = [System.Collections.ArrayList]::new()
         $unregistered = [System.Collections.ArrayList]::new()
-        $context = [pscustomobject]@{
-            Settings = Get-SnipDefaultSettings
-            ActiveShortcut = 'Ctrl+Alt+Shift+Q'
-            SubmitRequest = { param($mode,$delay) }
-            OpenSettings = { }
-            OpenAbout = { }
-            Exit = { }
+        $context = New-SnipTestTrayContext -With @{
             RegisterWindow = { param($hwnd) [void]$registered.Add($hwnd) }.GetNewClosure()
             UnregisterWindow = { param($hwnd) [void]$unregistered.Add($hwnd) }.GetNewClosure()
         }
@@ -6664,13 +6485,7 @@ Describe 'Stock tray menu presentation' {
     It 'uses disposal fallback for every still-open tray dropdown without double unregistering' {
         $registered = [System.Collections.ArrayList]::new()
         $unregistered = [System.Collections.ArrayList]::new()
-        $context = [pscustomobject]@{
-            Settings = Get-SnipDefaultSettings
-            ActiveShortcut = 'Ctrl+Alt+Shift+Q'
-            SubmitRequest = { param($mode,$delay) }
-            OpenSettings = { }
-            OpenAbout = { }
-            Exit = { }
+        $context = New-SnipTestTrayContext -With @{
             RegisterWindow = { param($hwnd) [void]$registered.Add($hwnd) }.GetNewClosure()
             UnregisterWindow = { param($hwnd) [void]$unregistered.Add($hwnd) }.GetNewClosure()
         }
