@@ -12217,8 +12217,11 @@ function Update-SnipInspectorReadouts {
 
     $nextEntry = $Context.PropertyControls['NextNumber']
     if ($null -ne $nextEntry -and $nextEntry.Element -is [System.Windows.Controls.TextBlock]) {
-        $nextEntry.Element.Text = [string](1 + @($Context.Annotations | Where-Object {
-            [string]$_.Kind -eq 'Step' }).Count)
+        $steps = 0
+        foreach ($annotation in $Context.Annotations) {
+            if ([string]$annotation.Kind -eq 'Step') { $steps++ }
+        }
+        $nextEntry.Element.Text = [string](1 + $steps)
     }
 }
 
@@ -13191,17 +13194,30 @@ function Show-PreviewWindow {
     $getOrderedAnnotations = {
         Initialize-SnipPreviewAnnotations `
             -Annotations $previewContext.Annotations | Out-Null
-        $entries = for ($index = 0;
-            $index -lt $previewContext.Annotations.Count; $index++) {
-            [pscustomobject]@{
-                Annotation = $previewContext.Annotations[$index]
-                Index = $index
+        $source = $previewContext.Annotations
+        $count = $source.Count
+        $ordered = [object[]]::new($count)
+        $zOrder = [double[]]::new($count)
+        $inOrder = $true
+        for ($index = 0; $index -lt $count; $index++) {
+            $ordered[$index] = $source[$index]
+            $zOrder[$index] = [double]$source[$index].Z
+            if ($index -gt 0 -and $zOrder[$index] -lt $zOrder[$index - 1]) { $inOrder = $false }
+        }
+        if (-not $inOrder) {
+            # By Z, ties in list order: the (Z, index) pair is the sort key.
+            $keys = [System.Tuple[double,int][]]::new($count)
+            for ($index = 0; $index -lt $count; $index++) {
+                $keys[$index] = [System.Tuple[double,int]]::new($zOrder[$index], $index)
+            }
+            # Sort the keys alone: PowerShell's binding of Sort(keys, items)
+            # can hand .NET a converted copy of the items array.
+            [System.Array]::Sort($keys)
+            for ($index = 0; $index -lt $count; $index++) {
+                $ordered[$index] = $source[$keys[$index].Item2]
             }
         }
-        @($entries | Sort-Object `
-            @{Expression={ [double]$_.Annotation.Z };Ascending=$true}, `
-            @{Expression={ $_.Index };Ascending=$true} |
-            ForEach-Object Annotation)
+        $ordered
     }.GetNewClosure()
 
     # Blur and Pixelate show the capture's own pixels re-rendered, not a grey
@@ -13266,16 +13282,35 @@ function Show-PreviewWindow {
         $clipHost
     }.GetNewClosure()
 
+    # The canvas visuals of each record, built once. Records are never changed
+    # in place (see Test-SnipSharedAnnotation), so a record that is still in the
+    # list draws as it did; the entry also keeps the fields a visual depends on
+    # and is rebuilt if any of them is a different object. A record that leaves
+    # the list and history takes its visuals with it.
+    $visualCache = [System.Runtime.CompilerServices.ConditionalWeakTable[object,object]]::new()
+
     function script:Render-Annotations {
-        $annotationLayer.Children.Clear()
         $ordered = @(& $getOrderedAnnotations)
-        # Step numbers are positional, so they are resolved once per render from
-        # the same ordering the visuals are built in.
-        $stepNumbers = @{}
-        foreach ($entry in @(Get-SnipStepNumbering -Annotations $ordered)) {
-            $stepNumbers[[string]$entry.Id] = [int]$entry.Number
-        }
+        $desired = [System.Collections.Generic.List[object]]::new()
+        # Step numbers are positional, so they follow the same ordering the
+        # visuals are laid out in.
+        $stepCount = 0
         foreach ($a in $ordered) {
+            $stepNumber = 0
+            if ([string]$a.Kind -eq 'Step') { $stepCount++; $stepNumber = $stepCount }
+            $cached = $null
+            if ($visualCache.TryGetValue($a, [ref]$cached) -and
+                $cached.Step -eq $stepNumber -and
+                [object]::ReferenceEquals($cached.Geometry, $a.Geometry) -and
+                [object]::ReferenceEquals($cached.Properties, $a.Properties) -and
+                [string]$cached.Kind -ceq [string]$a.Kind -and
+                [string]$cached.Color -ceq [string]$a.Color -and
+                $cached.Opacity -eq $a.Opacity -and
+                $cached.StrokeWidth -eq $a.StrokeWidth) {
+                $desired.AddRange($cached.Visuals)
+                continue
+            }
+            $built = [System.Collections.Generic.List[object]]::new()
             $geometry = $a.Geometry
             $alpha = [int][math]::Round(255.0 * [math]::Max(0.0,[math]::Min(1.0,[double]$a.Opacity)))
             $brush = Get-PreviewWpfBrush -Color ([string]$a.Color) -Alpha $alpha
@@ -13296,7 +13331,7 @@ function Show-PreviewWindow {
                     $shape.Tag=[pscustomobject]@{ Role='Annotation'; Id=$a.Id }
                     [System.Windows.Controls.Canvas]::SetLeft($shape,[double]$geometry.X)
                     [System.Windows.Controls.Canvas]::SetTop($shape,[double]$geometry.Y)
-                    $annotationLayer.Children.Add($shape) | Out-Null
+                    $built.Add($shape)
                 }
                 { $_ -in @('Arrow','Line') } {
                     $line=[System.Windows.Shapes.Line]::new()
@@ -13317,7 +13352,7 @@ function Show-PreviewWindow {
                         $line.X2=$arrowGeometry.ShaftEndX
                         $line.Y2=$arrowGeometry.ShaftEndY
                     }
-                    $annotationLayer.Children.Add($line) | Out-Null
+                    $built.Add($line)
                     if ($null -ne $arrowGeometry -and $arrowGeometry.Length -gt 0) {
                         $head=[System.Windows.Shapes.Polygon]::new()
                         $head.Fill=$brush
@@ -13332,7 +13367,7 @@ function Show-PreviewWindow {
                         # Deliberately not Role='Annotation': the head is a second visual
                         # for one record, and the Z-order probes count records by role.
                         $head.Tag=[pscustomobject]@{ Role='ArrowHead'; Id=$a.Id }
-                        $annotationLayer.Children.Add($head) | Out-Null
+                        $built.Add($head)
                     }
                 }
                 'Text' {
@@ -13365,7 +13400,7 @@ function Show-PreviewWindow {
                     $textVisual.Tag=[pscustomobject]@{ Role='Annotation'; Id=$a.Id }
                     [System.Windows.Controls.Canvas]::SetLeft($textVisual,[double]$geometry.X)
                     [System.Windows.Controls.Canvas]::SetTop($textVisual,[double]$geometry.Y)
-                    $annotationLayer.Children.Add($textVisual) | Out-Null
+                    $built.Add($textVisual)
                 }
                 'Step' {
                     # Circle plus centred number in one visual, so the Z-order
@@ -13381,9 +13416,6 @@ function Show-PreviewWindow {
                     $badge.IsHitTestVisible=$false
                     $badge.Tag=[pscustomobject]@{ Role='Annotation'; Id=$a.Id }
                     $numberText=[System.Windows.Controls.TextBlock]::new()
-                    $stepNumber = if ($stepNumbers.ContainsKey([string]$a.Id)) {
-                        $stepNumbers[[string]$a.Id]
-                    } else { 1 }
                     $numberText.Text=[string]$stepNumber
                     $badgeInkRgb = $palette[$a.Color]
                     $numberText.Foreground = if ($null -ne $badgeInkRgb -and
@@ -13401,14 +13433,14 @@ function Show-PreviewWindow {
                     $badge.Child=$numberText
                     [System.Windows.Controls.Canvas]::SetLeft($badge,[double]$geometry.X)
                     [System.Windows.Controls.Canvas]::SetTop($badge,[double]$geometry.Y)
-                    $annotationLayer.Children.Add($badge) | Out-Null
+                    $built.Add($badge)
                 }
                 { $_ -in @('Blur','Pixelate') } {
                     $obscured = & $newObscureVisual $a
                     if ($null -ne $obscured) {
                         [System.Windows.Controls.Canvas]::SetLeft($obscured,[double]$geometry.X)
                         [System.Windows.Controls.Canvas]::SetTop($obscured,[double]$geometry.Y)
-                        $annotationLayer.Children.Add($obscured) | Out-Null
+                        $built.Add($obscured)
                     }
                 }
                 default {
@@ -13423,10 +13455,30 @@ function Show-PreviewWindow {
                         $polyline.StrokeLineJoin='Round'
                         $polyline.IsHitTestVisible=$false
                         $polyline.Tag=[pscustomobject]@{ Role='Annotation'; Id=$a.Id }
-                        $annotationLayer.Children.Add($polyline) | Out-Null
+                        $built.Add($polyline)
                     }
                 }
             }
+            $visualCache.AddOrUpdate($a, [pscustomobject]@{
+                Visuals=$built.ToArray(); Step=$stepNumber; Geometry=$a.Geometry
+                Properties=$a.Properties; Kind=$a.Kind; Color=$a.Color
+                Opacity=$a.Opacity; StrokeWidth=$a.StrokeWidth
+            })
+            $desired.AddRange($built)
+        }
+        # Keep the children that are already in place and replace only from
+        # the first difference: a new annotation appends one visual, an undo
+        # of the last one removes it.
+        $children = $annotationLayer.Children
+        $keep = 0
+        $limit = [math]::Min($children.Count, $desired.Count)
+        while ($keep -lt $limit -and
+            [object]::ReferenceEquals($children[$keep], $desired[$keep])) { $keep++ }
+        if ($children.Count -gt $keep) {
+            $children.RemoveRange($keep, $children.Count - $keep)
+        }
+        for ($index = $keep; $index -lt $desired.Count; $index++) {
+            [void]$children.Add($desired[$index])
         }
         Render-PreviewInteraction
         Update-SnipInspectorReadouts -Context $previewContext
@@ -14853,9 +14905,6 @@ function Show-PreviewWindow {
             & $endPan
         }
     }.GetNewClosure())
-
-    # Re-render on resize (ImageHost growing/shrinking with zoom)
-    $imageHost.Add_SizeChanged({ Render-Annotations })
 
     # Hit-test helper: returns the topmost annotation index under a canvas point, or -1
     function script:Find-AnnotationAt {
