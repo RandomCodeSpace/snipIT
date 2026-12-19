@@ -7191,16 +7191,8 @@ function New-SnipPreviewTestDrivers {
             throw "$($Element.GetType().Name) does not expose InvokeProvider"
         }
         ([System.Windows.Automation.Provider.IInvokeProvider]$provider).Invoke()
-    }.GetNewClosure()
-    $expandMenuItem = {
-        param([System.Windows.Controls.MenuItem]$Item)
-        $peer = [System.Windows.Automation.Peers.MenuItemAutomationPeer]::new($Item)
-        $provider = $peer.GetPattern(
-            [System.Windows.Automation.Peers.PatternInterface]::ExpandCollapse)
-        if ($provider -isnot [System.Windows.Automation.Provider.IExpandCollapseProvider]) {
-            throw 'MenuItem does not expose ExpandCollapseProvider'
-        }
-        ([System.Windows.Automation.Provider.IExpandCollapseProvider]$provider).Expand()
+        [System.Windows.Threading.Dispatcher]::CurrentDispatcher.Invoke(
+            [Action]{}, [System.Windows.Threading.DispatcherPriority]::Background)
     }.GetNewClosure()
     $activateTool = {
         param([string]$Tool)
@@ -7257,23 +7249,23 @@ function New-SnipPreviewTestDrivers {
         & $raiseClick $Item
         if (-not $Item.IsChecked) { throw "$Description did not check its preset" }
     }.GetNewClosure()
+    # camelCase names, so `Expand` below turns each into the local a test calls.
     [pscustomobject]@{
-        RaiseClick = $raiseClick
-        RaiseMenuClick = $raiseMenuClick
-        RaiseCanvasDown = $raiseCanvasDown
-        RaiseCanvasMove = $raiseCanvasMove
-        RaiseCanvasUp = $raiseCanvasUp
-        RaiseCanvasClick = $raiseCanvasClick
-        RaiseCanvasDrag = $raiseCanvasDrag
-        RaiseCanvasKey = $raiseCanvasKey
-        RaiseControlKey = $raiseControlKey
-        InvokeAutomation = $invokeAutomation
-        ExpandMenuItem = $expandMenuItem
-        ActivateTool = $activateTool
-        DrawRectangle = $drawRectangle
-        ClearCanvasContent = $clearCanvasContent
-        InvokePropertyEntry = $invokePropertyEntry
-        SelectAspect = $selectAspect
+        raiseClick = $raiseClick
+        raiseMenuClick = $raiseMenuClick
+        raiseCanvasDown = $raiseCanvasDown
+        raiseCanvasMove = $raiseCanvasMove
+        raiseCanvasUp = $raiseCanvasUp
+        raiseCanvasClick = $raiseCanvasClick
+        raiseCanvasDrag = $raiseCanvasDrag
+        raiseCanvasKey = $raiseCanvasKey
+        raiseControlKey = $raiseControlKey
+        invokeAutomation = $invokeAutomation
+        activateTool = $activateTool
+        drawRectangle = $drawRectangle
+        clearCanvasContent = $clearCanvasContent
+        invokePropertyEntry = $invokePropertyEntry
+        selectAspect = $selectAspect
     }
 }
 
@@ -7405,54 +7397,7 @@ Describe 'Floating Studio isolated popup fixtures' {
     It 'keeps Crop Aspect Reset and Apply on actual property routes at every window size' {
         Invoke-SnipFreshPreviewFixture -TestAction {
             param($kit,$drivers)
-            $raiseClick = {
-                param([System.Windows.Controls.Primitives.ButtonBase]$Button)
-                $Button.RaiseEvent([System.Windows.RoutedEventArgs]::new(
-                    [System.Windows.Controls.Primitives.ButtonBase]::ClickEvent))
-            }.GetNewClosure()
-            $raiseMenuClick = {
-                param([System.Windows.Controls.MenuItem]$Item)
-                $Item.RaiseEvent([System.Windows.RoutedEventArgs]::new(
-                    [System.Windows.Controls.MenuItem]::ClickEvent))
-            }.GetNewClosure()
-            $raiseCanvasDrag = {
-                param(
-                    [System.Windows.Point]$Start,
-                    [System.Windows.Point[]]$Moves,
-                    [System.Windows.Point]$End
-                )
-                $kit.HighlightLayer.RaiseEvent((New-RoutedMouseLeftEvent `
-                    -Target $kit.HighlightLayer -Position $Start `
-                    -RoutedEvent ([System.Windows.UIElement]::MouseLeftButtonDownEvent)))
-                foreach ($point in @($Moves)) {
-                    $kit.HighlightLayer.RaiseEvent((New-RoutedMouseMoveEvent `
-                        -Target $kit.HighlightLayer -Position $point))
-                }
-                $kit.HighlightLayer.RaiseEvent((New-RoutedMouseLeftEvent `
-                    -Target $kit.HighlightLayer -Position $End `
-                    -RoutedEvent ([System.Windows.UIElement]::MouseLeftButtonUpEvent)))
-            }.GetNewClosure()
-            $activateTool = {
-                param([string]$Tool)
-                $control = $kit.Context.ToolControls[$Tool]
-                if ($control -is [System.Windows.Controls.Primitives.ToggleButton]) {
-                    $peer = [System.Windows.Automation.Peers.ToggleButtonAutomationPeer]::new(
-                        $control)
-                    $provider = $peer.GetPattern(
-                        [System.Windows.Automation.Peers.PatternInterface]::Toggle)
-                    ([System.Windows.Automation.Provider.IToggleProvider]$provider).Toggle()
-                } else {
-                    & $raiseClick $control
-                }
-            }.GetNewClosure()
-            $invokePropertyEntry = {
-                param($Entry)
-                if ($Entry.Element -is [System.Windows.Controls.MenuItem]) {
-                    & $raiseMenuClick $Entry.Element
-                } else {
-                    & $raiseClick $Entry.Element
-                }
-            }.GetNewClosure()
+            foreach ($driver in $drivers.PSObject.Properties) { Set-Variable $driver.Name $driver.Value }
             try {
                 foreach ($case in @(
                     [pscustomobject]@{ Width=1200; Height=700 },
@@ -7498,21 +7443,7 @@ Describe 'Floating Studio isolated popup fixtures' {
     It 'annotation popup actions resolve their stable target when list membership changes' {
         Invoke-SnipFreshPreviewFixture -TestAction {
             param($kit, $drivers)
-            $raiseClick = $drivers.RaiseClick
-            $raiseMenuClick = $drivers.RaiseMenuClick
-            $raiseCanvasDown = $drivers.RaiseCanvasDown
-            $raiseCanvasMove = $drivers.RaiseCanvasMove
-            $raiseCanvasUp = $drivers.RaiseCanvasUp
-            $raiseCanvasClick = $drivers.RaiseCanvasClick
-            $raiseCanvasDrag = $drivers.RaiseCanvasDrag
-            $raiseCanvasKey = $drivers.RaiseCanvasKey
-            $raiseControlKey = $drivers.RaiseControlKey
-            $invokeAutomation = $drivers.InvokeAutomation
-            $activateTool = $drivers.ActivateTool
-            $drawRectangle = $drivers.DrawRectangle
-            $clearCanvasContent = $drivers.ClearCanvasContent
-            $invokePropertyEntry = $drivers.InvokePropertyEntry
-
+            foreach ($driver in $drivers.PSObject.Properties) { Set-Variable $driver.Name $driver.Value }
             try {
                 & $clearCanvasContent
                 & $kit.PickColor 'Cyan'
@@ -7580,21 +7511,7 @@ Describe 'Floating Studio isolated popup fixtures' {
     It 'rebuilt annotation popup trees detach the old route and attach one fresh route' {
         Invoke-SnipFreshPreviewFixture -TestAction {
             param($kit, $drivers)
-            $raiseClick = $drivers.RaiseClick
-            $raiseMenuClick = $drivers.RaiseMenuClick
-            $raiseCanvasDown = $drivers.RaiseCanvasDown
-            $raiseCanvasMove = $drivers.RaiseCanvasMove
-            $raiseCanvasUp = $drivers.RaiseCanvasUp
-            $raiseCanvasClick = $drivers.RaiseCanvasClick
-            $raiseCanvasDrag = $drivers.RaiseCanvasDrag
-            $raiseCanvasKey = $drivers.RaiseCanvasKey
-            $raiseControlKey = $drivers.RaiseControlKey
-            $invokeAutomation = $drivers.InvokeAutomation
-            $activateTool = $drivers.ActivateTool
-            $drawRectangle = $drivers.DrawRectangle
-            $clearCanvasContent = $drivers.ClearCanvasContent
-            $invokePropertyEntry = $drivers.InvokePropertyEntry
-
+            foreach ($driver in $drivers.PSObject.Properties) { Set-Variable $driver.Name $driver.Value }
             $newPopupKeyEvent = {
                 param(
                     [System.Windows.IInputElement]$Target,
@@ -7691,22 +7608,7 @@ Describe 'Floating Studio isolated popup fixtures' {
     It 'real Aspect menu applies every preset only through the Apply control' {
         Invoke-SnipFreshPreviewFixture -TestAction {
             param($kit, $drivers)
-            $raiseClick = $drivers.RaiseClick
-            $raiseMenuClick = $drivers.RaiseMenuClick
-            $raiseCanvasDown = $drivers.RaiseCanvasDown
-            $raiseCanvasMove = $drivers.RaiseCanvasMove
-            $raiseCanvasUp = $drivers.RaiseCanvasUp
-            $raiseCanvasClick = $drivers.RaiseCanvasClick
-            $raiseCanvasDrag = $drivers.RaiseCanvasDrag
-            $raiseCanvasKey = $drivers.RaiseCanvasKey
-            $raiseControlKey = $drivers.RaiseControlKey
-            $invokeAutomation = $drivers.InvokeAutomation
-            $activateTool = $drivers.ActivateTool
-            $drawRectangle = $drivers.DrawRectangle
-            $clearCanvasContent = $drivers.ClearCanvasContent
-            $invokePropertyEntry = $drivers.InvokePropertyEntry
-
-            $selectAspect = $drivers.SelectAspect
+            foreach ($driver in $drivers.PSObject.Properties) { Set-Variable $driver.Name $driver.Value }
             try {
                 & $clearCanvasContent
                 foreach ($case in @(
@@ -7776,21 +7678,7 @@ Describe 'Floating Studio isolated popup fixtures' {
     It 'a new routed crop edit clears redo and semantic snapshots copy the crop and share records' {
         Invoke-SnipFreshPreviewFixture -TestAction {
             param($kit, $drivers)
-            $raiseClick = $drivers.RaiseClick
-            $raiseMenuClick = $drivers.RaiseMenuClick
-            $raiseCanvasDown = $drivers.RaiseCanvasDown
-            $raiseCanvasMove = $drivers.RaiseCanvasMove
-            $raiseCanvasUp = $drivers.RaiseCanvasUp
-            $raiseCanvasClick = $drivers.RaiseCanvasClick
-            $raiseCanvasDrag = $drivers.RaiseCanvasDrag
-            $raiseCanvasKey = $drivers.RaiseCanvasKey
-            $raiseControlKey = $drivers.RaiseControlKey
-            $invokeAutomation = $drivers.InvokeAutomation
-            $activateTool = $drivers.ActivateTool
-            $drawRectangle = $drivers.DrawRectangle
-            $clearCanvasContent = $drivers.ClearCanvasContent
-            $invokePropertyEntry = $drivers.InvokePropertyEntry
-
+            foreach ($driver in $drivers.PSObject.Properties) { Set-Variable $driver.Name $driver.Value }
             try {
                 & $clearCanvasContent
                 $pointRecord = New-SnipAnnotation -Kind Pen -Geometry ([pscustomobject]@{
@@ -7805,7 +7693,7 @@ Describe 'Floating Studio isolated popup fixtures' {
                 $kit.Context.Annotations.Add($pointRecord) | Out-Null
                 & $kit.Render
                 & $activateTool 'Crop'
-                & $drivers.SelectAspect `
+                & $selectAspect `
                     $kit.Context.PropertyControls.Aspect.MenuItems.Free `
                     'semantic snapshot Aspect popup'
                 & $raiseCanvasDrag ([System.Windows.Point]::new(100, 100)) `
@@ -7859,25 +7747,11 @@ Describe 'Floating Studio isolated popup fixtures' {
     It 'crop overlay maps in source space under zoom and pan with constant-DIP handles' {
         Invoke-SnipFreshPreviewFixture -TestAction {
             param($kit, $drivers)
-            $raiseClick = $drivers.RaiseClick
-            $raiseMenuClick = $drivers.RaiseMenuClick
-            $raiseCanvasDown = $drivers.RaiseCanvasDown
-            $raiseCanvasMove = $drivers.RaiseCanvasMove
-            $raiseCanvasUp = $drivers.RaiseCanvasUp
-            $raiseCanvasClick = $drivers.RaiseCanvasClick
-            $raiseCanvasDrag = $drivers.RaiseCanvasDrag
-            $raiseCanvasKey = $drivers.RaiseCanvasKey
-            $raiseControlKey = $drivers.RaiseControlKey
-            $invokeAutomation = $drivers.InvokeAutomation
-            $activateTool = $drivers.ActivateTool
-            $drawRectangle = $drivers.DrawRectangle
-            $clearCanvasContent = $drivers.ClearCanvasContent
-            $invokePropertyEntry = $drivers.InvokePropertyEntry
-
+            foreach ($driver in $drivers.PSObject.Properties) { Set-Variable $driver.Name $driver.Value }
             try {
                 & $clearCanvasContent
                 & $activateTool 'Crop'
-                & $drivers.SelectAspect `
+                & $selectAspect `
                     $kit.Context.PropertyControls.Aspect.MenuItems.Free `
                     'crop overlay Aspect popup'
                 & $raiseCanvasDrag ([System.Windows.Point]::new(100, 120)) `
@@ -8059,130 +7933,8 @@ $g.Dispose()
 $null = Show-PreviewWindow -Bitmap $bmp -TestAction {
     param($kit)
 
-    $raiseClick = {
-        param([System.Windows.Controls.Primitives.ButtonBase]$Button)
-        $Button.RaiseEvent([System.Windows.RoutedEventArgs]::new(
-            [System.Windows.Controls.Primitives.ButtonBase]::ClickEvent))
-    }.GetNewClosure()
-    $raiseMenuClick = {
-        param([System.Windows.Controls.MenuItem]$Item)
-        $Item.RaiseEvent([System.Windows.RoutedEventArgs]::new(
-            [System.Windows.Controls.MenuItem]::ClickEvent))
-    }.GetNewClosure()
-    $raiseCanvasDown = {
-        param([System.Windows.Point]$Point)
-        $kit.HighlightLayer.RaiseEvent((New-RoutedMouseLeftEvent `
-            -Target $kit.HighlightLayer -Position $Point `
-            -RoutedEvent ([System.Windows.UIElement]::MouseLeftButtonDownEvent)))
-    }.GetNewClosure()
-    $raiseCanvasMove = {
-        param([System.Windows.Point]$Point)
-        $kit.HighlightLayer.RaiseEvent((New-RoutedMouseMoveEvent `
-            -Target $kit.HighlightLayer -Position $Point))
-    }.GetNewClosure()
-    $raiseCanvasUp = {
-        param([System.Windows.Point]$Point)
-        $kit.HighlightLayer.RaiseEvent((New-RoutedMouseLeftEvent `
-            -Target $kit.HighlightLayer -Position $Point `
-            -RoutedEvent ([System.Windows.UIElement]::MouseLeftButtonUpEvent)))
-    }.GetNewClosure()
-    $raiseCanvasClick = {
-        param([System.Windows.Point]$Point)
-        & $raiseCanvasDown $Point
-        & $raiseCanvasUp $Point
-    }.GetNewClosure()
-    $raiseCanvasDrag = {
-        param(
-            [System.Windows.Point]$Start,
-            [System.Windows.Point[]]$Moves,
-            [System.Windows.Point]$End
-        )
-        & $raiseCanvasDown $Start
-        foreach ($point in @($Moves)) { & $raiseCanvasMove $point }
-        & $raiseCanvasUp $End
-    }.GetNewClosure()
-    $raiseCanvasKey = {
-        param([System.Windows.Input.Key]$Key)
-        $kit.HighlightLayer.Focus() | Out-Null
-        $eventArgs = New-RoutedKeyEvent -Target $kit.HighlightLayer -Key $Key
-        $kit.HighlightLayer.RaiseEvent($eventArgs)
-        $eventArgs
-    }.GetNewClosure()
-    $raiseControlKey = {
-        param(
-            [System.Windows.IInputElement]$Target,
-            [System.Windows.Input.Key]$Key
-        )
-        $preview = New-RoutedKeyEvent -Target $Target -Key $Key
-        $Target.RaiseEvent($preview)
-        if ($preview.Handled) { return $preview }
-        $bubble = New-RoutedKeyEvent -Target $Target -Key $Key `
-            -RoutedEvent ([System.Windows.Input.Keyboard]::KeyDownEvent)
-        $Target.RaiseEvent($bubble)
-        $bubble
-    }.GetNewClosure()
-    $activateTool = {
-        param([string]$Tool)
-        switch ($Tool) {
-            'RectangleEllipse' { & $raiseClick $kit.SplitControls.RectangleEllipse.PrimaryButton }
-            'ArrowLine' { & $raiseClick $kit.SplitControls.ArrowLine.PrimaryButton }
-            default {
-                $control = $kit.Context.ToolControls[$Tool]
-                if ($control -is [System.Windows.Controls.Primitives.ToggleButton]) {
-                    $peer = [System.Windows.Automation.Peers.ToggleButtonAutomationPeer]::new(
-                        $control)
-                    $provider = $peer.GetPattern(
-                        [System.Windows.Automation.Peers.PatternInterface]::Toggle)
-                    ([System.Windows.Automation.Provider.IToggleProvider]$provider).Toggle()
-                } else {
-                    & $raiseClick $control
-                }
-            }
-        }
-    }.GetNewClosure()
-    $drawRectangle = {
-        param([System.Windows.Point]$Start,[System.Windows.Point]$End)
-        & $activateTool 'RectangleEllipse'
-        & $raiseCanvasDrag $Start @($End) $End
-    }.GetNewClosure()
-    $clearCanvasContent = {
-        & $kit.SetZoom 1.0
-        $kit.Scroller.ScrollToHorizontalOffset(0)
-        $kit.Scroller.ScrollToVerticalOffset(0)
-        if ($kit.State.Annotations.Count -gt 0) {
-            & $kit.Snapshot
-            $kit.State.Annotations.Clear()
-            & $kit.SetSelectedAnnotation $null | Out-Null
-            & $kit.Render
-        }
-        & $activateTool 'Select'
-        & $raiseCanvasClick ([System.Windows.Point]::new(1100,740))
-    }.GetNewClosure()
-    $invokePropertyEntry = {
-        param($Entry)
-        if ($Entry.Element -is [System.Windows.Controls.MenuItem]) {
-            & $raiseMenuClick $Entry.Element
-        } else {
-            & $raiseClick $Entry.Element
-        }
-    }.GetNewClosure()
-    $invokeAutomation = {
-        param([System.Windows.UIElement]$Element)
-        $peer = if ($Element -is [System.Windows.Controls.MenuItem]) {
-            [System.Windows.Automation.Peers.MenuItemAutomationPeer]::new($Element)
-        } else {
-            [System.Windows.Automation.Peers.ButtonAutomationPeer]::new($Element)
-        }
-        $provider = $peer.GetPattern(
-            [System.Windows.Automation.Peers.PatternInterface]::Invoke)
-        if ($provider -isnot [System.Windows.Automation.Provider.IInvokeProvider]) {
-            throw "$(($Element.GetType()).Name) does not expose InvokeProvider"
-        }
-        ([System.Windows.Automation.Provider.IInvokeProvider]$provider).Invoke()
-        [System.Windows.Threading.Dispatcher]::CurrentDispatcher.Invoke(
-            [Action]{}, [System.Windows.Threading.DispatcherPriority]::Background)
-    }.GetNewClosure()
-
+    $drivers = New-SnipPreviewTestDrivers -Kit $kit
+    foreach ($driver in $drivers.PSObject.Properties) { Set-Variable $driver.Name $driver.Value }
     Describe 'Native WPF preview layout' {
         $getAncestor = {
             param(
