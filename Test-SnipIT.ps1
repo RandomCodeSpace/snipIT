@@ -205,6 +205,14 @@ It 'never throws when the delete fails' {
     } finally { Remove-Item -LiteralPath $case.Root -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
+Describe 'Get-SnipHostPath'
+It 'uses pwsh.exe from $PSHOME when PowerShell runs inside dotnet.exe' {
+    ShouldBe (Get-SnipHostPath -ProcessPath 'C:\Program Files\dotnet\dotnet.exe') (Join-Path $PSHOME 'pwsh.exe')
+}
+It 'returns the process path unchanged when it is pwsh.exe' {
+    ShouldBe (Get-SnipHostPath -ProcessPath 'C:\Program Files\PowerShell\7\pwsh.exe') 'C:\Program Files\PowerShell\7\pwsh.exe'
+}
+
 Describe 'Get-ShortcutArguments'
 It 'builds the launcher arg string with the script path quoted' {
     $a = Get-ShortcutArguments -ScriptPath 'C:\Users\x\AppData\Local\SnipIT\SnipIT.ps1'

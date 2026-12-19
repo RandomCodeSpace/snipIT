@@ -2,7 +2,7 @@
 <#
     SnipIT — professional snipping tool for Windows 11
     Pure PowerShell 7.5+ on .NET 9. No admin. No external dependencies.
-    Last updated: 2026-12-19 15:37 UTC
+    Last updated: 2026-12-19 15:42 UTC
 
     Capture modes:
       Smart    Hover-highlight a window or drag a region, with a magnifier loupe
@@ -2777,6 +2777,15 @@ function Remove-SnipLegacyScriptCopy {
         try { & $Log "Obsolete script copy could not be removed: $($_.Exception.Message)" } catch {}
         return $false
     }
+}
+
+# The program a shortcut starts. A PowerShell installed as a .NET tool runs inside
+# dotnet.exe, which cannot take these arguments, so pwsh.exe in $PSHOME is used then.
+# (The launch guard at the top of the script does the same inline: no functions exist yet.)
+function Get-SnipHostPath {
+    param([string]$ProcessPath = [Environment]::ProcessPath)
+    if ([IO.Path]::GetFileNameWithoutExtension($ProcessPath) -eq 'pwsh') { return $ProcessPath }
+    Join-Path $PSHOME 'pwsh.exe'
 }
 
 function Get-ShortcutArguments {
@@ -8761,7 +8770,7 @@ function Write-SnipITShortcut {
         $desiredIcon = "$IconPath,0"
     }
     $desired = [pscustomobject]@{
-        TargetPath   = [Environment]::ProcessPath
+        TargetPath   = Get-SnipHostPath
         Arguments    = Get-ShortcutArguments -ScriptPath $ScriptTarget
         IconLocation = $desiredIcon
         # Carries the icon's content hash, so redrawn artwork counts as drift.
