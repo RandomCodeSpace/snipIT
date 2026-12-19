@@ -561,26 +561,26 @@ It 'clamps to the scrollable range' {
     ShouldBe $fits.X 0.0; ShouldBe $fits.Y 0.0
 }
 
-Describe 'Copy-AnnotationList'
+Describe 'New-SnipEditorSnapshot annotation list'
 It 'returns an empty ArrayList for null input' {
-    $r = Copy-AnnotationList $null
+    $r = (New-SnipEditorSnapshot -Annotations $null).Annotations
     ShouldBe $r.Count 0
 }
 It 'returns an empty ArrayList for an empty input' {
-    $r = Copy-AnnotationList @()
+    $r = (New-SnipEditorSnapshot -Annotations @()).Annotations
     ShouldBe $r.Count 0
 }
-It 'deep-copies a single highlight annotation' {
+It 'normalizes a single legacy highlight annotation' {
     $src = @([pscustomobject]@{ Type='highlight'; Color='yellow'; X=10; Y=20; W=100; H=50; Text=$null; FontSize=0 })
-    $r = Copy-AnnotationList $src
+    $r = (New-SnipEditorSnapshot -Annotations $src).Annotations
     ShouldBe $r.Count 1
     ShouldBe $r[0].Kind 'Highlight'
     ShouldBe $r[0].Geometry.Type 'Bounds'
     ShouldBe $r[0].Geometry.X 10
 }
-It 'mutations on the copy do not affect the original' {
+It 'normalizing a legacy record leaves the original untouched' {
     $orig = @([pscustomobject]@{ Type='rect'; Color='red'; X=5; Y=5; W=50; H=50; Text=$null; FontSize=0 })
-    $copy = Copy-AnnotationList $orig
+    $copy = (New-SnipEditorSnapshot -Annotations $orig).Annotations
     $copy[0].Geometry.X = 999
     ShouldBe $orig[0].X 5    # original untouched
     ShouldBe $copy[0].Geometry.X 999
@@ -592,7 +592,7 @@ It 'preserves mixed annotation types (highlight + rect + arrow + text)' {
         [pscustomobject]@{ Type='arrow';     Color='red';    X=20; Y=20; W=30; H=30; Text=$null;   FontSize=0 }
         [pscustomobject]@{ Type='text';      Color='green';  X=30; Y=30; W=40; H=40; Text='hello'; FontSize=24 }
     )
-    $r = Copy-AnnotationList $src
+    $r = (New-SnipEditorSnapshot -Annotations $src).Annotations
     ShouldBe $r.Count 4
     ShouldBe $r[0].Kind 'Highlight'
     ShouldBe $r[1].Kind 'Rectangle'
@@ -608,9 +608,9 @@ It 'undo-then-redo round trip: a sequence of copies yields identical content' {
         [pscustomobject]@{ Type='highlight'; Color='yellow'; X=1; Y=2; W=3; H=4; Text=$null; FontSize=0 }
         [pscustomobject]@{ Type='text';      Color='red';    X=5; Y=6; W=7; H=8; Text='hi';  FontSize=16 }
     )
-    $snap1 = Copy-AnnotationList $original      # undo entry
-    $snap2 = Copy-AnnotationList $snap1         # redo entry after "undo"
-    $snap3 = Copy-AnnotationList $snap2         # restored after "redo"
+    $snap1 = (New-SnipEditorSnapshot -Annotations $original).Annotations      # undo entry
+    $snap2 = (New-SnipEditorSnapshot -Annotations $snap1).Annotations         # redo entry after "undo"
+    $snap3 = (New-SnipEditorSnapshot -Annotations $snap2).Annotations         # restored after "redo"
     ShouldBe $snap3.Count 2
     ShouldBe $snap3[0].Geometry.X 1
     ShouldBe $snap3[1].Properties.Text 'hi'
@@ -3058,7 +3058,7 @@ It 'rejects unsupported mutable reference properties rather than aliasing them' 
     ShouldBeTrue $threw
     ShouldBe $builder.ToString() 'source'
 }
-It 'canonical copies and editor snapshots isolate supported scalar-key nested maps' {
+It 'canonical copies isolate supported scalar-key nested maps' {
     $nested = [Collections.Specialized.OrderedDictionary]::new()
     $nested.Add('Labels', [Collections.ArrayList]@(
         'one', [pscustomobject]@{ Value=2; Enabled=$true }
@@ -3071,17 +3071,15 @@ It 'canonical copies and editor snapshots isolate supported scalar-key nested ma
     }) -Z 0
 
     $copy = Copy-SnipAnnotation -Annotation $annotation
-    $snapshot = New-SnipEditorSnapshot -Annotations @($annotation)
     $annotationSeven = ($annotation.Properties.Nested.GetEnumerator() |
         Where-Object { $_.Key -eq [int]7 } | Select-Object -First 1).Value
-    $snapshotSeven = ($snapshot.Annotations[0].Properties.Nested.GetEnumerator() |
+    $copySeven = ($copy.Properties.Nested.GetEnumerator() |
         Where-Object { $_.Key -eq [int]7 } | Select-Object -First 1).Value
     ShouldBeFalse ([object]::ReferenceEquals($annotation.Properties.Nested, $copy.Properties.Nested))
-    ShouldBeFalse ([object]::ReferenceEquals($annotation.Properties.Nested, $snapshot.Annotations[0].Properties.Nested))
     ShouldBeFalse ([object]::ReferenceEquals($annotation.Properties.Nested['Labels'], $copy.Properties.Nested['Labels']))
-    ShouldBeFalse ([object]::ReferenceEquals($annotationSeven, $snapshotSeven))
+    ShouldBeFalse ([object]::ReferenceEquals($annotationSeven, $copySeven))
     $copy.Properties.Nested['Labels'][1].Value = 20
-    $snapshotSeven.Values[0] = 30
+    $copySeven.Values[0] = 30
     ShouldBe $annotation.Properties.Nested['Labels'][1].Value 2
     ShouldBe $annotationSeven.Values[0] 3
     ShouldBe $annotation.Properties.FontSize 14
@@ -3143,25 +3141,16 @@ It 'canonical copies reject a value type that carries a disposable reference wit
         $stream.Dispose()
     }
 }
-It 'editor snapshots reject a value type that carries a reference without aliasing source state' {
-    $builder = [Text.StringBuilder]::new('snapshot-source')
-    $pair = [Collections.Generic.KeyValuePair[string,Text.StringBuilder]]::new('Builder', $builder)
-    $source = [pscustomobject][ordered]@{
-        Id=[guid]::NewGuid().ToString();Kind='Rectangle'
-        Geometry=[pscustomobject]@{Type='Bounds';X=1;Y=2;Width=3;Height=4}
-        Color='red';StrokeWidth=1;Opacity=1
-        Properties=[ordered]@{ Pair=$pair; Metadata='source' };Z=0
-    }
-    $threw = $false
-    try {
-        New-SnipEditorSnapshot -Annotations @($source) | Out-Null
-    } catch {
-        $threw = $_.Exception -is [ArgumentException]
-    }
-    ShouldBe $builder.ToString() 'snapshot-source'
-    ShouldBeTrue ([object]::ReferenceEquals($source.Properties.Pair.Value, $builder))
-    ShouldBe $source.Properties.Metadata 'source'
-    ShouldBeTrue $threw
+It 'editor snapshots share canonical records and own their list' {
+    $source = New-SnipAnnotation -Kind Rectangle -Geometry ([pscustomobject]@{
+        Type='Bounds';X=1;Y=2;Width=3;Height=4 }) -Color red -StrokeWidth 1 -Opacity 1 `
+        -Properties ([ordered]@{ Metadata='source' }) -Z 0
+    $live = [Collections.ArrayList]@($source)
+    $snapshot = New-SnipEditorSnapshot -Annotations $live
+    ShouldBeTrue ([object]::ReferenceEquals($snapshot.Annotations[0], $source))
+    ShouldBeFalse ([object]::ReferenceEquals($snapshot.Annotations, $live))
+    $live.Clear()
+    ShouldBe $snapshot.Annotations.Count 1
 }
 It 'normalizes point geometry with a linear collection builder' {
     $command = Get-Command ConvertTo-SnipAnnotationGeometry -CommandType Function
@@ -3172,7 +3161,7 @@ It 'normalizes point geometry with a linear collection builder' {
     }, $true))
     ShouldBe $plusEquals.Count 0
 }
-It 'Copy-AnnotationList normalizes legacy records and retains ArrayList caller shape' {
+It 'editor snapshots normalize legacy records and keep the ArrayList shape' {
     $legacyId = [guid]::NewGuid().ToString()
     $legacy = [pscustomobject]@{
         Id=$legacyId; Type='arrow'; Color='red'; X=2; Y=3; W=10; H=-2
@@ -3183,7 +3172,7 @@ It 'Copy-AnnotationList normalizes legacy records and retains ArrayList caller s
     }) -Color='green' -StrokeWidth 1 -Opacity 1 -Properties ([ordered]@{
         Text='hello'; FontSize=14
     }) -Z 5
-    $copy = Copy-AnnotationList -Annotations @($legacy, $canonical)
+    $copy = (New-SnipEditorSnapshot -Annotations @($legacy, $canonical)).Annotations
 
     ShouldBeTrue ($copy -is [Collections.ArrayList])
     ShouldBe $copy.Count 2
@@ -3194,14 +3183,14 @@ It 'Copy-AnnotationList normalizes legacy records and retains ArrayList caller s
     ShouldBe $copy[0].Geometry.End.X 12
     ShouldBe $copy[0].Geometry.End.Y 1
     ShouldBe $copy[1].Id $canonical.Id
-    ShouldBeFalse ([object]::ReferenceEquals($canonical.Properties, $copy[1].Properties))
+    ShouldBeTrue ([object]::ReferenceEquals($canonical, $copy[1]))
 }
 It 'normalizes no-ID legacy records once with stable IDs and canonical defaults' {
     $legacy = @(
         [pscustomobject]@{Type='rect';Color='red';X=1;Y=2;W=10;H=12;Text=$null;FontSize=0}
         [pscustomobject]@{Type='arrow';Color='green';X=20;Y=22;W=5;H=6;Text=$null;FontSize=0}
     )
-    $normalized = Copy-AnnotationList -Annotations $legacy
+    $normalized = (New-SnipEditorSnapshot -Annotations $legacy).Annotations
     $firstId = [guid]::Empty
     $secondId = [guid]::Empty
     ShouldBeTrue ([guid]::TryParse([string]$normalized[0].Id, [ref]$firstId))
@@ -3218,13 +3207,13 @@ It 'normalizes no-ID legacy records once with stable IDs and canonical defaults'
         ShouldBe $annotation.Z 0
     }
 
-    $again = Copy-AnnotationList -Annotations $normalized
+    $again = (New-SnipEditorSnapshot -Annotations $normalized).Annotations
     ShouldBe $again[0].Id $normalized[0].Id
     ShouldBe $again[1].Id $normalized[1].Id
     ShouldBe (Select-SnipAnnotation -Annotations $again -ImageX 5 -ImageY 5 -Tolerance 0) $again[0].Id
     ShouldBe (Find-SnipAnnotation -Annotations $again -ImageX 22 -ImageY 24 -Tolerance 1).Id $again[1].Id
 }
-It 'editor snapshots preserve IDs and isolate annotations and crop records' {
+It 'editor snapshots preserve IDs, share records and isolate the crop record' {
     $annotation = New-SnipAnnotation -Kind Pen -Geometry ([pscustomobject]@{
         Type='Points'; Points=@([pscustomobject]@{X=3;Y=4},[pscustomobject]@{X=20;Y=10})
     }) -Color red -StrokeWidth 2 -Opacity 1 -Properties ([ordered]@{
@@ -3237,15 +3226,9 @@ It 'editor snapshots preserve IDs and isolate annotations and crop records' {
     ShouldBe $snapshot.Version 1
     ShouldBeTrue ($snapshot.Annotations -is [Collections.ArrayList])
     ShouldBe $snapshot.Annotations[0].Id $annotation.Id
-    ShouldBeFalse ([object]::ReferenceEquals($snapshot.Annotations[0], $annotation))
-    ShouldBeFalse ([object]::ReferenceEquals($snapshot.Annotations[0].Geometry.Points, $annotation.Geometry.Points))
-    ShouldBeFalse ([object]::ReferenceEquals($snapshot.Annotations[0].Properties.Metadata, $annotation.Properties.Metadata))
+    ShouldBeTrue ([object]::ReferenceEquals($snapshot.Annotations[0], $annotation))
     ShouldBeFalse ([object]::ReferenceEquals($snapshot.CropRectangle, $crop))
-    $snapshot.Annotations[0].Geometry.Points[0].X = 99
-    $snapshot.Annotations[0].Properties.Metadata.Tags[0] = 'changed'
     $snapshot.CropRectangle.X = 88
-    ShouldBe $annotation.Geometry.Points[0].X 3
-    ShouldBe $annotation.Properties.Metadata.Tags[0] 'one'
     ShouldBe $crop.X 5
 }
 

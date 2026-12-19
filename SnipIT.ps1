@@ -1842,18 +1842,29 @@ function Copy-SnipAnnotation {
     New-SnipAnnotation @arguments
 }
 
-function Copy-AnnotationList {
-    # Keep the historical non-enumerated ArrayList shape used by Preview history,
-    # while routing every member through the one canonical stable-record copier.
-    param([AllowNull()][AllowEmptyCollection()] $Annotations)
-    $copy = [System.Collections.ArrayList]::new()
-    if ($null -eq $Annotations) { return ,$copy }
-    foreach ($annotation in $Annotations) {
-        [void]$copy.Add((Copy-SnipAnnotation -Annotation $annotation))
+# Annotation records are values: no code changes one in place. An edit makes a
+# new record (New-SnipAnnotation, Copy-SnipAnnotation, Move-SnipAnnotation,
+# Resize-SnipAnnotation all return fresh objects) and replaces the old one in
+# the list. That is what lets history, the canvas visuals and the export share
+# records instead of copying them. A record is shareable as is when it is not
+# a dictionary and carries a nonempty Kind and Id and a Geometry; anything else
+# (legacy shapes, records without an Id) goes through Copy-SnipAnnotation.
+function Test-SnipSharedAnnotation {
+    param([AllowNull()] $Annotation)
+    if ($null -eq $Annotation -or $Annotation -is [System.Collections.IDictionary]) {
+        return $false
     }
-    return ,$copy
+    $properties = $Annotation.PSObject.Properties
+    $kind = $properties['Kind']; $geometry = $properties['Geometry']; $id = $properties['Id']
+    $null -ne $kind -and $null -ne $geometry -and $null -ne $id -and
+        $null -ne $geometry.Value -and
+        -not [string]::IsNullOrWhiteSpace([string]$kind.Value) -and
+        -not [string]::IsNullOrWhiteSpace([string]$id.Value)
 }
 
+# One undo/redo entry: the annotation list and the crop. The list is copied and
+# its records shared (see Test-SnipSharedAnnotation), so a snapshot costs one
+# list, not a deep copy of every annotation.
 function New-SnipEditorSnapshot {
     [CmdletBinding()]
     param(
@@ -1870,9 +1881,19 @@ function New-SnipEditorSnapshot {
             Height = [int](Get-SnipRecordValue -InputObject $CropRectangle -Name Height -Required)
         }
     }
+    $records = [System.Collections.ArrayList]::new()
+    if ($null -ne $Annotations) {
+        foreach ($annotation in $Annotations) {
+            if (Test-SnipSharedAnnotation $annotation) {
+                [void]$records.Add($annotation)
+            } else {
+                [void]$records.Add((Copy-SnipAnnotation -Annotation $annotation))
+            }
+        }
+    }
     [pscustomobject][ordered]@{
         Version = 1
-        Annotations = Copy-AnnotationList -Annotations $Annotations
+        Annotations = $records
         CropRectangle = $cropCopy
     }
 }
@@ -12274,6 +12295,7 @@ function Initialize-SnipPreviewAnnotations {
 
     for ($index = 0; $index -lt $Annotations.Count; $index++) {
         $annotation = $Annotations[$index]
+        if (Test-SnipSharedAnnotation $annotation) { continue }
         $kind = Get-SnipRecordValue -InputObject $annotation -Name Kind
         $geometry = Get-SnipRecordValue -InputObject $annotation -Name Geometry
         $id = [string](Get-SnipRecordValue -InputObject $annotation -Name Id)
@@ -13448,14 +13470,12 @@ function Show-PreviewWindow {
     }
 
     function script:Restore-State {
+        # The snapshot leaves its stack here, so its list and crop are handed
+        # over as they are: records are never changed in place.
         param($snapshot)
-        $restored = New-SnipEditorSnapshot -Annotations $snapshot.Annotations `
-            -CropRectangle $snapshot.CropRectangle
         $previewContext.Annotations.Clear()
-        foreach ($a in $restored.Annotations) {
-            [void]$previewContext.Annotations.Add($a)
-        }
-        $previewContext.CropRectangle = $restored.CropRectangle
+        $previewContext.Annotations.AddRange($snapshot.Annotations)
+        $previewContext.CropRectangle = $snapshot.CropRectangle
         $state.CropRectangle = $previewContext.CropRectangle
         $previewContext.Draft = $null; $state.Draft = $null
         $previewContext.Interaction = $null
@@ -14412,8 +14432,8 @@ function Show-PreviewWindow {
             $index = Get-PreviewAnnotationIndexById $interaction.Original.Id
             if ($index -ge 0) {
                 Snapshot-State
-                $previewContext.Annotations[$index] =
-                    Copy-SnipAnnotation -Annotation $interaction.Candidate
+                # The candidate is a fresh record nothing else will change.
+                $previewContext.Annotations[$index] = $interaction.Candidate
             }
         }
         Render-Annotations
