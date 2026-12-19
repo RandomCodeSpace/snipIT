@@ -1098,13 +1098,11 @@ public sealed class SnipOverlayWindow
     public Rectangle Bounds;   // global physical pixels
     public double Scale;
     public IntPtr Hwnd;
-    public bool Created, Closed, Painted;
+    public bool Created, Closed;
     public SnipOverlayVisual Visual;
     public Rectangle SelectionPart, HoverPart;  // monitor-local
     public string ChipText = "";
     public int ChipEdge = -1;
-    public int PaintCount;
-    public long PaintedPixels;
     internal SnipDib HintDib;
     internal int Keyline, Stroke, Guide;
 }
@@ -1143,7 +1141,6 @@ public sealed class SnipOverlaySession : IDisposable
     Point lastFramePointer = new Point(int.MinValue, int.MinValue);
     bool lastFrameDragging;
     bool darkened;
-    int painted;
 
     // Pointer and selection state, global physical pixels.
     public Point Pointer;
@@ -1161,10 +1158,8 @@ public sealed class SnipOverlaySession : IDisposable
     public DateTime LastInputUtc = DateTime.UtcNow;
     public readonly SnipFrameGate Gate = new SnipFrameGate();
 
-    // Measurements for the suite and the benchmarks.
+    // Frames rendered, for the suite.
     public int FrameCount;
-    public long FrameTicks, PaintTicks;
-    public long ScanPixels;
 
     // Seams. PointerSource replaces GetCursorPos; the actions run the
     // PowerShell side of a click, a cancel and a window close.
@@ -1174,7 +1169,6 @@ public sealed class SnipOverlaySession : IDisposable
     public Action Cancel;
     public Action CloseRequested;
     public Action<Exception> Faulted;
-    public event Action FirstPaintCompleted;
     public Exception Fault;
 
     public SnipOverlaySession(Bitmap snapshot, Rectangle virtualBounds, string[] ids, Rectangle[] bounds,
@@ -1492,7 +1486,6 @@ public sealed class SnipOverlaySession : IDisposable
     // drag state changes nothing and is dropped.
     public void Frame()
     {
-        long start = Stopwatch.GetTimestamp();
         Gate.Rendered(NowMs);
         if (Closing) return;
         Point point = ReadPointer();
@@ -1511,7 +1504,6 @@ public sealed class SnipOverlaySession : IDisposable
         }
         Apply(moved);
         FrameCount++;
-        FrameTicks += Stopwatch.GetTimestamp() - start;
     }
 
     // Starts a drag at -point: settles the hover there first so a fast press
@@ -1703,7 +1695,6 @@ public sealed class SnipOverlaySession : IDisposable
 
     internal void Paint(SnipOverlayWindow w)
     {
-        long start = Stopwatch.GetTimestamp();
         IntPtr region = SnipOverlayNative.CreateRectRgn(0, 0, 0, 0);
         try
         {
@@ -1732,17 +1723,6 @@ public sealed class SnipOverlaySession : IDisposable
             finally { SnipOverlayNative.EndPaint(w.Hwnd, ref ps); }
         }
         finally { SnipOverlayNative.DeleteObject(region); }
-        w.PaintCount++;
-        PaintTicks += Stopwatch.GetTimestamp() - start;
-        if (!w.Painted)
-        {
-            w.Painted = true;
-            if (++painted == Windows.Length)
-            {
-                var handler = FirstPaintCompleted;
-                if (handler != null) handler();
-            }
-        }
     }
 
     // Draws one monitor whole into a bitmap, exactly as its window paints.
@@ -1766,7 +1746,6 @@ public sealed class SnipOverlaySession : IDisposable
     void PaintArea(SnipOverlayWindow w, IntPtr hdc, Rectangle r)
     {
         if (r.Width <= 0 || r.Height <= 0) return;
-        w.PaintedPixels += (long)r.Width * r.Height;
         int ox = w.Bounds.X - Virtual.X, oy = w.Bounds.Y - Virtual.Y;
         var v = w.Visual;
         if (HighContrast) Fill(hdc, r, windowBrush);
@@ -2222,7 +2201,6 @@ public static class SnipOverlayNative
     [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(POINT point);
     [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
     [DllImport("user32.dll")] public static extern IntPtr GetWindow(IntPtr hwnd, uint command);
-    [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam);
     [DllImport("user32.dll")] static extern IntPtr LoadCursor(IntPtr instance, IntPtr name);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern IntPtr GetModuleHandle(string name);
     [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr hwnd, int attribute, out RECT value, int size);

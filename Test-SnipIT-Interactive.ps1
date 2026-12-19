@@ -39,8 +39,16 @@ if (-not ('SnipTestMouseButtonEventArgs' -as [type])) {
         [System.Windows.Point].Assembly.Location,
         [object].Assembly.Location) | Sort-Object -Unique
     Add-Type -ReferencedAssemblies $positionedMouseReferences -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Input;
+
+// Delivers a window message synchronously, as the OS would.
+public static class SnipTestNative
+{
+    [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam);
+}
 
 public sealed class SnipTestMouseButtonEventArgs : MouseButtonEventArgs
 {
@@ -3776,7 +3784,7 @@ Describe 'Per-monitor Smart overlay set' {
         $result = Show-SmartOverlay -Services $fixture.Services -TestAction {
             param($kit)
             $secondary = Get-SnipOverlayTestWindow $kit 'left-125'
-            [void][SnipOverlayNative]::SendMessage($secondary.Hwnd, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)
+            [void][SnipTestNative]::SendMessage($secondary.Hwnd, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)
             $observed.Closing = $kit.Context.Closing
             $observed.Closed = @($kit.Session.Windows | ForEach-Object Closed)
         }.GetNewClosure()
@@ -4191,7 +4199,7 @@ Describe 'Per-monitor Smart overlay set' {
             $observed.Width = $primary.Bounds.Width
             $observed.Height = $primary.Bounds.Height
             # The one key the pill advertises really cancels the capture.
-            [void][SnipOverlayNative]::SendMessage($primary.Hwnd, 0x0100, [IntPtr]0x1B, [IntPtr]::Zero)
+            [void][SnipTestNative]::SendMessage($primary.Hwnd, 0x0100, [IntPtr]0x1B, [IntPtr]::Zero)
             $observed.Closing = $kit.Context.Closing
         }.GetNewClosure()
 
@@ -4325,7 +4333,7 @@ Describe 'Per-monitor Smart overlay set' {
             $observed.MovingLoupe = $primary.Visual.Loupe
             # ...and the pause timer brings it back where the pointer stopped.
             $timerWindow = $session.Windows[0].Hwnd
-            [void][SnipOverlayNative]::SendMessage($timerWindow, 0x0113,
+            [void][SnipTestNative]::SendMessage($timerWindow, 0x0113,
                 [IntPtr][SnipOverlaySession]::LoupeTimer, [IntPtr]::Zero)
             $observed.RestingLoupe = $primary.Visual.Loupe
             $observed.Coords = $session.LoupeCoordinates
@@ -4460,10 +4468,10 @@ Describe 'Per-monitor Smart overlay set' {
             & $kit.QueuePointer
             $observed.Queue = $session.LastInputUtc -gt $stale
             $session.LastInputUtc = $stale
-            [void][SnipOverlayNative]::SendMessage($session.Windows[0].Hwnd, 0x0200, [IntPtr]::Zero, [IntPtr]::Zero)
+            [void][SnipTestNative]::SendMessage($session.Windows[0].Hwnd, 0x0200, [IntPtr]::Zero, [IntPtr]::Zero)
             $observed.Move = $session.LastInputUtc -gt $stale
             $session.LastInputUtc = $stale
-            [void][SnipOverlayNative]::SendMessage($session.Windows[0].Hwnd, 0x0100, [IntPtr]0x10, [IntPtr]::Zero)
+            [void][SnipTestNative]::SendMessage($session.Windows[0].Hwnd, 0x0100, [IntPtr]0x10, [IntPtr]::Zero)
             $observed.Key = $session.LastInputUtc -gt $stale
             $session.LastInputUtc = $stale
             & $kit.BeginDrag
@@ -4617,7 +4625,7 @@ Describe 'Per-monitor Smart overlay set' {
             param($kit)
             $kit.Session.PointerSource = [Func[System.Drawing.Point]]{ throw 'pointer probe exploded' }
             # The window procedure catches it and fails the whole set.
-            [void][SnipOverlayNative]::SendMessage($kit.Session.Windows[0].Hwnd, 0x0201, [IntPtr]::Zero, [IntPtr]::Zero)
+            [void][SnipTestNative]::SendMessage($kit.Session.Windows[0].Hwnd, 0x0201, [IntPtr]::Zero, [IntPtr]::Zero)
         }.GetNewClosure()
 
         Should-Be $result.Result 'Failed'
