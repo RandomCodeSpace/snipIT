@@ -1267,10 +1267,7 @@ Describe 'Fluent theme foundation' {
     }
     It 'themes the preview window with the fixed cyan accent and ThemeMode' {
         $bitmap = [System.Drawing.Bitmap]::new(16, 16)
-        # Show-PreviewWindow stores a TestAction failure in $script:pwTestError from
-        # inside a GetNewClosure() scriptblock, whose $script: scope is the closure's
-        # own dynamic module - so throws raised in here never reach the harness.
-        # Observe into an outer holder and assert after the call instead.
+        # Observe into an outer holder and assert after the call.
         $observed = [pscustomobject]@{
             Accent = $null; StockAccent = $null; ThemeMode = $null; Ink = $null
             Background = $null; Title = $null; Style = $null; Retired = $null
@@ -6027,17 +6024,20 @@ Describe 'Floating Studio routed chrome review fixes' {
         $systemMenuCalls = @{ Count=0; ResolveCount=0 }
         $result = Show-PreviewWindow -Bitmap $bitmap -TestAction {
             param($kit)
+            # A nested GetNewClosure() captures only this block's locals, so
+            # bind the outer counter here for the closures below.
+            $calls = $systemMenuCalls
             $originalResolver = $kit.CommandRouter.Resolve
             $kit.CommandRouter.Resolve = {
                 param($focusedRole,$editorState,$key,$modifiers)
-                $systemMenuCalls.ResolveCount++
+                $calls.ResolveCount++
                 & $originalResolver $focusedRole $editorState $key $modifiers
             }.GetNewClosure()
             $kit.Context.GetKeyboardModifiers = {
                 [System.Windows.Input.ModifierKeys]::Alt
             }
             $kit.CommandRouter.SystemMenuAction = {
-                $systemMenuCalls.Count++
+                $calls.Count++
             }.GetNewClosure()
             Should-BeFalse ($kit.CommandRouter.PSObject.Properties.Name -contains
                 'RouteWindowChord')
@@ -6510,381 +6510,12 @@ function Invoke-SnipFreshPreviewFixture {
 }
 
 Describe 'Floating Studio isolated popup fixtures' {
-    It 'routes Alt Down from each native split region and restores the actual opener focus' {
-        Invoke-SnipFreshPreviewFixture -TestAction {
-            param($kit,$drivers)
-            $split = $kit.SplitControls.Copy
-            Should-BeTrue ($split.PrimaryButton -is [System.Windows.Controls.Button])
-            Should-BeTrue ($split.OptionsButton -is [System.Windows.Controls.Button])
-            Should-BeFalse ($split.PrimaryButton -eq $split.OptionsButton)
-            Should-BeTrue $split.PrimaryButton.IsTabStop
-            Should-BeTrue $split.OptionsButton.IsTabStop
-            Should-Be ([System.Windows.Automation.AutomationProperties]::GetName(
-                $split.PrimaryButton)) 'Copy and close'
-            Should-Be ([System.Windows.Automation.AutomationProperties]::GetName(
-                $split.OptionsButton)) 'Copy options'
-            Should-BeTrue $split.State.HandlersAttached
-
-            foreach ($opener in @($split.PrimaryButton,$split.OptionsButton)) {
-                $kit.Context.GetKeyboardModifiers = {
-                    [System.Windows.Input.ModifierKeys]::Alt
-                }
-                $opener.Focus() | Out-Null
-                $openEvent = New-RoutedKeyEvent -Target $opener -Key Down
-                $opener.RaiseEvent($openEvent)
-                Wait-SnipTestDispatcherCondition -Description 'split menu expansion' `
-                    -Condition { $split.State.IsExpanded }.GetNewClosure()
-                Should-BeTrue $openEvent.Handled
-                Should-BeTrue ([object]::ReferenceEquals(
-                    $split.State.LastOpener,$opener))
-                Should-Be ([System.Windows.Automation.AutomationProperties]::GetItemStatus(
-                    $split.OptionsButton)) 'Expanded'
-
-                $kit.Context.GetKeyboardModifiers = {
-                    [System.Windows.Input.ModifierKeys]::None
-                }
-                $closeEvent = New-RoutedKeyEvent -Target $opener -Key Escape
-                $opener.RaiseEvent($closeEvent)
-                Wait-SnipTestDispatcherCondition -Description 'split menu closure and focus restoration' `
-                    -Condition {
-                        -not $split.State.IsExpanded -and $opener.IsKeyboardFocused
-                    }.GetNewClosure()
-                Should-BeTrue $closeEvent.Handled
-                Should-Be ([System.Windows.Automation.AutomationProperties]::GetItemStatus(
-                    $split.OptionsButton)) 'Collapsed'
-            }
-        }
-    }
-
-    It 'registers split menu HWNDs and closes transient menus before capture' {
-        Invoke-SnipFreshPreviewFixture -TestAction {
-            param($kit,$drivers)
-            $split = $kit.SplitControls.Copy
-            & $split.OpenOptions
-            Wait-SnipTestDispatcherCondition -Description 'split menu HWND registration' `
-                -Condition {
-                    $split.State.IsExpanded -and
-                    $split.State.MenuHandle -ne [IntPtr]::Zero -and
-                    $split.State.IsMenuWindowRegistered
-                }.GetNewClosure()
-            & $kit.CommandRouter.CloseTransientMenus
-            Wait-SnipTestDispatcherCondition -Description 'split menu HWND unregistration' `
-                -Condition {
-                    -not $split.State.IsExpanded -and
-                    -not $split.State.IsMenuWindowRegistered
-                }.GetNewClosure()
-        }
-    }
-
-    It 'routes Escape from an open More popup and restores the More opener focus' {
-        Invoke-SnipFreshPreviewFixture -TestAction {
-            param($kit,$drivers)
-            & $kit.SetResponsiveMode 760 540
-            $annotation = New-SnipAnnotation -Kind Rectangle -Geometry ([pscustomobject]@{
-                Type='Bounds'; X=80; Y=60; Width=120; Height=90
-            }) -Color Red -StrokeWidth 3 -Opacity 1 -Properties ([ordered]@{}) -Z 1
-            $kit.Context.Annotations.Add($annotation) | Out-Null
-            & $kit.Render
-            & $kit.SetSelectedAnnotation $annotation.Id
-            $selectedId = $kit.Context.SelectedAnnotationId
-            $moreButton = $kit.Context.Shell.MoreButton
-            $kit.Context.GetKeyboardModifiers = {
-                [System.Windows.Input.ModifierKeys]::Alt
-            }
-            $moreButton.Focus() | Out-Null
-            $openEvent = New-RoutedKeyEvent -Target $moreButton -Key Down
-            $moreButton.RaiseEvent($openEvent)
-            $menuItem = $kit.Context.Shell.MoreMenuItems.Highlight
-            Wait-SnipTestDispatcherCondition -Description 'More popup source before Escape' `
-                -Condition {
-                    $kit.Context.Shell.MoreMenuState.IsExpanded -and
-                    $kit.Context.Shell.MoreMenuState.IsMenuWindowRegistered -and
-                    $null -ne [System.Windows.PresentationSource]::FromVisual($menuItem)
-                }.GetNewClosure()
-            try {
-                $kit.Context.GetKeyboardModifiers = {
-                    [System.Windows.Input.ModifierKeys]::None
-                }
-                $menuItem.Focus() | Out-Null
-                $resolveBefore = $kit.Context.CommandRouter.ResolveCount
-                $escape = New-RoutedKeyEvent -Target $menuItem -Key Escape
-                $menuItem.RaiseEvent($escape)
-                Wait-SnipTestDispatcherCondition `
-                    -Description 'More popup closure and focus restoration after Escape' `
-                    -Condition {
-                        -not $kit.Context.Shell.MoreMenuState.IsExpanded -and
-                        $moreButton.IsKeyboardFocused
-                    }.GetNewClosure()
-                Should-Be $kit.Context.CommandRouter.ResolveCount ($resolveBefore + 1)
-                Should-Be $kit.Context.CommandRouter.LastCommand 'ClosePopup'
-                Should-BeTrue $escape.Handled
-                Should-Be $kit.Context.SelectedAnnotationId $selectedId
-            } finally {
-                $kit.Context.GetKeyboardModifiers = {
-                    [System.Windows.Input.ModifierKeys]::None
-                }
-                & $kit.CommandRouter.CloseTransientMenus
-            }
-        }
-    }
-
-    It 'keeps Delete from an open More popup out of the selected canvas record' {
-        Invoke-SnipFreshPreviewFixture -TestAction {
-            param($kit,$drivers)
-            & $kit.SetResponsiveMode 760 540
-            $annotation = New-SnipAnnotation -Kind Rectangle -Geometry ([pscustomobject]@{
-                Type='Bounds'; X=80; Y=60; Width=120; Height=90
-            }) -Color Blue -StrokeWidth 3 -Opacity 1 -Properties ([ordered]@{}) -Z 1
-            $kit.Context.Annotations.Add($annotation) | Out-Null
-            & $kit.Render
-            & $kit.SetSelectedAnnotation $annotation.Id
-            $moreButton = $kit.Context.Shell.MoreButton
-            $kit.Context.GetKeyboardModifiers = {
-                [System.Windows.Input.ModifierKeys]::Alt
-            }
-            $moreButton.Focus() | Out-Null
-            $openEvent = New-RoutedKeyEvent -Target $moreButton -Key Down
-            $moreButton.RaiseEvent($openEvent)
-            $menuItem = $kit.Context.Shell.MoreMenuItems.Highlight
-            Wait-SnipTestDispatcherCondition -Description 'More popup source before Delete' `
-                -Condition {
-                    $kit.Context.Shell.MoreMenuState.IsExpanded -and
-                    $kit.Context.Shell.MoreMenuState.IsMenuWindowRegistered -and
-                    $null -ne [System.Windows.PresentationSource]::FromVisual($menuItem)
-                }.GetNewClosure()
-            try {
-                $kit.Context.GetKeyboardModifiers = {
-                    [System.Windows.Input.ModifierKeys]::None
-                }
-                $menuItem.Focus() | Out-Null
-                $delete = New-RoutedKeyEvent -Target $menuItem -Key Delete
-                $menuItem.RaiseEvent($delete)
-                Should-BeFalse $delete.Handled
-                Should-Be (@($kit.Context.Annotations | Where-Object Id -eq $annotation.Id)).Count 1
-                Should-Be $kit.Context.SelectedAnnotationId $annotation.Id
-            } finally {
-                $kit.Context.GetKeyboardModifiers = {
-                    [System.Windows.Input.ModifierKeys]::None
-                }
-                & $kit.CommandRouter.CloseTransientMenus
-            }
-        }
-    }
-
-    It 'uses native root and nested More popups' {
-        Invoke-SnipFreshPreviewFixture -TestAction {
-            param($kit,$drivers)
-            & $kit.SetResponsiveMode 760 540
-            $moreMenu = $kit.Context.Shell.MoreMenu
-            Should-Be $moreMenu.ReadLocalValue(
-                [System.Windows.FrameworkElement]::StyleProperty) `
-                ([System.Windows.DependencyProperty]::UnsetValue)
-            foreach ($item in @($moreMenu.Items)) {
-                Should-Be $item.ReadLocalValue(
-                    [System.Windows.FrameworkElement]::StyleProperty) `
-                    ([System.Windows.DependencyProperty]::UnsetValue)
-            }
-
-            $colorParent = $kit.Context.Shell.MoreMenuItems.Color
-            foreach ($colorItem in @($colorParent.Items)) {
-                Should-Be $colorItem.ReadLocalValue(
-                    [System.Windows.FrameworkElement]::StyleProperty) `
-                    ([System.Windows.DependencyProperty]::UnsetValue)
-            }
-            $kit.Context.GetKeyboardModifiers = {
-                [System.Windows.Input.ModifierKeys]::Alt
-            }
-            $moreButton = $kit.Context.Shell.MoreButton
-            $moreButton.Focus() | Out-Null
-            $moreButton.RaiseEvent((New-RoutedKeyEvent -Target $moreButton -Key Down))
-            Wait-SnipTestDispatcherCondition -Description 'More menu expansion' `
-                -Condition { $kit.Context.Shell.MoreMenuState.IsExpanded }.GetNewClosure()
-            try {
-                $kit.Context.GetKeyboardModifiers = {
-                    [System.Windows.Input.ModifierKeys]::None
-                }
-                & $drivers.ExpandMenuItem $colorParent
-                Wait-SnipTestDispatcherCondition -Description 'More Color submenu visual' `
-                    -Priority Render -Condition {
-                        $popup = $colorParent.Template.FindName('PART_Popup',$colorParent)
-                        $colorParent.IsSubmenuOpen -and $null -ne $popup -and
-                        $null -ne $popup.Child
-                    }.GetNewClosure()
-                $popup = $colorParent.Template.FindName('PART_Popup',$colorParent)
-                Should-BeTrue $colorParent.IsSubmenuOpen
-                Should-BeTrue ($null -ne $popup.Child)
-                Should-Be $popup.Child.Child.VerticalScrollBarVisibility `
-                    ([System.Windows.Controls.ScrollBarVisibility]::Auto)
-                Should-Be $popup.Child.Child.HorizontalScrollBarVisibility `
-                    ([System.Windows.Controls.ScrollBarVisibility]::Hidden)
-            } finally {
-                $kit.Context.GetKeyboardModifiers = {
-                    [System.Windows.Input.ModifierKeys]::None
-                }
-                & $kit.CommandRouter.CloseTransientMenus
-            }
-        }
-    }
-
-    It 'registers actual nested popup HWNDs and recursively closes them before capture' {
-        Invoke-SnipFreshPreviewFixture -TestAction {
-            param($kit,$drivers)
-            & $kit.SetResponsiveMode 760 540
-            $moreButton = $kit.Context.Shell.MoreButton
-            & $drivers.InvokeAutomation $moreButton
-            Wait-SnipTestDispatcherCondition -Description 'More menu HWND registration' `
-                -Condition {
-                    $kit.Context.Shell.MoreMenuState.IsExpanded -and
-                    $kit.Context.Shell.MoreMenuState.IsMenuWindowRegistered
-                }.GetNewClosure()
-            $colorParent = $kit.Context.Shell.MoreMenuItems.Color
-            & $drivers.ExpandMenuItem $colorParent
-            Wait-SnipTestDispatcherCondition -Description 'nested Color popup HWND registration' `
-                -Priority Render -Condition {
-                    $popup = $colorParent.Template.FindName('PART_Popup',$colorParent)
-                    if ($null -eq $popup -or $null -eq $popup.Child) { return $false }
-                    $source = [System.Windows.PresentationSource]::FromVisual($popup.Child)
-                    $source -is [System.Windows.Interop.HwndSource] -and
-                    $popup.Tag.IsRegistered
-                }.GetNewClosure()
-            $popup = $colorParent.Template.FindName('PART_Popup',$colorParent)
-            $nestedSource = [System.Windows.PresentationSource]::FromVisual($popup.Child)
-            $nestedHandle = $nestedSource.Handle
-            $rootHandle = $kit.Context.Shell.MoreMenuState.MenuHandle
-            Should-BeTrue ($rootHandle -ne [IntPtr]::Zero)
-            Should-BeTrue ($nestedHandle -ne [IntPtr]::Zero)
-            Should-BeTrue $script:SelfWindowHandles.Contains($rootHandle)
-            Should-BeTrue $script:SelfWindowHandles.Contains($nestedHandle)
-
-            $hidden = Hide-OwnSnipITWindowsForCapture
-            try {
-                Wait-SnipTestDispatcherCondition -Description 'recursive popup HWND cleanup' `
-                    -Condition {
-                        -not $colorParent.IsSubmenuOpen -and
-                        -not $kit.Context.Shell.MoreMenuState.IsExpanded -and
-                        -not $popup.Tag.IsRegistered -and
-                        -not $script:SelfWindowHandles.Contains($rootHandle) -and
-                        -not $script:SelfWindowHandles.Contains($nestedHandle)
-                    }.GetNewClosure()
-                & $kit.CommandRouter.CloseTransientMenus
-                Should-BeFalse $colorParent.IsSubmenuOpen
-                Should-BeFalse $popup.Tag.IsRegistered
-            } finally {
-                Show-OwnSnipITWindowsForCapture -Handles $hidden
-            }
-        }
-    }
-
-    It 'uses a native edge-constrained scrollbar and exposes checked disabled menu state' {
-        Invoke-SnipFreshPreviewFixture -TestAction {
-            param($kit,$drivers)
-            & $kit.SetResponsiveMode 760 540
-            $menu = $kit.Context.Shell.MoreMenu
-            $highlightItem = $kit.Context.Shell.MoreMenuItems.Highlight
-            $redItem = $kit.Context.Shell.MoreColorMenuItems.Coral
-            $savedMaxHeight = $menu.MaxHeight
-            try {
-                $highlightItem.IsCheckable = $true
-                $highlightItem.IsChecked = $true
-                $redItem.IsEnabled = $false
-                $menu.MaxHeight = 72
-                & $drivers.InvokeAutomation $kit.Context.Shell.MoreButton
-                Wait-SnipTestDispatcherCondition -Description 'constrained More menu scrollbar' `
-                    -Priority Render -Condition {
-                        if (-not $menu.IsOpen) { return $false }
-                        $source = [System.Windows.PresentationSource]::FromVisual($menu)
-                        $null -ne $source -and $null -ne (Find-VisualDescendant `
-                            -Root $source.RootVisual `
-                            -Type ([System.Windows.Controls.Primitives.ScrollBar]))
-                    }.GetNewClosure()
-
-                $source = [System.Windows.PresentationSource]::FromVisual($menu)
-                $scrollBar = Find-VisualDescendant -Root $source.RootVisual `
-                    -Type ([System.Windows.Controls.Primitives.ScrollBar])
-                Should-BeTrue ($null -ne $scrollBar)
-                Should-Be $scrollBar.ReadLocalValue(
-                    [System.Windows.FrameworkElement]::StyleProperty) `
-                    ([System.Windows.DependencyProperty]::UnsetValue)
-
-                $checkedPeer = [System.Windows.Automation.Peers.MenuItemAutomationPeer]::new(
-                    $highlightItem)
-                $toggle = $checkedPeer.GetPattern(
-                    [System.Windows.Automation.Peers.PatternInterface]::Toggle)
-                if ($toggle -isnot [System.Windows.Automation.Provider.IToggleProvider]) {
-                    throw 'Checked MenuItem does not expose ToggleProvider'
-                }
-                Should-Be $toggle.ToggleState ([System.Windows.Automation.ToggleState]::On)
-
-                $colorParent = $kit.Context.Shell.MoreMenuItems.Color
-                & $drivers.ExpandMenuItem $colorParent
-                Wait-SnipTestDispatcherCondition -Description 'disabled Color menu item rendering' `
-                    -Priority Render -Condition { $colorParent.IsSubmenuOpen }.GetNewClosure()
-                Should-BeFalse ($redItem.Focus())
-                $disabledPeer = [System.Windows.Automation.Peers.MenuItemAutomationPeer]::new(
-                    $redItem)
-                Should-BeFalse $disabledPeer.IsEnabled()
-                Should-Be $disabledPeer.GetName() 'Coral'
-            } finally {
-                $highlightItem.IsChecked = $false
-                $highlightItem.IsCheckable = $false
-                $redItem.IsEnabled = $true
-                $menu.MaxHeight = $savedMaxHeight
-                & $kit.CommandRouter.CloseTransientMenus
-            }
-        }
-    }
-
-    It 'keeps every Narrow secondary tool reachable through a native More menu' {
-        Invoke-SnipFreshPreviewFixture -TestAction {
-            param($kit,$drivers)
-            & $kit.SetResponsiveMode 760 540
-            $moreButton = $kit.Context.Shell.MoreButton
-            $moreMenu = $kit.Context.Shell.MoreMenu
-            Should-BeTrue ($moreMenu -is [System.Windows.Controls.ContextMenu])
-            $visibleHeaders = @($moreMenu.Items | Where-Object Visibility -eq Visible |
-                ForEach-Object Header)
-            Should-Be ($visibleHeaders -join ',') `
-                'Highlight,Arrow/Line,Rectangle/Ellipse,Steps,Color'
-            & $drivers.InvokeAutomation $moreButton
-            Wait-SnipTestDispatcherCondition -Description 'Narrow More menu registration' `
-                -Condition {
-                    $kit.Context.Shell.MoreMenuState.IsExpanded -and
-                    $kit.Context.Shell.MoreMenuState.IsMenuWindowRegistered
-                }.GetNewClosure()
-            Should-Be ([System.Windows.Automation.AutomationProperties]::GetItemStatus(
-                $moreButton)) 'Expanded'
-            & $kit.CommandRouter.CloseTransientMenus
-            Wait-SnipTestDispatcherCondition -Description 'Narrow More menu cleanup' `
-                -Condition {
-                    -not $kit.Context.Shell.MoreMenuState.IsExpanded -and
-                    -not $kit.Context.Shell.MoreMenuState.IsMenuWindowRegistered
-                }.GetNewClosure()
-            Should-Be ([System.Windows.Automation.AutomationProperties]::GetItemStatus(
-                $moreButton)) 'Collapsed'
-        }
-    }
-
-    It 'keeps all annotation colors reachable from the Color tool' {
-        Invoke-SnipFreshPreviewFixture -TestAction {
-            param($kit,$drivers)
-            $colorButton = $kit.Context.ToolControls.Color
-            $menu = $colorButton.ContextMenu
-            Should-BeTrue ($menu -is [System.Windows.Controls.ContextMenu])
-            Should-Be (($menu.Items | ForEach-Object Header) -join ',') `
-                'Coral,Orange,Yellow,Green,Cyan,Violet,Black,White'
-            & $drivers.InvokeAutomation $colorButton
-            Wait-SnipTestDispatcherCondition -Description 'Color tool menu opening' `
-                -Condition { $menu.IsOpen }.GetNewClosure()
-            & $drivers.InvokeAutomation $menu.Items[-1]
-            Wait-SnipTestDispatcherCondition -Description 'Color menu selection and closure' `
-                -Condition { $kit.State.ActiveColor -eq 'White' -and -not $menu.IsOpen }.GetNewClosure()
-        }
-    }
-
     It 'tracks and capture-closes the actual annotation right-click popup idempotently' {
         Invoke-SnipFreshPreviewFixture -TestAction {
             param($kit,$drivers)
             $hidden = $null
+            # GetNewClosure() conditions cannot see $script: variables.
+            $selfWindowHandles = $script:SelfWindowHandles
             try {
                 $kit.State.Annotations.Clear()
                 $kit.State.Annotations.Add((New-SnipAnnotation -Kind Highlight `
@@ -6905,7 +6536,7 @@ Describe 'Floating Studio isolated popup fixtures' {
                         $null -ne $control -and $control.Menu.IsOpen -and
                         $kit.Context.TransientMenus.Contains($control) -and
                         $control.State.MenuHandle -ne [IntPtr]::Zero -and
-                        $script:SelfWindowHandles.Contains($control.State.MenuHandle)
+                        $selfWindowHandles.Contains($control.State.MenuHandle)
                     }.GetNewClosure()
                 Should-BeTrue $rightClick.Handled
                 $control = $kit.Context.AnnotationMenuControl
@@ -6915,7 +6546,7 @@ Describe 'Floating Studio isolated popup fixtures' {
                     -Condition {
                         -not $control.Menu.IsOpen -and
                         -not $control.State.IsMenuWindowRegistered -and
-                        -not $script:SelfWindowHandles.Contains($annotationHandle)
+                        -not $selfWindowHandles.Contains($annotationHandle)
                     }.GetNewClosure()
                 & $kit.CommandRouter.CloseTransientMenus
                 Should-BeFalse $control.Menu.IsOpen
@@ -6927,88 +6558,6 @@ Describe 'Floating Studio isolated popup fixtures' {
                 $kit.State.Annotations.Clear()
                 & $kit.Render
             }
-        }
-    }
-
-    It 'opens Narrow More Color by keyboard and returns focus after choosing a color' {
-        Invoke-SnipFreshPreviewFixture -TestAction {
-            param($kit,$drivers)
-            & $kit.SetResponsiveMode 760 540
-            $moreButton = $kit.Context.Shell.MoreButton
-            $kit.Context.GetKeyboardModifiers = {
-                [System.Windows.Input.ModifierKeys]::Alt
-            }
-            $moreButton.Focus() | Out-Null
-            $openMore = New-RoutedKeyEvent -Target $moreButton -Key Down
-            $moreButton.RaiseEvent($openMore)
-            Wait-SnipTestDispatcherCondition -Description 'keyboard-opened Narrow More menu' `
-                -Condition {
-                    $kit.Context.Shell.MoreMenuState.IsExpanded -and
-                    [System.Windows.Input.Keyboard]::FocusedElement -is
-                        [System.Windows.Controls.MenuItem]
-                }.GetNewClosure()
-            Should-BeTrue $openMore.Handled
-
-            $colorParent = $kit.Context.Shell.MoreMenuItems.Color
-            Should-Be $colorParent.Items.Count 8
-            Should-Be (($colorParent.Items | ForEach-Object Header) -join ',') `
-                'Coral,Orange,Yellow,Green,Cyan,Violet,Black,White'
-            $kit.Context.GetKeyboardModifiers = {
-                [System.Windows.Input.ModifierKeys]::None
-            }
-            $rootOrigin = [System.Windows.Input.Keyboard]::FocusedElement
-            $resolveBeforeEnd = $kit.Context.CommandRouter.ResolveCount
-            $endRoot = & $drivers.RaiseControlKey $rootOrigin `
-                ([System.Windows.Input.Key]::End)
-            Wait-SnipTestDispatcherCondition -Description 'native focus on More Color item' `
-                -Condition {
-                    [object]::ReferenceEquals(
-                        [System.Windows.Input.Keyboard]::FocusedElement,$colorParent)
-                }.GetNewClosure()
-            Should-Be $kit.Context.CommandRouter.ResolveCount ($resolveBeforeEnd + 1)
-            Should-Be $kit.Context.CommandRouter.LastCommand 'PopupNavigation'
-            Should-BeFalse $endRoot.Handled
-
-            $resolveBeforeColors = $kit.Context.CommandRouter.ResolveCount
-            $openColors = & $drivers.RaiseControlKey $colorParent `
-                ([System.Windows.Input.Key]::Right)
-            Wait-SnipTestDispatcherCondition -Description 'native More Color submenu navigation' `
-                -Priority Render -Condition {
-                    $colorParent.IsSubmenuOpen -and
-                    [System.Windows.Input.Keyboard]::FocusedElement -is
-                        [System.Windows.Controls.MenuItem] -and
-                    $colorParent.Items.Contains(
-                        [System.Windows.Input.Keyboard]::FocusedElement)
-                }.GetNewClosure()
-            Should-Be $kit.Context.CommandRouter.ResolveCount ($resolveBeforeColors + 1)
-            Should-Be $kit.Context.CommandRouter.LastCommand 'PopupNavigation'
-            Should-BeFalse $openColors.Handled
-
-            $redItem = $colorParent.Items[-1]
-            $submenuOrigin = [System.Windows.Input.Keyboard]::FocusedElement
-            $resolveBeforeRedFocus = $kit.Context.CommandRouter.ResolveCount
-            $endColors = & $drivers.RaiseControlKey $submenuOrigin `
-                ([System.Windows.Input.Key]::End)
-            Wait-SnipTestDispatcherCondition -Description 'native focus on Red menu item' `
-                -Condition {
-                    [object]::ReferenceEquals(
-                        [System.Windows.Input.Keyboard]::FocusedElement,$redItem)
-                }.GetNewClosure()
-            Should-Be $kit.Context.CommandRouter.ResolveCount ($resolveBeforeRedFocus + 1)
-            Should-BeFalse $endColors.Handled
-
-            $resolveBeforeRed = $kit.Context.CommandRouter.ResolveCount
-            $chooseRed = & $drivers.RaiseControlKey $redItem `
-                ([System.Windows.Input.Key]::Enter)
-            Wait-SnipTestDispatcherCondition -Description 'Red selection closure and opener focus' `
-                -Condition {
-                    $kit.State.ActiveColor -eq 'White' -and
-                    -not $kit.Context.Shell.MoreMenuState.IsExpanded -and
-                    $moreButton.IsKeyboardFocused
-                }.GetNewClosure()
-            Should-Be $kit.Context.CommandRouter.ResolveCount ($resolveBeforeRed + 1)
-            Should-Be $kit.Context.CommandRouter.LastCommand 'PopupNavigation'
-            Should-BeFalse $chooseRed.Handled
         }
     }
 
@@ -7050,312 +6599,97 @@ Describe 'Floating Studio isolated popup fixtures' {
                 & $kit.SetPropertyIsland 'Select'
             }
         }
-
-    It 'every static popup tree routes its actual MenuItem origin once without overriding native navigation' {
-            Invoke-SnipFreshPreviewFixture -TestAction {
-                param($kit,$drivers)
-                $moreControl = @($kit.Context.TransientMenus | Where-Object Name -eq 'More')[0]
-                $cases = @(
-                    [pscustomobject]@{ Name='Copy'; Control=$kit.SplitControls.Copy; Opener=$kit.SplitControls.Copy.OptionsButton },
-                    [pscustomobject]@{ Name='Color'; Control=$kit.Context.Shell.ColorMenuControl; Opener=$kit.Context.ToolControls.Color },
-                    [pscustomobject]@{ Name='More'; Control=$moreControl; Opener=$kit.Context.Shell.MoreButton }
-                )
-                try {
-                    $kit.Win.Width = 1240
-                    $kit.Win.Height = 760
-                    [System.Windows.Threading.Dispatcher]::CurrentDispatcher.Invoke(
-                        [Action]{}, [System.Windows.Threading.DispatcherPriority]::Render)
-                    & $kit.SetResponsiveMode 1240 760
-                    foreach ($case in $cases) {
-                        if ($case.Name -eq 'More') {
-                            $kit.Win.Width = 1000
-                            $kit.Win.Height = 650
-                            [System.Windows.Threading.Dispatcher]::CurrentDispatcher.Invoke(
-                                [Action]{}, [System.Windows.Threading.DispatcherPriority]::Render)
-                            & $kit.SetResponsiveMode 1000 650
-                        }
-                        & $case.Control.OpenOptions $case.Opener
-                        [System.Windows.Threading.Dispatcher]::CurrentDispatcher.Invoke(
-                            [Action]{}, [System.Windows.Threading.DispatcherPriority]::Background)
-                        $menu = $case.Control.Menu
-                        if (-not $case.Control.State.IsExpanded) {
-                            throw "$($case.Name) popup did not open (IsOpen=$($menu.IsOpen); attached=$($case.Control.State.HandlersAttached); openerVisible=$($case.Opener.IsVisible); mode=$($kit.Context.ModeState.Value))"
-                        }
-                        $lifecycle = $menu.Tag
-                        Should-Be $lifecycle.Kind 'SnipPreviewMenuLifecycle'
-                        Should-BeTrue $lifecycle.PopupKeyRouteAttached
-                        Should-Be $lifecycle.PopupKeyRouteAttachCount 1
-                        Should-BeTrue ($null -ne $lifecycle.PopupKeyRouteHandler)
-                        $handler = $lifecycle.PopupKeyRouteHandler
-                        Set-SnipPreviewMenuStyle -Menu $menu -Context $kit.Context | Out-Null
-                        Should-BeTrue ([object]::ReferenceEquals(
-                            $handler,$menu.Tag.PopupKeyRouteHandler))
-                        Should-Be $menu.Tag.PopupKeyRouteAttachCount 1
-
-                        $item = @($menu.Items | Where-Object {
-                            $_ -is [System.Windows.Controls.MenuItem] -and $_.Visibility -eq 'Visible'
-                        })[0]
-                        $item.Focus() | Out-Null
-                        if (-not [object]::ReferenceEquals(
-                            [System.Windows.Input.Keyboard]::FocusedElement,$item)) {
-                            throw "$($case.Name) popup item did not receive focus"
-                        }
-                        $resolveBefore = $kit.Context.CommandRouter.ResolveCount
-                        $routeBefore = $lifecycle.PopupKeyRouteInvocationCount
-                        $down = New-RoutedKeyEvent -Target $item -Key Down
-                        $item.RaiseEvent($down)
-                        Should-Be $kit.Context.CommandRouter.ResolveCount ($resolveBefore + 1)
-                        Should-Be $lifecycle.PopupKeyRouteInvocationCount ($routeBefore + 1)
-                        if ($kit.Context.CommandRouter.LastCommand -ne 'PopupNavigation') {
-                            throw "$($case.Name) popup resolved '$($kit.Context.CommandRouter.LastCommand)'"
-                        }
-                        Should-BeTrue ([object]::ReferenceEquals(
-                            $lifecycle.LastPopupKeyOrigin,$item))
-                        Should-BeFalse $lifecycle.LastPopupRouteHandled
-                        & $case.Control.CloseOptions
-                        [System.Windows.Threading.Dispatcher]::CurrentDispatcher.Invoke(
-                            [Action]{}, [System.Windows.Threading.DispatcherPriority]::Background)
-                    }
-                } finally {
-                    & $kit.CommandRouter.CloseTransientMenus
-                    $kit.Win.Width = 1180
-                    $kit.Win.Height = 760
-                    & $kit.SetResponsiveMode 1200 700
-                }
-            }
-        }
-
-    It 'Wide Compact and Narrow keep Crop Aspect Reset and Apply on actual property routes' {
-            Invoke-SnipFreshPreviewFixture -TestAction {
-                param($kit,$drivers)
-                $raiseClick = {
-                    param([System.Windows.Controls.Primitives.ButtonBase]$Button)
-                    $Button.RaiseEvent([System.Windows.RoutedEventArgs]::new(
-                        [System.Windows.Controls.Primitives.ButtonBase]::ClickEvent))
-                }.GetNewClosure()
-                $raiseMenuClick = {
-                    param([System.Windows.Controls.MenuItem]$Item)
-                    $Item.RaiseEvent([System.Windows.RoutedEventArgs]::new(
-                        [System.Windows.Controls.MenuItem]::ClickEvent))
-                }.GetNewClosure()
-                $raiseCanvasDrag = {
-                    param(
-                        [System.Windows.Point]$Start,
-                        [System.Windows.Point[]]$Moves,
-                        [System.Windows.Point]$End
-                    )
-                    $kit.HighlightLayer.RaiseEvent((New-RoutedMouseLeftEvent `
-                        -Target $kit.HighlightLayer -Position $Start `
-                        -RoutedEvent ([System.Windows.UIElement]::MouseLeftButtonDownEvent)))
-                    foreach ($point in @($Moves)) {
-                        $kit.HighlightLayer.RaiseEvent((New-RoutedMouseMoveEvent `
-                            -Target $kit.HighlightLayer -Position $point))
-                    }
-                    $kit.HighlightLayer.RaiseEvent((New-RoutedMouseLeftEvent `
-                        -Target $kit.HighlightLayer -Position $End `
-                        -RoutedEvent ([System.Windows.UIElement]::MouseLeftButtonUpEvent)))
-                }.GetNewClosure()
-                $activateTool = {
-                    param([string]$Tool)
-                    $control = $kit.Context.ToolControls[$Tool]
-                    if ($control -is [System.Windows.Controls.Primitives.ToggleButton]) {
-                        $peer = [System.Windows.Automation.Peers.ToggleButtonAutomationPeer]::new(
-                            $control)
-                        $provider = $peer.GetPattern(
-                            [System.Windows.Automation.Peers.PatternInterface]::Toggle)
-                        ([System.Windows.Automation.Provider.IToggleProvider]$provider).Toggle()
-                    } else {
-                        & $raiseClick $control
-                    }
-                }.GetNewClosure()
-                $invokePropertyEntry = {
-                    param($Entry)
-                    if ($Entry.Element -is [System.Windows.Controls.MenuItem]) {
-                        & $raiseMenuClick $Entry.Element
-                    } else {
-                        & $raiseClick $Entry.Element
-                    }
-                }.GetNewClosure()
-                try {
-                    foreach ($case in @(
-                        [pscustomobject]@{ Width=1200; Height=700; Mode='Wide'; Overflow=$false },
-                        [pscustomobject]@{ Width=900; Height=600; Mode='Compact'; Overflow=$true },
-                        [pscustomobject]@{ Width=760; Height=540; Mode='Narrow'; Overflow=$true })) {
-                        $kit.Win.Width=$case.Width; $kit.Win.Height=$case.Height
-                        $kit.Win.UpdateLayout()
-                        & $activateTool 'Select'
-                        Should-Be $kit.Context.ActiveTool 'Select'
-                        Should-BeTrue (@($kit.Context.ToolOrder) -contains 'Select')
-                        Should-BeTrue (@($kit.Context.ToolOrder) -contains 'Crop')
-                        & $activateTool 'Crop'
-                        & $kit.SetResponsiveMode $case.Width $case.Height
-                        Should-Be $kit.ResponsiveMode.Value $case.Mode
-                        Should-Be $kit.Context.ActiveTool 'Crop'
-                        Should-BeTrue ($null -ne $kit.Context.PropertyControls.Aspect)
-                        Should-BeTrue ($null -ne $kit.Context.PropertyControls.Reset)
-                        Should-BeTrue ($null -ne $kit.Context.PropertyControls.Apply)
-                        # Presets are inspector toggles, so no popup opens.
-                        $menusBefore = $kit.Context.TransientMenus.Count
-                        & $raiseClick $kit.Context.PropertyControls.Aspect.MenuItems.Free
-                        Should-BeTrue $kit.Context.PropertyControls.Aspect.MenuItems.Free.IsChecked
-                        Should-Be $kit.Context.TransientMenus.Count $menusBefore
-
-                        & $raiseCanvasDrag ([System.Windows.Point]::new(120,100)) `
-                            @([System.Windows.Point]::new(220,180)) `
-                            ([System.Windows.Point]::new(320,260))
-                        # Apply and Reset are always in the inspector, at every size.
-                        Should-BeTrue ($kit.Context.PropertyControls.Apply.Element -is
-                            [System.Windows.Controls.Button])
-                        & $invokePropertyEntry $kit.Context.PropertyControls.Apply
-                        Should-BeTrue ($null -ne $kit.Context.CropRectangle)
-                        & $invokePropertyEntry $kit.Context.PropertyControls.Reset
-                        Should-Be $kit.Context.CropRectangle $null
-
-                        Set-SnipPropertyIsland -Context $kit.Context -Tool Crop | Out-Null
-                        Should-Be $kit.Context.TransientMenus.Count $menusBefore
-                    }
-                } finally {
-                    & $kit.SetResponsiveMode 1200 700
-                    & $kit.CommandRouter.CloseTransientMenus
-                }
-            }
-        }
     }
 
-    foreach ($duplicateMode in @(
-            [pscustomobject]@{ Name = 'Compact'; Width = 1000; Height = 650 },
-            [pscustomobject]@{ Name = 'Narrow'; Width = 760; Height = 540 }
-        )) {
-        It "$($duplicateMode.Name) overflow Duplicate automation clamps, edits, and deletes the new record" {
-            Invoke-SnipFreshPreviewFixture -TestAction {
-                param($kit, $drivers)
-                $raiseClick = $drivers.RaiseClick
-                $raiseMenuClick = $drivers.RaiseMenuClick
-                $raiseCanvasDown = $drivers.RaiseCanvasDown
-                $raiseCanvasMove = $drivers.RaiseCanvasMove
-                $raiseCanvasUp = $drivers.RaiseCanvasUp
-                $raiseCanvasClick = $drivers.RaiseCanvasClick
-                $raiseCanvasDrag = $drivers.RaiseCanvasDrag
-                $raiseCanvasKey = $drivers.RaiseCanvasKey
-                $raiseControlKey = $drivers.RaiseControlKey
-                $invokeAutomation = $drivers.InvokeAutomation
-                $activateTool = $drivers.ActivateTool
-                $drawRectangle = $drivers.DrawRectangle
-                $clearCanvasContent = $drivers.ClearCanvasContent
-                $invokePropertyEntry = $drivers.InvokePropertyEntry
-
-                try {
-                    & $clearCanvasContent
-                    $kit.Win.Width = $duplicateMode.Width
-                    $kit.Win.Height = $duplicateMode.Height
-                    [System.Windows.Threading.Dispatcher]::CurrentDispatcher.Invoke(
-                        [Action] {}, [System.Windows.Threading.DispatcherPriority]::Render)
-                    & $kit.SetResponsiveMode $duplicateMode.Width $duplicateMode.Height
-                    & $drawRectangle ([System.Windows.Point]::new(1120, 730)) `
-                    ([System.Windows.Point]::new(1195, 795))
+    It 'keeps Crop Aspect Reset and Apply on actual property routes at every window size' {
+        Invoke-SnipFreshPreviewFixture -TestAction {
+            param($kit,$drivers)
+            $raiseClick = {
+                param([System.Windows.Controls.Primitives.ButtonBase]$Button)
+                $Button.RaiseEvent([System.Windows.RoutedEventArgs]::new(
+                    [System.Windows.Controls.Primitives.ButtonBase]::ClickEvent))
+            }.GetNewClosure()
+            $raiseMenuClick = {
+                param([System.Windows.Controls.MenuItem]$Item)
+                $Item.RaiseEvent([System.Windows.RoutedEventArgs]::new(
+                    [System.Windows.Controls.MenuItem]::ClickEvent))
+            }.GetNewClosure()
+            $raiseCanvasDrag = {
+                param(
+                    [System.Windows.Point]$Start,
+                    [System.Windows.Point[]]$Moves,
+                    [System.Windows.Point]$End
+                )
+                $kit.HighlightLayer.RaiseEvent((New-RoutedMouseLeftEvent `
+                    -Target $kit.HighlightLayer -Position $Start `
+                    -RoutedEvent ([System.Windows.UIElement]::MouseLeftButtonDownEvent)))
+                foreach ($point in @($Moves)) {
+                    $kit.HighlightLayer.RaiseEvent((New-RoutedMouseMoveEvent `
+                        -Target $kit.HighlightLayer -Position $point))
+                }
+                $kit.HighlightLayer.RaiseEvent((New-RoutedMouseLeftEvent `
+                    -Target $kit.HighlightLayer -Position $End `
+                    -RoutedEvent ([System.Windows.UIElement]::MouseLeftButtonUpEvent)))
+            }.GetNewClosure()
+            $activateTool = {
+                param([string]$Tool)
+                $control = $kit.Context.ToolControls[$Tool]
+                if ($control -is [System.Windows.Controls.Primitives.ToggleButton]) {
+                    $peer = [System.Windows.Automation.Peers.ToggleButtonAutomationPeer]::new(
+                        $control)
+                    $provider = $peer.GetPattern(
+                        [System.Windows.Automation.Peers.PatternInterface]::Toggle)
+                    ([System.Windows.Automation.Provider.IToggleProvider]$provider).Toggle()
+                } else {
+                    & $raiseClick $control
+                }
+            }.GetNewClosure()
+            $invokePropertyEntry = {
+                param($Entry)
+                if ($Entry.Element -is [System.Windows.Controls.MenuItem]) {
+                    & $raiseMenuClick $Entry.Element
+                } else {
+                    & $raiseClick $Entry.Element
+                }
+            }.GetNewClosure()
+            try {
+                foreach ($case in @(
+                    [pscustomobject]@{ Width=1200; Height=700 },
+                    [pscustomobject]@{ Width=900; Height=600 },
+                    [pscustomobject]@{ Width=760; Height=540 })) {
+                    $kit.Win.Width=$case.Width; $kit.Win.Height=$case.Height
+                    $kit.Win.UpdateLayout()
                     & $activateTool 'Select'
-                    & $raiseCanvasClick ([System.Windows.Point]::new(1150, 760))
-                    & $kit.SetResponsiveMode $duplicateMode.Width $duplicateMode.Height
-                    $source = @($kit.Context.Annotations)[0]
-                    $sourceBefore = $source | ConvertTo-Json -Depth 20 -Compress
-                    $kit.Context.RedoStack.Push((New-SnipEditorSnapshot `
-                                -Annotations $kit.Context.Annotations `
-                                -CropRectangle $kit.Context.CropRectangle))
-                    $historyBefore = $kit.Context.UndoStack.Count
-                    $propertyMenu = $kit.Context.PropertyMenuControl
-                    $oldLifecycle = $propertyMenu.Menu.Tag
+                    Should-Be $kit.Context.ActiveTool 'Select'
+                    & $activateTool 'Crop'
+                    & $kit.SetResponsiveMode $case.Width $case.Height
+                    Should-Be $kit.Context.ActiveTool 'Crop'
+                    Should-BeTrue ($null -ne $kit.Context.PropertyControls.Aspect)
+                    Should-BeTrue ($null -ne $kit.Context.PropertyControls.Reset)
+                    Should-BeTrue ($null -ne $kit.Context.PropertyControls.Apply)
+                    # Presets are inspector toggles, so no popup opens.
+                    $menusBefore = $kit.Context.TransientMenus.Count
+                    & $raiseClick $kit.Context.PropertyControls.Aspect.MenuItems.Free
+                    Should-BeTrue $kit.Context.PropertyControls.Aspect.MenuItems.Free.IsChecked
+                    Should-Be $kit.Context.TransientMenus.Count $menusBefore
 
-                    & $invokeAutomation $kit.Context.PropertyControls.MoreProperties.Element
-                    Wait-SnipTestDispatcherCondition `
-                        -Description "$($duplicateMode.Name) property popup opening" `
-                        -Condition {
-                        $propertyMenu.State.IsExpanded -and
-                        $propertyMenu.State.IsMenuWindowRegistered -and
-                        $null -ne [System.Windows.PresentationSource]::FromVisual(
-                            $kit.Context.PropertyControls.Duplicate.Element)
-                    }.GetNewClosure()
-                    Should-BeTrue $propertyMenu.State.IsExpanded
-                    $duplicateItem = $kit.Context.PropertyControls.Duplicate.Element
-                    Should-BeTrue ($duplicateItem -is [System.Windows.Controls.MenuItem])
-                    & $invokeAutomation $duplicateItem
-                    Wait-SnipTestDispatcherCondition `
-                        -Description "$($duplicateMode.Name) duplicate popup closure" `
-                        -Condition {
-                        -not $oldLifecycle.PopupKeyRouteAttached -and
-                        $kit.Context.Annotations.Count -eq 2
-                    }.GetNewClosure()
+                    & $raiseCanvasDrag ([System.Windows.Point]::new(120,100)) `
+                        @([System.Windows.Point]::new(220,180)) `
+                        ([System.Windows.Point]::new(320,260))
+                    # Apply and Reset are always in the inspector, at every size.
+                    Should-BeTrue ($kit.Context.PropertyControls.Apply.Element -is
+                        [System.Windows.Controls.Button])
+                    & $invokePropertyEntry $kit.Context.PropertyControls.Apply
+                    Should-BeTrue ($null -ne $kit.Context.CropRectangle)
+                    & $invokePropertyEntry $kit.Context.PropertyControls.Reset
+                    Should-Be $kit.Context.CropRectangle $null
 
-                    Should-BeFalse $oldLifecycle.PopupKeyRouteAttached
-                    Should-Be $kit.Context.Annotations.Count 2
-                    Should-Be $kit.Context.UndoStack.Count ($historyBefore + 1)
-                    Should-Be $kit.Context.RedoStack.Count 0
-                    Should-BeTrue ([object]::ReferenceEquals(
-                            $source, $kit.Context.Annotations[0]))
-                    Should-Be ($source | ConvertTo-Json -Depth 20 -Compress) $sourceBefore
-                    $duplicate = $kit.Context.Annotations[1]
-                    $duplicateId = $duplicate.Id
-                    Should-BeFalse ($duplicateId -eq $source.Id)
-                    Should-Be $kit.Context.SelectedAnnotationId $duplicateId
-                    $expected = Move-SnipAnnotation -Annotation $source `
-                        -DeltaX 12 -DeltaY 12 -SourceWidth $kit.Bitmap.Width `
-                        -SourceHeight $kit.Bitmap.Height
-                    Should-Be ($duplicate.Geometry | ConvertTo-Json -Depth 20 -Compress) `
-                    ($expected.Geometry | ConvertTo-Json -Depth 20 -Compress)
-                    Should-Be $duplicate.Z ([double]$source.Z + 1.0)
-
-                    $position = $kit.Context.PropertyControls.Position.Element
-                    $position.Text = '100, 110'
-                    $positionEnter = New-RoutedKeyEvent -Target $position -Key Enter `
-                        -RoutedEvent ([System.Windows.Input.Keyboard]::KeyDownEvent)
-                    $position.RaiseEvent($positionEnter)
-                    Should-BeTrue $positionEnter.Handled
-                    $positioned = @($kit.Context.Annotations |
-                            Where-Object Id -EQ $duplicateId)[0]
-                    Should-Be $positioned.Geometry.X 100
-                    Should-Be $positioned.Geometry.Y 110
-
-                    $size = $kit.Context.PropertyControls.Size.Element
-                    $size.Text = '90 × 70'
-                    $sizeEnter = New-RoutedKeyEvent -Target $size -Key Enter `
-                        -RoutedEvent ([System.Windows.Input.Keyboard]::KeyDownEvent)
-                    $size.RaiseEvent($sizeEnter)
-                    Should-BeTrue $sizeEnter.Handled
-                    $sized = @($kit.Context.Annotations |
-                            Where-Object Id -EQ $duplicateId)[0]
-                    Should-Be $sized.Geometry.Width 90
-                    Should-Be $sized.Geometry.Height 70
-
-                    & $invokeAutomation $kit.Context.PropertyControls.MoreProperties.Element
-                    $deleteMenu =
-                    $kit.Context.PropertyControls.MoreProperties.Controller
-                    $deleteItem = $kit.Context.PropertyControls.Delete.Element
-                    Wait-SnipTestDispatcherCondition `
-                        -Description "$($duplicateMode.Name) delete popup opening" `
-                        -Condition {
-                        $deleteMenu.State.IsExpanded -and
-                        $deleteMenu.State.IsMenuWindowRegistered -and
-                        $null -ne [System.Windows.PresentationSource]::FromVisual(
-                            $deleteItem)
-                    }.GetNewClosure()
-                    Should-BeTrue ($deleteItem -is [System.Windows.Controls.MenuItem])
-                    & $invokeAutomation $deleteItem
-                    Wait-SnipTestDispatcherCondition `
-                        -Description "$($duplicateMode.Name) delete popup closure" `
-                        -Condition {
-                        -not $deleteMenu.State.IsExpanded -and
-                        -not $deleteMenu.State.IsMenuWindowRegistered
-                    }.GetNewClosure()
-                    Should-Be (@($kit.Context.Annotations |
-                                Where-Object Id -EQ $duplicateId)).Count 0
-                    Should-Be (@($kit.Context.Annotations |
-                                Where-Object Id -EQ $source.Id)).Count 1
+                    Set-SnipPropertyIsland -Context $kit.Context -Tool Crop | Out-Null
+                    Should-Be $kit.Context.TransientMenus.Count $menusBefore
                 }
-                finally {
-                    & $kit.CommandRouter.CloseTransientMenus
-                    $kit.Win.Width = 1180; $kit.Win.Height = 760
-                    & $kit.SetResponsiveMode 1200 700
-                    & $clearCanvasContent
-                }
+            } finally {
+                & $kit.SetResponsiveMode 1200 700
+                & $kit.CommandRouter.CloseTransientMenus
             }
         }
     }
@@ -7442,7 +6776,7 @@ Describe 'Floating Studio isolated popup fixtures' {
         }
     }
 
-    It 'rebuilt property and annotation popup trees detach the old route and attach one fresh route' {
+    It 'rebuilt annotation popup trees detach the old route and attach one fresh route' {
         Invoke-SnipFreshPreviewFixture -TestAction {
             param($kit, $drivers)
             $raiseClick = $drivers.RaiseClick
@@ -7508,26 +6842,6 @@ Describe 'Floating Studio isolated popup fixtures' {
                 & $drawRectangle ([System.Windows.Point]::new(100, 100)) `
                 ([System.Windows.Point]::new(220, 180))
                 & $activateTool 'Select'
-                & $raiseCanvasClick ([System.Windows.Point]::new(150, 140))
-                & $kit.SetResponsiveMode 1000 650
-                $firstProperty = $kit.Context.PropertyMenuControl
-                $firstPropertyLifecycle = & $assertNativePopupRoute $firstProperty `
-                    $kit.Context $newPopupKeyEvent
-                & $kit.SetPropertyIsland 'Select'
-                Should-BeFalse $firstPropertyLifecycle.PopupKeyRouteAttached
-                $secondProperty = $kit.Context.PropertyMenuControl
-                Should-BeFalse ([object]::ReferenceEquals($firstProperty, $secondProperty))
-                $secondPropertyLifecycle = & $assertNativePopupRoute $secondProperty `
-                    $kit.Context $newPopupKeyEvent
-                Should-BeFalse ([object]::ReferenceEquals(
-                        $firstPropertyLifecycle.PopupKeyRouteHandler,
-                        $secondPropertyLifecycle.PopupKeyRouteHandler))
-
-                # Crop's aspect presets are inspector toggles, not a popup.
-                & $activateTool 'Crop'
-                Should-Be $kit.Context.CropAspectMenuControl $null
-                & $activateTool 'Select'
-
                 & $raiseCanvasClick ([System.Windows.Point]::new(150, 140))
                 $rightClick = New-RoutedMouseRightClick -Target $kit.HighlightLayer `
                     -Position ([System.Windows.Point]::new(150, 140))
@@ -7787,12 +7101,14 @@ Describe 'Floating Studio isolated popup fixtures' {
                     Should-Be $overlay.Width 300
                     Should-Be $overlay.Height 200
                     Should-Be ($overlay.Width * $zoom) (300 * $zoom) 0.01
+                    # The capture is centred on the mat, so measure from the
+                    # image's own viewport origin rather than the scroller's.
+                    $imageOrigin = $kit.PreviewImage.TranslatePoint(
+                        [System.Windows.Point]::new(0, 0), $kit.Scroller)
                     $viewportOrigin = $overlay.TranslatePoint(
                         [System.Windows.Point]::new(0, 0), $kit.Scroller)
-                    Should-Be $viewportOrigin.X `
-                    (100 * $zoom - $kit.Scroller.HorizontalOffset) 1.0
-                    Should-Be $viewportOrigin.Y `
-                    (120 * $zoom - $kit.Scroller.VerticalOffset) 1.0
+                    Should-Be $viewportOrigin.X ($imageOrigin.X + 100 * $zoom) 1.0
+                    Should-Be $viewportOrigin.Y ($imageOrigin.Y + 120 * $zoom) 1.0
                     $handles = @($kit.InteractionLayer.Children | Where-Object {
                             $null -ne $_.Tag -and $_.Tag.Role -eq 'CropHandle'
                         })

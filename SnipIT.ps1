@@ -15883,7 +15883,10 @@ function Show-PreviewWindow {
             Surface        = $previewSurface
             OwnershipState = $previewLifecycle
         }
-        $script:pwTestError = $null
+        # The Loaded handler below is a GetNewClosure() block, where $script:
+        # resolves to the closure's own dynamic module rather than this
+        # script, so a failure is handed back through a shared object.
+        $pwTestFailure = @{ Error = $null }
         # Hide off-screen so the window is effectively headless.
         $win.WindowStartupLocation = 'Manual'
         $win.Left = -5000; $win.Top = -5000
@@ -15897,12 +15900,12 @@ function Show-PreviewWindow {
                 [System.Windows.Threading.DispatcherPriority]::ApplicationIdle,
                 [action]{
                     try { & $TestAction $kit }
-                    catch { $script:pwTestError = $_ }
+                    catch { $pwTestFailure.Error = $_ }
                     finally { try { $win.Close() } catch {} }
                 }) | Out-Null
         }.GetNewClosure())
         $win.ShowDialog() | Out-Null
-        if ($script:pwTestError) { throw $script:pwTestError }
+        if ($pwTestFailure.Error) { throw $pwTestFailure.Error }
         return $previewLifecycle.Result
     }
 
