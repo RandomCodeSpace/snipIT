@@ -23,6 +23,18 @@
 #>
 param([switch]$CoreOnly)
 
+# WPF needs a single-threaded apartment. A launch without -Sta starts the script
+# again with it before doing anything else, since all of it would be thrown away.
+if (-not $CoreOnly -and $IsWindows -and
+    [System.Threading.Thread]::CurrentThread.GetApartmentState() -ne 'STA') {
+    $entryPath = Get-Variable -Name SnipEntryPath -Scope Script -ValueOnly -ErrorAction Ignore
+    if (-not $entryPath) { $entryPath = $PSCommandPath }
+    # Quoted: Start-Process joins the arguments with spaces as they are.
+    Start-Process -FilePath ([Environment]::ProcessPath) -WindowStyle Hidden -ArgumentList @(
+        '-Sta', '-NoProfile', '-WindowStyle', 'Hidden', '-File', "`"$entryPath`"")
+    return
+}
+
 #region Native code (C#) =======================================================
 # Every C# type SnipIT uses, compiled in memory by one Add-Type. Each compile
 # pays a fixed cost on top of its source, and the first one in a process also
@@ -6483,14 +6495,6 @@ $script:SnipBootstrapInitializer = {
     param([ValidateSet('Bootstrap', 'Settings')][string]$Phase)
 
     if ($Phase -eq 'Bootstrap') {
-
-if ([System.Threading.Thread]::CurrentThread.GetApartmentState() -ne 'STA') {
-    $pwsh = (Get-Process -Id $PID).Path
-    Start-Process -FilePath $pwsh `
-        -ArgumentList @('-Sta','-NoProfile','-WindowStyle','Hidden','-File',$script:SnipEntryPath) `
-        -WindowStyle Hidden
-    return
-}
 
 # The native types were compiled at the top of the file, before the DPI request.
 if ($script:SnipNativeLoadResult -eq 'Failed') {
