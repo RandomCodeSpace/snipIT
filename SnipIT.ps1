@@ -7913,8 +7913,13 @@ function Get-SnipMonitorFriendlyNameMap {
     #
     # Results are cached against the set of device paths they were built from, so
     # reopening the tray menu is free but plugging a monitor in rebuilds the map.
+    # -CachedOnly returns an empty map instead of querying WMI when the cache
+    # does not cover these devices.
     [CmdletBinding()]
-    param([Parameter(Mandatory)] [AllowEmptyCollection()] [string[]]$DeviceNames)
+    param(
+        [Parameter(Mandatory)] [AllowEmptyCollection()] [string[]]$DeviceNames,
+        [switch]$CachedOnly
+    )
 
     $devicePaths = [ordered]@{}
     foreach ($deviceName in $DeviceNames) {
@@ -7935,6 +7940,7 @@ function Get-SnipMonitorFriendlyNameMap {
         [string]$script:SnipMonitorNameCache.Key -ceq $cacheKey) {
         return $script:SnipMonitorNameCache.Map
     }
+    if ($CachedOnly) { return @{} }
 
     $edidNames = @{}
     try {
@@ -7970,48 +7976,138 @@ function Get-SnipMonitorFriendlyNameMap {
     $map
 }
 
-function Get-SnipMonitorDescriptors {
-    [CmdletBinding()]
-    param()
+# Monitor enumeration for the display-topology cache, plus the DWM wait the
+# capture path uses. Kept apart from [Native] and compiled on first use (or by
+# Initialize-SnipCaptureWarmup), so it can be cached on its own.
+$script:SnipCaptureNativeSource = @'
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using Microsoft.Win32;
 
-    $screens = @([System.Windows.Forms.Screen]::AllScreens)
+public static class SnipCaptureNative {
+    public sealed class Monitor {
+        public string DeviceName;
+        public int X, Y, Width, Height, WorkX, WorkY, WorkWidth, WorkHeight;
+        public uint DpiX, DpiY;
+        public bool IsPrimary;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct RECT { public int Left, Top, Right, Bottom; }
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct MONITORINFOEX {
+        public int cbSize; public RECT rcMonitor; public RECT rcWork; public uint dwFlags;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string szDevice;
+    }
+    delegate bool MonitorEnumProc(IntPtr monitor, IntPtr hdc, IntPtr clip, IntPtr data);
+    [DllImport("user32.dll")]
+    static extern bool EnumDisplayMonitors(IntPtr hdc, IntPtr clip, MonitorEnumProc proc, IntPtr data);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern bool GetMonitorInfo(IntPtr monitor, ref MONITORINFOEX info);
+    [DllImport("shcore.dll")]
+    static extern int GetDpiForMonitor(IntPtr monitor, int dpiType, out uint dpiX, out uint dpiY);
+
+    // What Screen.AllScreens reports (same calls), without its cache, which is
+    // only invalidated when this thread pumps a WM_DISPLAYCHANGE. DPI is the
+    // effective DPI, 96 when the call fails.
+    public static Monitor[] GetMonitors() {
+        var list = new List<Monitor>(4);
+        MonitorEnumProc proc = (handle, hdc, clip, data) => {
+            var info = new MONITORINFOEX();
+            info.cbSize = Marshal.SizeOf(typeof(MONITORINFOEX));
+            if (!GetMonitorInfo(handle, ref info)) { return true; }
+            uint dpiX, dpiY;
+            try {
+                if (GetDpiForMonitor(handle, 0, out dpiX, out dpiY) != 0) { dpiX = 96; dpiY = 96; }
+            } catch (Exception) { dpiX = 96; dpiY = 96; }
+            list.Add(new Monitor {
+                DeviceName = info.szDevice,
+                X = info.rcMonitor.Left, Y = info.rcMonitor.Top,
+                Width = info.rcMonitor.Right - info.rcMonitor.Left,
+                Height = info.rcMonitor.Bottom - info.rcMonitor.Top,
+                WorkX = info.rcWork.Left, WorkY = info.rcWork.Top,
+                WorkWidth = info.rcWork.Right - info.rcWork.Left,
+                WorkHeight = info.rcWork.Bottom - info.rcWork.Top,
+                DpiX = dpiX, DpiY = dpiY,
+                IsPrimary = (info.dwFlags & 1) != 0
+            });
+            return true;
+        };
+        EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, proc, IntPtr.Zero);
+        GC.KeepAlive(proc);
+        return list.ToArray();
+    }
+
+    // Everything a topology is built from, as one comparable string.
+    public static string GetLayoutKey(Monitor[] monitors) {
+        var key = new StringBuilder(96 * monitors.Length);
+        foreach (var m in monitors) {
+            key.Append(m.DeviceName).Append('|').Append(m.X).Append(',').Append(m.Y).Append(',')
+               .Append(m.Width).Append(',').Append(m.Height).Append('|').Append(m.WorkX).Append(',')
+               .Append(m.WorkY).Append(',').Append(m.WorkWidth).Append(',').Append(m.WorkHeight)
+               .Append('|').Append(m.DpiX).Append(',').Append(m.DpiY).Append('|')
+               .Append(m.IsPrimary ? '1' : '0').Append(';');
+        }
+        return key.ToString();
+    }
+
+    // Bumped on every display or work-area change, so a poller (the widget)
+    // can tell "nothing changed" from one integer read. Handlers are compiled:
+    // SystemEvents may raise them where no PowerShell runspace exists.
+    static long displayGeneration;
+    static int watching;
+    public static long DisplayGeneration { get { return Interlocked.Read(ref displayGeneration); } }
+    public static void WatchDisplayChanges() {
+        if (Interlocked.Exchange(ref watching, 1) == 1) { return; }
+        SystemEvents.DisplaySettingsChanged += (sender, e) => Interlocked.Increment(ref displayGeneration);
+        SystemEvents.UserPreferenceChanged += (sender, e) => Interlocked.Increment(ref displayGeneration);
+    }
+}
+'@
+
+function Initialize-SnipCaptureNative {
+    if ($null -ne ('SnipCaptureNative' -as [type])) { return }
+    Add-Type -TypeDefinition $script:SnipCaptureNativeSource -ReferencedAssemblies @(
+        'System.Runtime', 'System.Collections', 'System.Runtime.InteropServices',
+        'System.Threading', [Microsoft.Win32.SystemEvents].Assembly.Location)
+    [SnipCaptureNative]::WatchDisplayChanges()
+}
+
+function Get-SnipMonitorDescriptors {
+    # One descriptor per monitor, primary first then left to right. -Monitors
+    # reuses an enumeration the caller already holds. -SkipNameLookup never
+    # waits on WMI for friendly names (the capture path): names already
+    # cached are still used.
+    [CmdletBinding()]
+    param(
+        [object[]]$Monitors,
+        [switch]$SkipNameLookup
+    )
+
+    if ($null -eq $Monitors) {
+        Initialize-SnipCaptureNative
+        $Monitors = [SnipCaptureNative]::GetMonitors()
+    }
     $perMonitorAware = [bool]$script:SnipDpiPerMonitorAware
     $friendlyNames = @{}
     try {
-        $friendlyNames = Get-SnipMonitorFriendlyNameMap -DeviceNames (
-            [string[]]@($screens | ForEach-Object { [string]$_.DeviceName }))
+        $friendlyNames = Get-SnipMonitorFriendlyNameMap -CachedOnly:$SkipNameLookup -DeviceNames (
+            [string[]]@($Monitors | ForEach-Object { [string]$_.DeviceName }))
     } catch {}
 
-    $descriptors = foreach ($screen in $screens) {
-        $bounds = $screen.Bounds
-        $workingArea = $screen.WorkingArea
-        $point = [Native+POINT]::new()
-        $point.X = [int]($bounds.Left + [math]::Floor($bounds.Width / 2))
-        $point.Y = [int]($bounds.Top + [math]::Floor($bounds.Height / 2))
-        $monitor = [Native]::MonitorFromPoint(
-            $point, [Native]::MONITOR_DEFAULTTONEAREST)
-        [uint32]$dpiX = 96
-        [uint32]$dpiY = 96
-        if ($monitor -ne [IntPtr]::Zero) {
-            try {
-                if ([Native]::GetDpiForMonitor(
-                        $monitor, [Native]::MDT_EFFECTIVE_DPI,
-                        [ref]$dpiX, [ref]$dpiY) -ne 0) {
-                    $dpiX = 96
-                    $dpiY = 96
-                }
-            } catch {
-                $dpiX = 96
-                $dpiY = 96
-            }
-        }
-        # $bounds came from Screen.AllScreens, which is virtualized unless the
-        # process is per-monitor aware; $dpiX/$dpiY came from GetDpiForMonitor,
-        # which never is. Resolve-SnipMonitorDpi keeps the pair in one space.
-        $resolvedDpi = Resolve-SnipMonitorDpi -RawDpiX ([double]$dpiX) `
-            -RawDpiY ([double]$dpiY) -PerMonitorAware $perMonitorAware
+    $descriptors = foreach ($monitor in $Monitors) {
+        $dpiX = [double]$monitor.DpiX
+        $dpiY = [double]$monitor.DpiY
+        # Monitor bounds are virtualized unless the process is per-monitor
+        # aware; GetDpiForMonitor never is. Resolve-SnipMonitorDpi keeps the
+        # pair in one space.
+        $resolvedDpi = Resolve-SnipMonitorDpi -RawDpiX $dpiX -RawDpiY $dpiY `
+            -PerMonitorAware $perMonitorAware
         if ($resolvedDpi.Normalized -and -not $script:SnipDpiFallbackLogged -and
-            ([double]$dpiX -ne 96 -or [double]$dpiY -ne 96)) {
+            ($dpiX -ne 96 -or $dpiY -ne 96)) {
             $script:SnipDpiFallbackLogged = $true
             Write-SnipDiag -Message (
                 ('Process DPI awareness is {0} (thread {1}; Per-Monitor v2 request ' +
@@ -8020,7 +8116,7 @@ function Get-SnipMonitorDescriptors {
                 $script:SnipProcessDpiAwareness, $script:SnipThreadDpiAwareness,
                 $script:SnipDpiAwarenessGranted, [int]$dpiX, [int]$dpiY)
         }
-        $deviceName = [string]$screen.DeviceName
+        $deviceName = [string]$monitor.DeviceName
         $friendlyName = if ($friendlyNames.ContainsKey($deviceName)) {
             [string]$friendlyNames[$deviceName]
         } else { '' }
@@ -8029,23 +8125,55 @@ function Get-SnipMonitorDescriptors {
             # display by matching on it, and a friendly name is not unique.
             Id = $deviceName
             DisplayName = $friendlyName
-            X = [int]$bounds.X
-            Y = [int]$bounds.Y
-            Width = [int]$bounds.Width
-            Height = [int]$bounds.Height
-            WorkX = [int]$workingArea.X
-            WorkY = [int]$workingArea.Y
-            WorkWidth = [int]$workingArea.Width
-            WorkHeight = [int]$workingArea.Height
+            X = [int]$monitor.X
+            Y = [int]$monitor.Y
+            Width = [int]$monitor.Width
+            Height = [int]$monitor.Height
+            WorkX = [int]$monitor.WorkX
+            WorkY = [int]$monitor.WorkY
+            WorkWidth = [int]$monitor.WorkWidth
+            WorkHeight = [int]$monitor.WorkHeight
             DpiX = [double]$resolvedDpi.DpiX
             DpiY = [double]$resolvedDpi.DpiY
-            IsPrimary = [bool]$screen.Primary
+            IsPrimary = [bool]$monitor.IsPrimary
         }
     }
 
     # Primary first, then left-to-right, so the tray's Display submenu matches
     # the physical arrangement instead of GDI enumeration order.
     Sort-SnipMonitorDescriptors -Descriptors ([object[]]@($descriptors))
+}
+
+$script:SnipDisplayTopologyCache = $null
+
+function Get-SnipDisplayTopology {
+    # The topology captures, the tray's Display menu and the widget read.
+    # Building one is milliseconds of PowerShell, plus a WMI query for monitor
+    # names, so it is built once and reused while the monitors' device names,
+    # bounds, work areas and DPI stay the same. That is checked against a fresh
+    # native enumeration on every call (microseconds), so a display change can
+    # never leave a capture placed on a stale layout.
+    # -SkipNameLookup is for the capture path: it never waits on WMI. A later
+    # call without it rebuilds once to add the names.
+    [CmdletBinding()]
+    param([switch]$SkipNameLookup)
+
+    Initialize-SnipCaptureNative
+    $monitors = [SnipCaptureNative]::GetMonitors()
+    $key = [SnipCaptureNative]::GetLayoutKey($monitors)
+    $cache = $script:SnipDisplayTopologyCache
+    if ($null -ne $cache -and [string]$cache.Key -ceq $key -and
+        ($SkipNameLookup -or $cache.NamesResolved)) {
+        return $cache.Topology
+    }
+    $topology = New-SnipDisplayTopology -MonitorDescriptors @(
+        Get-SnipMonitorDescriptors -Monitors $monitors -SkipNameLookup:$SkipNameLookup)
+    $script:SnipDisplayTopologyCache = [pscustomobject]@{
+        Key = $key
+        Topology = $topology
+        NamesResolved = -not $SkipNameLookup
+    }
+    $topology
 }
 
 function Get-SnipWindowAtPhysicalPoint {
@@ -9565,7 +9693,7 @@ function New-SnipRuntimeCaptureServices {
             Show-SmartOverlay -OnSurfaceReady $onSurfaceReady `
                 -DisplayTopology $displayTopology
         },
-        [scriptblock]$GetMonitorDescriptors = { @(Get-SnipMonitorDescriptors) },
+        [scriptblock]$GetMonitorDescriptors,
         [scriptblock]$GetVirtualBounds = { Get-VirtualScreenBounds },
         [scriptblock]$GetTopology,
         [scriptblock]$ResolveWindow = {
@@ -9634,6 +9762,7 @@ function New-SnipRuntimeCaptureServices {
     $restoreWindowsForCapture = $RestoreWindows
     $captureRectangleForCapture = $CaptureRectangle
     $notifyFailureForCapture = $NotifyFailure
+    $useInjectedDescriptors = $PSBoundParameters.ContainsKey('GetMonitorDescriptors')
     $useCompatibilityVirtualBounds = $PSBoundParameters.ContainsKey('GetVirtualBounds') -and
         -not $PSBoundParameters.ContainsKey('GetMonitorDescriptors') -and
         -not $PSBoundParameters.ContainsKey('GetTopology')
@@ -9656,10 +9785,11 @@ function New-SnipRuntimeCaptureServices {
                     DpiX=96.0; DpiY=96.0; IsPrimary=$true
                 }
             )
-        } else {
-            $descriptorOutput = @(& $getMonitorDescriptorsForCapture)
-            $descriptors = @($descriptorOutput)
+        } elseif ($useInjectedDescriptors) {
+            $descriptors = @(& $getMonitorDescriptorsForCapture)
             $topology = New-SnipDisplayTopology -MonitorDescriptors $descriptors
+        } else {
+            $topology = Get-SnipDisplayTopology -SkipNameLookup
         }
         foreach ($propertyName in 'Descriptors','Layouts','VirtualPhysicalBounds','Fingerprint') {
             if ($null -eq $topology -or $null -eq $topology.PSObject.Properties[$propertyName]) {
@@ -9772,20 +9902,9 @@ function New-SnipRuntimeCaptureServices {
 
     $smartCapture = {
         param($coordinator,$request)
-        $topology = $null
-        for ($attempt = 0; $attempt -lt 2; $attempt++) {
-            $candidate = & $resolveTopology
-            $verification = & $resolveTopology
-            if ([string]$candidate.Fingerprint -ceq [string]$verification.Fingerprint) {
-                $topology = $candidate
-                break
-            }
-        }
-        if ($null -eq $topology) {
-            return (& $newCaptureFailure `
-                'The display configuration changed during capture. Try again.' `
-                'SnipIT.DisplayTopologyChanged')
-        }
+        # One read: Get-SnipDisplayTopology checks the cached layout against
+        # the live monitors on every call.
+        $topology = & $resolveTopology
         $surfaceContext = [pscustomobject]@{
             Coordinator = $coordinator
             Request = $request
@@ -15739,7 +15858,7 @@ function Show-FloatingWidget {
         $topologyProviderProperty.Value -is [scriptblock]) {
         $topologyProviderProperty.Value
     } else {
-        { New-SnipDisplayTopology -MonitorDescriptors @(Get-SnipMonitorDescriptors) }
+        { Get-SnipDisplayTopology }
     }
     $pointerProviderProperty = $Context.PSObject.Properties['GetPointerPhysicalPosition']
     $pointerProvider = if ($null -ne $pointerProviderProperty -and
@@ -16612,7 +16731,7 @@ function New-SnipTrayMenu {
         $topologyProviderProperty.Value -is [scriptblock]) {
         $topologyProviderProperty.Value
     } else {
-        { New-SnipDisplayTopology -MonitorDescriptors @(Get-SnipMonitorDescriptors) }
+        { Get-SnipDisplayTopology }
     }
     $displayChildHandlers = [System.Collections.Generic.List[object]]::new()
     $clearDisplayItems = {
@@ -17098,7 +17217,7 @@ $submitUtilityRequest = {
 }.GetNewClosure()
 
 $getDisplayTopology = {
-    New-SnipDisplayTopology -MonitorDescriptors @(Get-SnipMonitorDescriptors)
+    Get-SnipDisplayTopology
 }.GetNewClosure()
 
 $getPointerPhysicalPosition = {

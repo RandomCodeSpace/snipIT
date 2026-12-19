@@ -2372,6 +2372,85 @@ function New-SnipOverlayTestFixture {
     }
 }
 
+Describe 'Display topology cache' {
+    It 'describes the same monitors as Screen.AllScreens' {
+        $descriptors = @(Get-SnipMonitorDescriptors -SkipNameLookup)
+        $screens = @([System.Windows.Forms.Screen]::AllScreens)
+        Should-Be $descriptors.Count $screens.Count
+        foreach ($screen in $screens) {
+            $match = @($descriptors | Where-Object { $_.Id -ceq $screen.DeviceName })
+            Should-Be $match.Count 1
+            Should-Be "$($match[0].X),$($match[0].Y),$($match[0].Width),$($match[0].Height)" `
+                "$($screen.Bounds.X),$($screen.Bounds.Y),$($screen.Bounds.Width),$($screen.Bounds.Height)"
+            $work = $screen.WorkingArea
+            Should-Be "$($match[0].WorkX),$($match[0].WorkY),$($match[0].WorkWidth),$($match[0].WorkHeight)" `
+                "$($work.X),$($work.Y),$($work.Width),$($work.Height)"
+            Should-Be $match[0].IsPrimary $screen.Primary
+        }
+    }
+
+    It 'reuses one topology until the live layout differs from the cached one' {
+        $script:SnipDisplayTopologyCache = $null
+        $first = Get-SnipDisplayTopology -SkipNameLookup
+        $second = Get-SnipDisplayTopology -SkipNameLookup
+        Should-BeTrue ([object]::ReferenceEquals($first, $second))
+        $fresh = New-SnipDisplayTopology -MonitorDescriptors @(Get-SnipMonitorDescriptors -SkipNameLookup)
+        Should-Be $first.Fingerprint $fresh.Fingerprint
+
+        # A cache recorded under any other layout is never served.
+        $script:SnipDisplayTopologyCache.Key = 'a layout that is gone'
+        $rebuilt = Get-SnipDisplayTopology -SkipNameLookup
+        Should-BeFalse ([object]::ReferenceEquals($first, $rebuilt))
+        Should-Be $rebuilt.Fingerprint $first.Fingerprint
+    }
+
+    It 'adds monitor names on the first call that asks for them, and only then' {
+        $script:SnipDisplayTopologyCache = $null
+        $capture = Get-SnipDisplayTopology -SkipNameLookup
+        Should-BeFalse $script:SnipDisplayTopologyCache.NamesResolved
+        $named = Get-SnipDisplayTopology
+        Should-BeTrue $script:SnipDisplayTopologyCache.NamesResolved
+        Should-BeFalse ([object]::ReferenceEquals($capture, $named))
+        Should-BeTrue ([object]::ReferenceEquals($named, (Get-SnipDisplayTopology)))
+        Should-BeTrue ([object]::ReferenceEquals($named, (Get-SnipDisplayTopology -SkipNameLookup)))
+    }
+
+    It 'never queries WMI for monitor names on the capture path' {
+        $saved = $script:SnipMonitorNameCache
+        $script:SnipDisplayTopologyCache = $null
+        $script:SnipMonitorNameCache = $null
+        try {
+            function global:Get-CimInstance { throw 'WMI must not run on the capture path' }
+            $topology = Get-SnipDisplayTopology -SkipNameLookup
+            Should-BeTrue (@($topology.Descriptors).Count -ge 1)
+            Should-BeTrue ($null -eq $script:SnipMonitorNameCache)
+        } finally {
+            Remove-Item Function:\global:Get-CimInstance -ErrorAction SilentlyContinue
+            $script:SnipMonitorNameCache = $saved
+            $script:SnipDisplayTopologyCache = $null
+        }
+    }
+
+    It 'resolves the Smart capture topology from the cache with one read' {
+        $script:SnipDisplayTopologyCache = $null
+        $cached = Get-SnipDisplayTopology -SkipNameLookup
+        $state = @{ OverlayTopology = $null }
+        $services = New-SnipRuntimeCaptureServices `
+            -SmartOverlay {
+                param($ready,$coordinator,$request,$transactionTopology)
+                $state.OverlayTopology = $transactionTopology
+                $null
+            }.GetNewClosure()
+        $request = New-SnipCaptureRequest -Mode Smart -Source CachedTopology
+        $coordinator = New-SnipCaptureCoordinator -Services $services
+        $coordinator.ActiveRequest = $request
+        $coordinator.Phase = 'CaptureStarting'
+        $result = & $services.SmartCapture $coordinator $request
+        Should-Be $result.Result 'UserCancelled'
+        Should-BeTrue ([object]::ReferenceEquals($state.OverlayTopology, $cached))
+    }
+}
+
 Describe 'Per-monitor Smart overlay set' {
     It 'uses one accepted topology object for Smart overlays and the resulting crop' {
         $descriptors = @(
@@ -2407,47 +2486,11 @@ Describe 'Per-monitor Smart overlay set' {
 
         $result = & $services.SmartCapture $coordinator $request
 
-        Should-Be $state.Reads 2
+        Should-Be $state.Reads 1
         Should-BeTrue ([object]::ReferenceEquals($state.OverlayTopology, $topology))
         Should-Be $state.CaptureBounds.X -100
         Should-Be $state.CaptureBounds.Height 450
         $result.Dispose()
-    }
-
-    It 'retries one Smart topology drift then cancels visibly on a second drift' {
-        $makeTopology = {
-            param($id,$width,$dpi)
-            New-SnipDisplayTopology -RequestId $id -MonitorDescriptors @(
-                [pscustomobject]@{ Id='only'; X=0; Y=0; Width=$width; Height=900; WorkX=0; WorkY=0; WorkWidth=$width; WorkHeight=860; DpiX=$dpi; DpiY=$dpi; IsPrimary=$true }
-            )
-        }
-        $topologies = @(
-            & $makeTopology first-a 1400 96
-            & $makeTopology first-b 1400 144
-            & $makeTopology second-a 1600 144
-            & $makeTopology second-b 1600 192
-        )
-        $state = @{ Reads=0; OverlayCalls=0; Notices=[System.Collections.ArrayList]::new() }
-        $services = New-SnipRuntimeCaptureServices `
-            -GetTopology {
-                $value = $topologies[$state.Reads]
-                $state.Reads++
-                $value
-            }.GetNewClosure() `
-            -SmartOverlay { param($ready,$coordinator,$request,$topology) $state.OverlayCalls++ } `
-            -NotifyFailure { param($message) [void]$state.Notices.Add($message) }.GetNewClosure()
-        $request = New-SnipCaptureRequest -Mode Smart -Source DriftingTopology
-        $coordinator = New-SnipCaptureCoordinator -Services $services
-        $coordinator.ActiveRequest = $request
-        $coordinator.Phase = 'CaptureStarting'
-
-        $result = & $services.SmartCapture $coordinator $request
-
-        Should-Be $result.Result 'Failed'
-        Should-Be $state.Reads 4
-        Should-Be $state.OverlayCalls 0
-        Should-Be $state.Notices.Count 1
-        Should-BeTrue ($state.Notices[0] -match 'display configuration changed')
     }
 
     It 'exposes the required overlay interfaces and test seams' {

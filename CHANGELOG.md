@@ -23,6 +23,7 @@ Each release MUST list any non-trivial security fixes under a dedicated **Securi
 - **Settings, About, tray menu and widget.** Settings shows your capture shortcut as keycaps while you record a new one, and chooses PNG, JPEG or BMP with a three-way switch instead of a drop-down. Settings and About stand on the new dark panels. The tray menu has a line icon on each main item, a right-aligned shortcut column and taller rows that follow your display scaling. The top-edge widget has a cyan Smart capture button next to Full, Window and Settings.
 - Plainer copy on the Smart capture hint and the About window; the shortcut setting is called "Smart capture shortcut" and its "Press a key" hint only shows while recording.
 
+- **Faster capture start.** The display layout is worked out once and reused until a monitor, its resolution, scaling or taskbar changes, instead of being rebuilt twice for every capture; monitor names for the tray's Display menu are never looked up while a capture is starting.
 ### Fixed
 - Smart capture now accepts mouse input on every monitor. The primary overlay was shown as a modal dialog, which made WPF disable the secondary overlays, so a drag could only start on the primary display.
 - Smart capture crops from the frozen snapshot you were looking at instead of grabbing the screen again after the overlay closes, including on monitors left of or above the primary. Closing any overlay, for example with Alt+F4, cancels the capture.
