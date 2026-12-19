@@ -33,74 +33,70 @@ function ShouldBe { param($Actual, $Expected)
 }
 function ShouldBeTrue  { param($Value) if (-not $Value) { throw 'Expected $true' } }
 function ShouldBeFalse { param($Value) if ($Value)      { throw 'Expected $false' } }
+# Runs $Body once per case; a failure names the case (its Name, or its values).
+function Format-TestCase { param($Case)
+    if ($Case -is [hashtable] -and $Case.Name) { return $Case.Name }
+    (@($Case) | ForEach-Object {
+        if ($_ -isnot [hashtable]) { "$_" } else {
+            $table = $_
+            '{' + (@($table.Keys | Sort-Object | ForEach-Object { "$_=$($table[$_])" }) -join ';') + '}'
+        }
+    }) -join ' '
+}
+function ForEachCase { param([object[]]$Cases, [scriptblock]$Body)
+    foreach ($__case in $Cases) {
+        try { & $Body $__case } catch { throw "[$(Format-TestCase $__case)] $($_.Exception.Message)" }
+    }
+}
 
 Describe 'Get-DragRectangle'
-It 'normalizes when current is bottom-right of anchor' {
-    $r = Get-DragRectangle -AnchorX 10 -AnchorY 20 -CurrentX 100 -CurrentY 200
-    ShouldBe $r.X 10; ShouldBe $r.Y 20
-    ShouldBe $r.Width 90; ShouldBe $r.Height 180
-}
-It 'normalizes when current is top-left of anchor' {
-    $r = Get-DragRectangle -AnchorX 100 -AnchorY 200 -CurrentX 10 -CurrentY 20
-    ShouldBe $r.X 10; ShouldBe $r.Y 20
-    ShouldBe $r.Width 90; ShouldBe $r.Height 180
-}
-It 'normalizes when current is top-right of anchor' {
-    $r = Get-DragRectangle -AnchorX 10 -AnchorY 200 -CurrentX 100 -CurrentY 20
-    ShouldBe $r.X 10; ShouldBe $r.Y 20
-    ShouldBe $r.Width 90; ShouldBe $r.Height 180
-}
-It 'returns zero size when anchor equals current' {
-    $r = Get-DragRectangle -AnchorX 50 -AnchorY 50 -CurrentX 50 -CurrentY 50
-    ShouldBe $r.Width 0; ShouldBe $r.Height 0
-}
-It 'handles negative coordinates from a left-side secondary monitor' {
-    $r = Get-DragRectangle -AnchorX -100 -AnchorY 50 -CurrentX -300 -CurrentY 250
-    ShouldBe $r.X -300; ShouldBe $r.Y 50
-    ShouldBe $r.Width 200; ShouldBe $r.Height 200
+It 'normalizes every drag direction, including a negative left-side monitor' {
+    ForEachCase @(
+        # anchor x,y   current x,y   expected x,y,width,height
+        @(10, 20,      100, 200,     '10,20,90,180'),
+        @(100, 200,    10, 20,       '10,20,90,180'),
+        @(10, 200,     100, 20,      '10,20,90,180'),
+        @(50, 50,      50, 50,       '50,50,0,0'),
+        @(-100, 50,    -300, 250,    '-300,50,200,200')
+    ) {
+        param($c)
+        $r = Get-DragRectangle -AnchorX $c[0] -AnchorY $c[1] -CurrentX $c[2] -CurrentY $c[3]
+        ShouldBe "$($r.X),$($r.Y),$($r.Width),$($r.Height)" $c[4]
+    }
 }
 
 Describe 'Test-IsClickVsDrag'
-It 'reports click when both deltas under default threshold' {
-    ShouldBe (Test-IsClickVsDrag -AnchorX 100 -AnchorY 100 -CurrentX 102 -CurrentY 101) 'click'
-}
-It 'reports click on exact anchor' {
-    ShouldBe (Test-IsClickVsDrag -AnchorX 100 -AnchorY 100 -CurrentX 100 -CurrentY 100) 'click'
-}
-It 'reports drag when x exceeds threshold' {
-    ShouldBe (Test-IsClickVsDrag -AnchorX 100 -AnchorY 100 -CurrentX 110 -CurrentY 101) 'drag'
-}
-It 'reports drag when y exceeds threshold' {
-    ShouldBe (Test-IsClickVsDrag -AnchorX 100 -AnchorY 100 -CurrentX 102 -CurrentY 120) 'drag'
-}
-It 'respects custom threshold (10)' {
-    ShouldBe (Test-IsClickVsDrag -AnchorX 0 -AnchorY 0 -CurrentX 5 -CurrentY 5 -Threshold 10) 'click'
-    ShouldBe (Test-IsClickVsDrag -AnchorX 0 -AnchorY 0 -CurrentX 11 -CurrentY 0 -Threshold 10) 'drag'
-}
-It 'reports drag for negative delta exceeding threshold' {
-    ShouldBe (Test-IsClickVsDrag -AnchorX 100 -AnchorY 100 -CurrentX 80 -CurrentY 100) 'drag'
+It 'reports click within the threshold and drag past it on either axis' {
+    ForEachCase @(
+        # anchor x,y  current x,y  threshold  expected
+        @(100, 100,   102, 101,    $null,     'click'),
+        @(100, 100,   100, 100,    $null,     'click'),
+        @(100, 100,   110, 101,    $null,     'drag'),
+        @(100, 100,   102, 120,    $null,     'drag'),
+        @(100, 100,   80, 100,     $null,     'drag'),
+        @(0, 0,       5, 5,        10,        'click'),
+        @(0, 0,       11, 0,       10,        'drag')
+    ) {
+        param($c)
+        $threshold = if ($null -ne $c[4]) { @{ Threshold = $c[4] } } else { @{} }
+        ShouldBe (Test-IsClickVsDrag -AnchorX $c[0] -AnchorY $c[1] `
+            -CurrentX $c[2] -CurrentY $c[3] @threshold) $c[5]
+    }
 }
 
 Describe 'Get-DefaultSnipFilename'
-It 'formats timestamp as snip-yyyyMMdd-HHmmss.png' {
-    $t = [datetime]'2026-04-15T02:46:12'
-    ShouldBe (Get-DefaultSnipFilename -Timestamp $t) 'snip-20260415-024612.png'
-}
-It 'pads single-digit values with zeros' {
-    $t = [datetime]'2026-01-05T03:04:05'
-    ShouldBe (Get-DefaultSnipFilename -Timestamp $t) 'snip-20260105-030405.png'
-}
-It 'uses .jpg for the Jpeg format' {
-    $t = [datetime]'2026-04-15T02:46:12'
-    ShouldBe (Get-DefaultSnipFilename -Timestamp $t -Format 'Jpeg') 'snip-20260415-024612.jpg'
-}
-It 'uses .bmp for the Bmp format' {
-    $t = [datetime]'2026-04-15T02:46:12'
-    ShouldBe (Get-DefaultSnipFilename -Timestamp $t -Format 'Bmp') 'snip-20260415-024612.bmp'
-}
-It 'uses .png for the explicit Png format' {
-    $t = [datetime]'2026-04-15T02:46:12'
-    ShouldBe (Get-DefaultSnipFilename -Timestamp $t -Format 'Png') 'snip-20260415-024612.png'
+It 'formats snip-yyyyMMdd-HHmmss, zero-padded, with the format''s extension' {
+    ForEachCase @(
+        @('2026-04-15T02:46:12', $null,  'snip-20260415-024612.png'),
+        @('2026-01-05T03:04:05', $null,  'snip-20260105-030405.png'),
+        @('2026-04-15T02:46:12', 'Png',  'snip-20260415-024612.png'),
+        @('2026-04-15T02:46:12', 'Jpeg', 'snip-20260415-024612.jpg'),
+        @('2026-04-15T02:46:12', 'Bmp',  'snip-20260415-024612.bmp')
+    ) {
+        param($c)
+        $format = if ($c[1]) { @{ Format = $c[1] } } else { @{} }
+        ShouldBe (Get-DefaultSnipFilename -Timestamp ([datetime]$c[0]) @format) $c[2]
+    }
 }
 It 'rejects a format outside the supported set' {
     $threw = $false
@@ -109,22 +105,27 @@ It 'rejects a format outside the supported set' {
 }
 
 Describe 'Get-ImageFormatNameFromPath'
-It 'returns Png for .png'  { ShouldBe (Get-ImageFormatNameFromPath 'a.png')  'Png' }
-It 'returns Jpeg for .jpg' { ShouldBe (Get-ImageFormatNameFromPath 'a.jpg')  'Jpeg' }
-It 'returns Jpeg for .jpeg'{ ShouldBe (Get-ImageFormatNameFromPath 'a.jpeg') 'Jpeg' }
-It 'is case-insensitive'   { ShouldBe (Get-ImageFormatNameFromPath 'A.JPEG') 'Jpeg' }
-It 'returns Bmp for .bmp'  { ShouldBe (Get-ImageFormatNameFromPath 'a.bmp')  'Bmp' }
-It 'defaults to Png for unknown extensions' { ShouldBe (Get-ImageFormatNameFromPath 'a.gif') 'Png' }
-It 'defaults to Png when no extension'      { ShouldBe (Get-ImageFormatNameFromPath 'a')     'Png' }
-It 'handles full Windows path' { ShouldBe (Get-ImageFormatNameFromPath 'C:/users/x/snip.jpg') 'Jpeg' }
+It 'maps image extensions case-insensitively and defaults to Png' {
+    ForEachCase @(
+        @('a.png', 'Png'), @('a.jpg', 'Jpeg'), @('a.jpeg', 'Jpeg'), @('A.JPEG', 'Jpeg'),
+        @('a.bmp', 'Bmp'), @('x.BMP', 'Bmp'), @('a.gif', 'Png'), @('x.tiff', 'Png'),
+        @('a', 'Png'), @('C:/users/x/snip.jpg', 'Jpeg'), @('.hidden.jpg', 'Jpeg')
+    ) { param($c) ShouldBe (Get-ImageFormatNameFromPath $c[0]) $c[1] }
+}
 
 Describe 'Test-CaptureRectValid'
-It 'accepts a 2x2 rect' { ShouldBeTrue  (Test-CaptureRectValid -Width 2 -Height 2) }
-It 'rejects 1x1'        { ShouldBeFalse (Test-CaptureRectValid -Width 1 -Height 1) }
-It 'rejects 0 width'    { ShouldBeFalse (Test-CaptureRectValid -Width 0 -Height 100) }
-It 'rejects 0 height'   { ShouldBeFalse (Test-CaptureRectValid -Width 100 -Height 0) }
-It 'accepts large rect' { ShouldBeTrue  (Test-CaptureRectValid -Width 3840 -Height 2160) }
-It 'respects custom MinSize' { ShouldBeFalse (Test-CaptureRectValid -Width 5 -Height 5 -MinSize 10) }
+It 'accepts a rect only when both sides reach MinSize' {
+    ForEachCase @(
+        # width height MinSize expected
+        @(2, 2, $null, $true), @(1, 1, $null, $false), @(0, 100, $null, $false),
+        @(100, 0, $null, $false), @(-5, 10, $null, $false), @(3840, 2160, $null, $true),
+        @(5, 5, 10, $false), @(2, 2, 2, $true), @(1, 2, 2, $false)
+    ) {
+        param($c)
+        $min = if ($null -ne $c[2]) { @{ MinSize = $c[2] } } else { @{} }
+        ShouldBe ([bool](Test-CaptureRectValid -Width $c[0] -Height $c[1] @min)) $c[3]
+    }
+}
 
 Describe 'Get-InstallPaths'
 It 'computes AppDir under LocalAppData and shortcut paths' {
@@ -146,153 +147,67 @@ It 'builds the launcher arg string with the script path quoted' {
 }
 
 Describe 'Test-SnipShortcutCurrent'
-$script:DesiredShortcut = [pscustomobject]@{
-    TargetPath   = 'C:\Program Files\PowerShell\7\pwsh.exe'
-    Arguments    = '-NoProfile -WindowStyle Hidden -Sta -File "C:\App\SnipIT.ps1"'
-    IconLocation = 'C:\App\SnipIT.ico,0'
+function New-TestShortcut {
+    param([hashtable]$With = @{}, [string[]]$Without = @(), [switch]$AsHashtable)
+    $fields = @{
+        TargetPath   = 'C:\Program Files\PowerShell\7\pwsh.exe'
+        Arguments    = '-NoProfile -WindowStyle Hidden -Sta -File "C:\App\SnipIT.ps1"'
+        IconLocation = 'C:\App\SnipIT.ico,0'
+    }
+    foreach ($key in $With.Keys) { $fields[$key] = $With[$key] }
+    foreach ($key in $Without) { $fields.Remove($key) }
+    if ($AsHashtable) { $fields } else { [pscustomobject]$fields }
 }
-It 'reports not-current when no shortcut exists yet' {
-    ShouldBeFalse (Test-SnipShortcutCurrent -Existing $null -Desired $script:DesiredShortcut)
-}
-It 'reports current when every managed field already matches' {
-    $existing = [pscustomobject]@{
-        TargetPath   = $script:DesiredShortcut.TargetPath
-        Arguments    = $script:DesiredShortcut.Arguments
-        IconLocation = $script:DesiredShortcut.IconLocation
+It 'reports current only when every managed field and the artwork stamp match' {
+    # The stamp: same target, arguments and .ico path but new artwork inside the
+    # .ico; without it the Desktop keeps Explorer's cached bitmap.
+    $stampA = Get-SnipShortcutDescription -IconStamp ('a' * 64)
+    $stampB = Get-SnipShortcutDescription -IconStamp ('b' * 64)
+    ForEachCase @(
+        @{ Name = 'no shortcut yet'; Existing = $null; Expected = $false }
+        @{ Name = 'every field matches'; Existing = (New-TestShortcut); Expected = $true }
+        @{ Name = 'target executable moved'; Expected = $false
+           Existing = (New-TestShortcut -With @{ TargetPath = 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe' }) }
+        @{ Name = 'script argument points elsewhere'; Expected = $false
+           Existing = (New-TestShortcut -With @{ Arguments = '-NoProfile -WindowStyle Hidden -Sta -File "C:\Old\SnipIT.ps1"' }) }
+        @{ Name = 'icon location drifted'; Expected = $false
+           Existing = (New-TestShortcut -With @{ IconLocation = 'C:\App\Old.ico,0' }) }
+        @{ Name = 'case and surrounding whitespace ignored'; Expected = $true
+           Existing = (New-TestShortcut -With @{ TargetPath = '  c:\program files\powershell\7\PWSH.EXE  '; IconLocation = 'c:\app\snipit.ico,0' }) }
+        @{ Name = 'empty desired field is unmanaged'; Expected = $true
+           Desired = (New-TestShortcut -With @{ IconLocation = '' })
+           Existing = (New-TestShortcut -With @{ IconLocation = ',0' }) }
+        @{ Name = 'existing lacks a managed field'; Expected = $false
+           Existing = (New-TestShortcut -Without IconLocation) }
+        @{ Name = 'hashtable snapshot'; Existing = (New-TestShortcut -AsHashtable); Expected = $true }
+        @{ Name = 'only the artwork stamp drifted'; Expected = $false
+           Desired = (New-TestShortcut -With @{ Description = $stampA })
+           Existing = (New-TestShortcut -With @{ Description = $stampB }) }
+        @{ Name = 'artwork stamp still matches'; Expected = $true
+           Desired = (New-TestShortcut -With @{ Description = $stampA })
+           Existing = (New-TestShortcut -With @{ Description = $stampA }) }
+        @{ Name = 'older shortcut carries no stamp'; Expected = $false
+           Desired = (New-TestShortcut -With @{ Description = $stampA })
+           Existing = (New-TestShortcut -With @{ Description = 'SnipIT - professional snipping tool' }) }
+    ) {
+        param($c)
+        $desired = if ($c.Desired) { $c.Desired } else { New-TestShortcut }
+        ShouldBe ([bool](Test-SnipShortcutCurrent -Existing $c.Existing -Desired $desired)) $c.Expected
     }
-    ShouldBeTrue (Test-SnipShortcutCurrent -Existing $existing -Desired $script:DesiredShortcut)
-}
-It 'reports not-current when the target executable moved' {
-    $existing = [pscustomobject]@{
-        TargetPath   = 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'
-        Arguments    = $script:DesiredShortcut.Arguments
-        IconLocation = $script:DesiredShortcut.IconLocation
-    }
-    ShouldBeFalse (Test-SnipShortcutCurrent -Existing $existing -Desired $script:DesiredShortcut)
-}
-It 'reports not-current when the script argument points elsewhere' {
-    $existing = [pscustomobject]@{
-        TargetPath   = $script:DesiredShortcut.TargetPath
-        Arguments    = '-NoProfile -WindowStyle Hidden -Sta -File "C:\Old\SnipIT.ps1"'
-        IconLocation = $script:DesiredShortcut.IconLocation
-    }
-    ShouldBeFalse (Test-SnipShortcutCurrent -Existing $existing -Desired $script:DesiredShortcut)
-}
-It 'reports not-current when the icon location drifted' {
-    $existing = [pscustomobject]@{
-        TargetPath   = $script:DesiredShortcut.TargetPath
-        Arguments    = $script:DesiredShortcut.Arguments
-        IconLocation = 'C:\App\Old.ico,0'
-    }
-    ShouldBeFalse (Test-SnipShortcutCurrent -Existing $existing -Desired $script:DesiredShortcut)
-}
-It 'ignores case and surrounding whitespace when comparing' {
-    $existing = [pscustomobject]@{
-        TargetPath   = '  c:\program files\powershell\7\PWSH.EXE  '
-        Arguments    = $script:DesiredShortcut.Arguments
-        IconLocation = 'c:\app\snipit.ico,0'
-    }
-    ShouldBeTrue (Test-SnipShortcutCurrent -Existing $existing -Desired $script:DesiredShortcut)
-}
-It 'treats an empty desired field as unmanaged and does not force a rewrite' {
-    $desired = [pscustomobject]@{
-        TargetPath   = $script:DesiredShortcut.TargetPath
-        Arguments    = $script:DesiredShortcut.Arguments
-        IconLocation = ''
-    }
-    $existing = [pscustomobject]@{
-        TargetPath   = $script:DesiredShortcut.TargetPath
-        Arguments    = $script:DesiredShortcut.Arguments
-        IconLocation = ',0'
-    }
-    ShouldBeTrue (Test-SnipShortcutCurrent -Existing $existing -Desired $desired)
-}
-It 'reports not-current when the existing shortcut lacks a managed field' {
-    $existing = [pscustomobject]@{
-        TargetPath = $script:DesiredShortcut.TargetPath
-        Arguments  = $script:DesiredShortcut.Arguments
-    }
-    ShouldBeFalse (Test-SnipShortcutCurrent -Existing $existing -Desired $script:DesiredShortcut)
-}
-It 'accepts a hashtable snapshot as well as a property bag' {
-    $existing = @{
-        TargetPath   = $script:DesiredShortcut.TargetPath
-        Arguments    = $script:DesiredShortcut.Arguments
-        IconLocation = $script:DesiredShortcut.IconLocation
-    }
-    ShouldBeTrue (Test-SnipShortcutCurrent -Existing $existing -Desired $script:DesiredShortcut)
-}
-It 'reports not-current when only the icon artwork stamp drifted' {
-    # Same target, same arguments, same .ico path — only the artwork inside the
-    # .ico changed. Without this the Desktop keeps Explorer's cached bitmap.
-    $desired = [pscustomobject]@{
-        TargetPath   = $script:DesiredShortcut.TargetPath
-        Arguments    = $script:DesiredShortcut.Arguments
-        IconLocation = $script:DesiredShortcut.IconLocation
-        Description  = Get-SnipShortcutDescription -IconStamp ('a' * 64)
-    }
-    $existing = [pscustomobject]@{
-        TargetPath   = $script:DesiredShortcut.TargetPath
-        Arguments    = $script:DesiredShortcut.Arguments
-        IconLocation = $script:DesiredShortcut.IconLocation
-        Description  = Get-SnipShortcutDescription -IconStamp ('b' * 64)
-    }
-    ShouldBeFalse (Test-SnipShortcutCurrent -Existing $existing -Desired $desired)
-}
-It 'reports current when the icon artwork stamp still matches' {
-    $description = Get-SnipShortcutDescription -IconStamp ('a' * 64)
-    $desired = [pscustomobject]@{
-        TargetPath   = $script:DesiredShortcut.TargetPath
-        Arguments    = $script:DesiredShortcut.Arguments
-        IconLocation = $script:DesiredShortcut.IconLocation
-        Description  = $description
-    }
-    $existing = [pscustomobject]@{
-        TargetPath   = $script:DesiredShortcut.TargetPath
-        Arguments    = $script:DesiredShortcut.Arguments
-        IconLocation = $script:DesiredShortcut.IconLocation
-        Description  = $description
-    }
-    ShouldBeTrue (Test-SnipShortcutCurrent -Existing $existing -Desired $desired)
-}
-It 'reports not-current when an older shortcut carries no stamp at all' {
-    $desired = [pscustomobject]@{
-        TargetPath   = $script:DesiredShortcut.TargetPath
-        Arguments    = $script:DesiredShortcut.Arguments
-        IconLocation = $script:DesiredShortcut.IconLocation
-        Description  = Get-SnipShortcutDescription -IconStamp ('a' * 64)
-    }
-    $existing = [pscustomobject]@{
-        TargetPath   = $script:DesiredShortcut.TargetPath
-        Arguments    = $script:DesiredShortcut.Arguments
-        IconLocation = $script:DesiredShortcut.IconLocation
-        Description  = 'SnipIT - professional snipping tool'
-    }
-    ShouldBeFalse (Test-SnipShortcutCurrent -Existing $existing -Desired $desired)
 }
 
 Describe 'Get-SnipShortcutDescription'
-It 'returns the plain description when there is no icon stamp' {
-    ShouldBe (Get-SnipShortcutDescription -IconStamp '') 'SnipIT - professional snipping tool'
-    ShouldBe (Get-SnipShortcutDescription -IconStamp '   ') 'SnipIT - professional snipping tool'
-    ShouldBe (Get-SnipShortcutDescription) 'SnipIT - professional snipping tool'
-}
-It 'folds the icon hash in, lowercased and truncated to 16 characters' {
-    $text = Get-SnipShortcutDescription -IconStamp '037CB62B5A3D6E7F0A4F160498DEFDE78D13D1764CE67E49CDA73239A0CE0161'
-    ShouldBe $text 'SnipIT - professional snipping tool (icon 037cb62b5a3d6e7f)'
-}
-It 'gives different artwork different descriptions' {
-    $a = Get-SnipShortcutDescription -IconStamp ('a' * 64)
-    $b = Get-SnipShortcutDescription -IconStamp ('b' * 64)
-    ShouldBeTrue ($a -ne $b)
-}
-It 'ignores surrounding whitespace on the stamp' {
-    ShouldBe (Get-SnipShortcutDescription -IconStamp "  abcdef0123456789  ") `
-        'SnipIT - professional snipping tool (icon abcdef0123456789)'
-}
-It 'keeps a stamp shorter than the truncation window intact' {
-    ShouldBe (Get-SnipShortcutDescription -IconStamp 'abc123') `
-        'SnipIT - professional snipping tool (icon abc123)'
+It 'folds the icon hash in, trimmed, lowercased and cut to 16 characters' {
+    $plain = 'SnipIT - professional snipping tool'
+    ShouldBe (Get-SnipShortcutDescription) $plain
+    ForEachCase @(
+        @('', $plain), @('   ', $plain),
+        @('037CB62B5A3D6E7F0A4F160498DEFDE78D13D1764CE67E49CDA73239A0CE0161', "$plain (icon 037cb62b5a3d6e7f)"),
+        @('  abcdef0123456789  ', "$plain (icon abcdef0123456789)"),
+        @('abc123', "$plain (icon abc123)")
+    ) { param($c) ShouldBe (Get-SnipShortcutDescription -IconStamp $c[0]) $c[1] }
+    ShouldBeTrue ((Get-SnipShortcutDescription -IconStamp ('a' * 64)) -ne
+        (Get-SnipShortcutDescription -IconStamp ('b' * 64)))
 }
 
 Describe 'Get-SnipShortcutField'
@@ -307,39 +222,19 @@ It 'trims a present value' {
 }
 
 Describe 'Resolve-SaveImagePath'
-It 'keeps a valid PNG path unchanged' {
-    ShouldBe (Resolve-SaveImagePath -Path '/tmp/a.png' -FilterFormat 'Png') '/tmp/a.png'
-}
-It 'keeps a valid JPG path unchanged even when filter is PNG' {
-    # User explicitly typed .jpg — respect their extension.
-    ShouldBe (Resolve-SaveImagePath -Path '/tmp/a.jpg' -FilterFormat 'Png') '/tmp/a.jpg'
-}
-It 'keeps a .jpeg extension (both supported jpeg forms)' {
-    ShouldBe (Resolve-SaveImagePath -Path '/tmp/a.jpeg' -FilterFormat 'Jpeg') '/tmp/a.jpeg'
-}
-It 'forces a non-image extension to match the PNG filter' {
-    $p = Resolve-SaveImagePath -Path '/tmp/a.txt' -FilterFormat 'Png'
-    ShouldBeTrue ($p.EndsWith('a.png'))
-}
-It 'forces a non-image extension to match the JPEG filter' {
-    $p = Resolve-SaveImagePath -Path '/tmp/a.txt' -FilterFormat 'Jpeg'
-    ShouldBeTrue ($p.EndsWith('a.jpg'))
-}
-It 'forces a non-image extension to match the BMP filter' {
-    $p = Resolve-SaveImagePath -Path '/tmp/a.txt' -FilterFormat 'Bmp'
-    ShouldBeTrue ($p.EndsWith('a.bmp'))
-}
-It 'appends the filter extension when path has no extension' {
-    $p = Resolve-SaveImagePath -Path '/tmp/a' -FilterFormat 'Png'
-    ShouldBeTrue ($p.EndsWith('a.png'))
-}
-It 'preserves the directory component when correcting extension' {
-    $p = Resolve-SaveImagePath -Path '/tmp/sub/foo.txt' -FilterFormat 'Bmp'
-    ShouldBeTrue ($p.EndsWith('foo.bmp'))
-    ShouldBeTrue ($p -like '*sub*foo.bmp')
-}
-It 'is case-insensitive for extension recognition' {
-    ShouldBe (Resolve-SaveImagePath -Path '/tmp/a.PNG' -FilterFormat 'Jpeg') '/tmp/a.PNG'
+It 'keeps an image extension the user typed and otherwise applies the filter''s' {
+    ForEachCase @(
+        # path, filter, expected (case-sensitive wildcard)
+        @('/tmp/a.png', 'Png', '/tmp/a.png'), @('/tmp/a.jpg', 'Png', '/tmp/a.jpg'),
+        @('/tmp/a.jpeg', 'Jpeg', '/tmp/a.jpeg'), @('/tmp/a.PNG', 'Jpeg', '/tmp/a.PNG'),
+        @('/tmp/a.txt', 'Png', '*a.png'), @('/tmp/a.txt', 'Jpeg', '*a.jpg'),
+        @('/tmp/a.txt', 'Bmp', '*a.bmp'), @('/tmp/a', 'Png', '*a.png'),
+        @('/tmp/sub/foo.txt', 'Bmp', '*sub*foo.bmp')
+    ) {
+        param($c)
+        $path = Resolve-SaveImagePath -Path $c[0] -FilterFormat $c[1]
+        if ($path -cnotlike $c[2]) { throw "Expected '$($c[2])' but got '$path'" }
+    }
 }
 
 Describe 'Resolve-SaveDialogTarget (no silent overwrite after extension correction)'
@@ -397,51 +292,31 @@ It 'never returns an empty reason' {
 
 Describe 'Get-SnipSaveDialogDefaults'
 $saveDialogStamp = [datetime]'2026-04-15T02:46:12'
-It 'opens in the configured folder with a PNG name and the PNG filter' {
-    $settings = [pscustomobject]@{ SaveFolder = '/tmp/bench'; SaveFormat = 'Png' }
-    $d = Get-SnipSaveDialogDefaults -Settings $settings -Now $saveDialogStamp
-    ShouldBe $d.InitialDirectory '/tmp/bench'
-    ShouldBe $d.FileName 'snip-20260415-024612.png'
-    ShouldBe $d.FilterIndex 1
+It 'names the file and picks the filter from the saved format, PNG when unknown' {
+    ForEachCase @(@('Png', 'png', 1), @('Jpeg', 'jpg', 2), @('Bmp', 'bmp', 3), @('Tiff', 'png', 1)) {
+        param($c)
+        $d = Get-SnipSaveDialogDefaults -Now $saveDialogStamp `
+            -Settings ([pscustomobject]@{ SaveFolder = '/tmp/bench'; SaveFormat = $c[0] })
+        ShouldBe $d.InitialDirectory '/tmp/bench'
+        ShouldBe $d.FileName "snip-20260415-024612.$($c[1])"
+        ShouldBe $d.FilterIndex $c[2]
+    }
 }
-It 'selects the JPEG filter and extension for the Jpeg setting' {
-    $settings = [pscustomobject]@{ SaveFolder = '/tmp/bench'; SaveFormat = 'Jpeg' }
-    $d = Get-SnipSaveDialogDefaults -Settings $settings -Now $saveDialogStamp
-    ShouldBe $d.FileName 'snip-20260415-024612.jpg'
-    ShouldBe $d.FilterIndex 2
-}
-It 'selects the BMP filter and extension for the Bmp setting' {
-    $settings = [pscustomobject]@{ SaveFolder = '/tmp/bench'; SaveFormat = 'Bmp' }
-    $d = Get-SnipSaveDialogDefaults -Settings $settings -Now $saveDialogStamp
-    ShouldBe $d.FileName 'snip-20260415-024612.bmp'
-    ShouldBe $d.FilterIndex 3
-}
-It 'falls back to PNG for an unknown persisted format' {
-    $settings = [pscustomobject]@{ SaveFolder = '/tmp/bench'; SaveFormat = 'Tiff' }
-    $d = Get-SnipSaveDialogDefaults -Settings $settings -Now $saveDialogStamp
-    ShouldBe $d.FileName 'snip-20260415-024612.png'
-    ShouldBe $d.FilterIndex 1
-}
-It 'falls back to the Pictures Snips folder when the save folder is empty' {
-    $settings = [pscustomobject]@{ SaveFolder = '   '; SaveFormat = 'Png' }
-    $d = Get-SnipSaveDialogDefaults -Settings $settings -Now $saveDialogStamp -PicturesDir '/tmp/pics'
-    ShouldBe $d.InitialDirectory (Join-Path '/tmp/pics' 'Snips')
-}
-It 'falls back to the Pictures Snips folder when settings are missing entirely' {
-    $d = Get-SnipSaveDialogDefaults -Settings $null -Now $saveDialogStamp -PicturesDir '/tmp/pics'
-    ShouldBe $d.InitialDirectory (Join-Path '/tmp/pics' 'Snips')
-    ShouldBe $d.FileName 'snip-20260415-024612.png'
-    ShouldBe $d.FilterIndex 1
-}
-It 'tolerates a settings object without the save properties' {
-    $d = Get-SnipSaveDialogDefaults -Settings ([pscustomobject]@{ Version = 1 }) `
-        -Now $saveDialogStamp -PicturesDir '/tmp/pics'
-    ShouldBe $d.InitialDirectory (Join-Path '/tmp/pics' 'Snips')
-    ShouldBe $d.FilterIndex 1
-}
-It 'defaults the folder to Snips when no pictures folder is known' {
-    $d = Get-SnipSaveDialogDefaults -Settings $null -Now $saveDialogStamp -PicturesDir ''
-    ShouldBe $d.InitialDirectory 'Snips'
+It 'falls back to Pictures\Snips when the folder is blank or the settings are missing' {
+    $snips = Join-Path '/tmp/pics' 'Snips'
+    ForEachCase @(
+        @{ Name = 'blank folder'; Pictures = '/tmp/pics'; Folder = $snips
+           Settings = [pscustomobject]@{ SaveFolder = '   '; SaveFormat = 'Png' } }
+        @{ Name = 'no settings'; Settings = $null; Pictures = '/tmp/pics'; Folder = $snips }
+        @{ Name = 'no save properties'; Settings = [pscustomobject]@{ Version = 1 }; Pictures = '/tmp/pics'; Folder = $snips }
+        @{ Name = 'no pictures folder known'; Settings = $null; Pictures = ''; Folder = 'Snips' }
+    ) {
+        param($c)
+        $d = Get-SnipSaveDialogDefaults -Settings $c.Settings -Now $saveDialogStamp -PicturesDir $c.Pictures
+        ShouldBe $d.InitialDirectory $c.Folder
+        ShouldBe $d.FileName 'snip-20260415-024612.png'
+        ShouldBe $d.FilterIndex 1
+    }
 }
 It 'matches the format the resolver would keep for the generated name' {
     $settings = [pscustomobject]@{ SaveFolder = '/tmp/bench'; SaveFormat = 'Jpeg' }
@@ -557,43 +432,23 @@ It 'undo-then-redo round trip: a sequence of copies yields identical content' {
 }
 
 Describe 'Get-ClampedAnnotationRect'
-It 'passes through a rect that is fully inside' {
-    $r = Get-ClampedAnnotationRect -X 10 -Y 20 -Width 100 -Height 50 `
-        -BitmapWidth 1920 -BitmapHeight 1080
-    ShouldBe $r.X 10; ShouldBe $r.Y 20
-    ShouldBe $r.Width 100; ShouldBe $r.Height 50
-}
-It 'clamps negative origin to (0, 0)' {
-    $r = Get-ClampedAnnotationRect -X -5 -Y -10 -Width 100 -Height 80 `
-        -BitmapWidth 1920 -BitmapHeight 1080
-    ShouldBe $r.X 0; ShouldBe $r.Y 0
-}
-It 'clamps origin to the bitmap edge minus one when drawn past the right' {
-    $r = Get-ClampedAnnotationRect -X 2500 -Y 10 -Width 50 -Height 50 `
-        -BitmapWidth 1920 -BitmapHeight 1080
-    ShouldBe $r.X 1919
-}
-It 'shrinks an oversized width so it fits inside the bitmap' {
-    $r = Get-ClampedAnnotationRect -X 100 -Y 100 -Width 5000 -Height 50 `
-        -BitmapWidth 1920 -BitmapHeight 1080
-    ShouldBe $r.Width (1920 - 100)
-}
-It 'shrinks an oversized height so it fits inside the bitmap' {
-    $r = Get-ClampedAnnotationRect -X 100 -Y 100 -Width 50 -Height 5000 `
-        -BitmapWidth 1920 -BitmapHeight 1080
-    ShouldBe $r.Height (1080 - 100)
-}
-It 'guarantees a minimum 1x1 size when the origin is pinned to the far corner' {
-    $r = Get-ClampedAnnotationRect -X 2000 -Y 2000 -Width 10 -Height 10 `
-        -BitmapWidth 1920 -BitmapHeight 1080
-    ShouldBe $r.X 1919; ShouldBe $r.Y 1079
-    ShouldBe $r.Width 1; ShouldBe $r.Height 1
-}
-It 'handles a tiny 1x1 bitmap (degenerate but shouldn''t throw)' {
-    $r = Get-ClampedAnnotationRect -X 0 -Y 0 -Width 10 -Height 10 `
-        -BitmapWidth 1 -BitmapHeight 1
-    ShouldBe $r.X 0; ShouldBe $r.Y 0
-    ShouldBe $r.Width 1; ShouldBe $r.Height 1
+It 'pulls a rect inside the bitmap and keeps it at least 1x1' {
+    ForEachCase @(
+        # x, y, width, height, bitmap width, height, expected x,y,width,height
+        @(10, 20, 100, 50,     1920, 1080, '10,20,100,50'),
+        @(-5, -10, 100, 80,    1920, 1080, '0,0,*,*'),
+        @(2500, 10, 50, 50,    1920, 1080, '1919,*,*,*'),
+        @(100, 100, 5000, 50,  1920, 1080, '*,*,1820,*'),
+        @(100, 100, 50, 5000,  1920, 1080, '*,*,*,980'),
+        @(2000, 2000, 10, 10,  1920, 1080, '1919,1079,1,1'),
+        @(0, 0, 10, 10,        1, 1,       '0,0,1,1')
+    ) {
+        param($c)
+        $r = Get-ClampedAnnotationRect -X $c[0] -Y $c[1] -Width $c[2] -Height $c[3] `
+            -BitmapWidth $c[4] -BitmapHeight $c[5]
+        $actual = "$($r.X),$($r.Y),$($r.Width),$($r.Height)"
+        if ($actual -notlike $c[6]) { throw "Expected '$($c[6])' but got '$actual'" }
+    }
 }
 
 Describe 'Get-TrimmedRecent'
@@ -623,22 +478,6 @@ It 'handles empty array' {
 It 'exactly-at-cap returns the whole set' {
     $r = Get-TrimmedRecent -Items (1..100) -MaxDepth 100
     ShouldBe $r.Count 100
-}
-
-Describe 'Get-ImageFormatNameFromPath extra'
-It 'recognises uppercase .BMP' { ShouldBe (Get-ImageFormatNameFromPath 'x.BMP') 'Bmp' }
-It 'defaults .tiff to Png (unsupported)' { ShouldBe (Get-ImageFormatNameFromPath 'x.tiff') 'Png' }
-It 'handles dot-prefixed hidden filenames' { ShouldBe (Get-ImageFormatNameFromPath '.hidden.jpg') 'Jpeg' }
-
-Describe 'Test-CaptureRectValid edge'
-It 'accepts the exact MinSize boundary' {
-    ShouldBeTrue (Test-CaptureRectValid -Width 2 -Height 2 -MinSize 2)
-}
-It 'rejects width just below MinSize' {
-    ShouldBeFalse (Test-CaptureRectValid -Width 1 -Height 2 -MinSize 2)
-}
-It 'rejects negative dimensions' {
-    ShouldBeFalse (Test-CaptureRectValid -Width -5 -Height 10)
 }
 
 # Was 'Get-CropBounds DPI scenarios', which named a function that took no DPI
@@ -678,106 +517,58 @@ It 'maps a point on a monitor mounted above a negative-origin primary' {
 }
 
 Describe 'Test-IsSelfWindowHandle (capture-exclusion regression)'
-It 'returns false for [IntPtr]::Zero regardless of self set' {
-    ShouldBeFalse (Test-IsSelfWindowHandle -Hwnd ([IntPtr]::Zero) -SelfWindowHandles @([IntPtr]::new(5)))
-}
-It 'returns false for an untyped numeric zero regardless of self set' {
-    ShouldBeFalse (Test-IsSelfWindowHandle -Hwnd 0 -SelfWindowHandles @(5))
-}
-It 'ignores an untyped numeric zero entry in the self set' {
-    ShouldBeTrue (Test-IsSelfWindowHandle -Hwnd 7 -SelfWindowHandles @(0, 7))
-    ShouldBeFalse (Test-IsSelfWindowHandle -Hwnd 0 -SelfWindowHandles @(0))
-}
-It 'returns false for null hwnd' {
-    ShouldBeFalse (Test-IsSelfWindowHandle -Hwnd $null -SelfWindowHandles @([IntPtr]::new(5)))
-}
-It 'returns false when self set is null' {
-    ShouldBeFalse (Test-IsSelfWindowHandle -Hwnd ([IntPtr]::new(42)) -SelfWindowHandles $null)
-}
-It 'returns false when self set is empty' {
-    ShouldBeFalse (Test-IsSelfWindowHandle -Hwnd ([IntPtr]::new(42)) -SelfWindowHandles @())
-}
-It 'returns true when the hwnd matches a single self entry' {
-    ShouldBeTrue  (Test-IsSelfWindowHandle -Hwnd ([IntPtr]::new(42)) -SelfWindowHandles @([IntPtr]::new(42)))
-}
-It 'returns true when the hwnd matches one of several self entries' {
-    $selves = @([IntPtr]::new(1), [IntPtr]::new(2), [IntPtr]::new(3))
-    ShouldBeTrue  (Test-IsSelfWindowHandle -Hwnd ([IntPtr]::new(2)) -SelfWindowHandles $selves)
-}
-It 'returns false when no self entry matches' {
-    $selves = @([IntPtr]::new(1), [IntPtr]::new(2), [IntPtr]::new(3))
-    ShouldBeFalse (Test-IsSelfWindowHandle -Hwnd ([IntPtr]::new(99)) -SelfWindowHandles $selves)
-}
-It 'ignores null / zero entries in the self set' {
-    $selves = @($null, [IntPtr]::Zero, [IntPtr]::new(7))
-    ShouldBeTrue  (Test-IsSelfWindowHandle -Hwnd ([IntPtr]::new(7)) -SelfWindowHandles $selves)
-    ShouldBeFalse (Test-IsSelfWindowHandle -Hwnd ([IntPtr]::Zero) -SelfWindowHandles $selves)
+It 'matches only a non-zero handle that is in the self set' {
+    $several = @([IntPtr]::new(1), [IntPtr]::new(2), [IntPtr]::new(3))
+    $withBlanks = @($null, [IntPtr]::Zero, [IntPtr]::new(7))
+    ForEachCase @(
+        @{ Name = 'IntPtr zero'; Hwnd = [IntPtr]::Zero; Self = @([IntPtr]::new(5)); Expected = $false }
+        @{ Name = 'untyped zero'; Hwnd = 0; Self = @(5); Expected = $false }
+        @{ Name = 'untyped zero entry is ignored'; Hwnd = 7; Self = @(0, 7); Expected = $true }
+        @{ Name = 'untyped zero against a zero entry'; Hwnd = 0; Self = @(0); Expected = $false }
+        @{ Name = 'null handle'; Hwnd = $null; Self = @([IntPtr]::new(5)); Expected = $false }
+        @{ Name = 'null self set'; Hwnd = [IntPtr]::new(42); Self = $null; Expected = $false }
+        @{ Name = 'empty self set'; Hwnd = [IntPtr]::new(42); Self = @(); Expected = $false }
+        @{ Name = 'single matching entry'; Hwnd = [IntPtr]::new(42); Self = @([IntPtr]::new(42)); Expected = $true }
+        @{ Name = 'one of several'; Hwnd = [IntPtr]::new(2); Self = $several; Expected = $true }
+        @{ Name = 'none of several'; Hwnd = [IntPtr]::new(99); Self = $several; Expected = $false }
+        @{ Name = 'null and zero entries are ignored'; Hwnd = [IntPtr]::new(7); Self = $withBlanks; Expected = $true }
+        @{ Name = 'zero against null and zero entries'; Hwnd = [IntPtr]::Zero; Self = $withBlanks; Expected = $false }
+    ) {
+        param($c)
+        ShouldBe ([bool](Test-IsSelfWindowHandle -Hwnd $c.Hwnd -SelfWindowHandles $c.Self)) $c.Expected
+    }
 }
 
 Describe 'Resolve-WindowCaptureTarget (capture-exclusion regression)'
-It 'returns null when no foreground window (zero hwnd)' {
-    $r = Resolve-WindowCaptureTarget -ForegroundHwnd ([IntPtr]::Zero) -SelfWindowHandles @([IntPtr]::new(5))
-    ShouldBeTrue ($null -eq $r)
-}
-It 'returns null when an untyped numeric zero is the foreground hwnd' {
-    $r = Resolve-WindowCaptureTarget -ForegroundHwnd 0 -SelfWindowHandles @(5)
-    ShouldBeTrue ($null -eq $r)
-}
-It 'returns null when foreground is a SnipIT window' {
-    $self = [IntPtr]::new(111)
-    $r = Resolve-WindowCaptureTarget -ForegroundHwnd $self -SelfWindowHandles @($self)
-    ShouldBeTrue ($null -eq $r)
-}
-It 'returns null when foreground matches any entry in the self set' {
-    $selves = @([IntPtr]::new(10), [IntPtr]::new(20), [IntPtr]::new(30))
-    $r = Resolve-WindowCaptureTarget -ForegroundHwnd ([IntPtr]::new(20)) -SelfWindowHandles $selves
-    ShouldBeTrue ($null -eq $r)
-}
-It 'returns the hwnd when foreground is a non-SnipIT window' {
-    $target = [IntPtr]::new(777)
-    $r = Resolve-WindowCaptureTarget -ForegroundHwnd $target -SelfWindowHandles @([IntPtr]::new(111))
-    ShouldBe $r $target
-}
-It 'returns the hwnd when self set is empty' {
-    $target = [IntPtr]::new(777)
-    $r = Resolve-WindowCaptureTarget -ForegroundHwnd $target -SelfWindowHandles @()
-    ShouldBe $r $target
-}
-It 'returns the hwnd when self set is null (nothing registered yet)' {
-    $target = [IntPtr]::new(777)
-    $r = Resolve-WindowCaptureTarget -ForegroundHwnd $target -SelfWindowHandles $null
-    ShouldBe $r $target
-}
-It 'falls back to the last external window when the foreground is SnipIT' {
-    # Widget "Window" / tray "Active window": the click made SnipIT foreground.
-    $self = [IntPtr]::new(111)
-    $last = [IntPtr]::new(4242)
-    $r = Resolve-WindowCaptureTarget -ForegroundHwnd $self -SelfWindowHandles @($self) -FallbackHwnd $last
-    ShouldBe $r $last
-}
-It 'falls back when the foreground is an unregistered window of the SnipIT process' {
-    $notifyIconWindow = [IntPtr]::new(222)
-    $last = [IntPtr]::new(4242)
-    $r = Resolve-WindowCaptureTarget -ForegroundHwnd $notifyIconWindow -SelfWindowHandles @() `
-        -FallbackHwnd $last -ForegroundIsSelf
-    ShouldBe $r $last
-}
-It 'falls back when there is no foreground window at all' {
-    $last = [IntPtr]::new(4242)
-    ShouldBe (Resolve-WindowCaptureTarget -ForegroundHwnd ([IntPtr]::Zero) -FallbackHwnd $last) $last
-}
-It 'prefers a real external foreground over the fallback' {
-    $target = [IntPtr]::new(777)
-    $r = Resolve-WindowCaptureTarget -ForegroundHwnd $target -SelfWindowHandles @([IntPtr]::new(111)) `
-        -FallbackHwnd ([IntPtr]::new(4242))
-    ShouldBe $r $target
-}
-It 'never falls back to a SnipIT window or a zero handle' {
-    $self = [IntPtr]::new(111)
-    ShouldBeTrue ($null -eq (Resolve-WindowCaptureTarget -ForegroundHwnd $self `
-        -SelfWindowHandles @($self) -FallbackHwnd $self))
-    ShouldBeTrue ($null -eq (Resolve-WindowCaptureTarget -ForegroundHwnd $self `
-        -SelfWindowHandles @($self) -FallbackHwnd ([IntPtr]::Zero)))
+It 'captures an external foreground and never a SnipIT window or a zero handle' {
+    # The fallback is the last external window: the widget "Window" / tray
+    # "Active window" click itself made SnipIT the foreground.
+    $self = [IntPtr]::new(111); $target = [IntPtr]::new(777); $last = [IntPtr]::new(4242)
+    ForEachCase @(
+        @{ Name = 'zero foreground'; Foreground = [IntPtr]::Zero; Self = @([IntPtr]::new(5)); Expected = $null }
+        @{ Name = 'untyped zero foreground'; Foreground = 0; Self = @(5); Expected = $null }
+        @{ Name = 'SnipIT foreground'; Foreground = $self; Self = @($self); Expected = $null }
+        @{ Name = 'foreground in a larger self set'; Foreground = [IntPtr]::new(20)
+           Self = @([IntPtr]::new(10), [IntPtr]::new(20), [IntPtr]::new(30)); Expected = $null }
+        @{ Name = 'external foreground'; Foreground = $target; Self = @($self); Expected = $target }
+        @{ Name = 'empty self set'; Foreground = $target; Self = @(); Expected = $target }
+        @{ Name = 'nothing registered yet'; Foreground = $target; Self = $null; Expected = $target }
+        @{ Name = 'falls back from SnipIT'; Foreground = $self; Self = @($self); Fallback = $last; Expected = $last }
+        @{ Name = 'falls back from an unregistered SnipIT window'; Foreground = [IntPtr]::new(222); Self = @()
+           Fallback = $last; ForegroundIsSelf = $true; Expected = $last }
+        @{ Name = 'falls back from no foreground'; Foreground = [IntPtr]::Zero; Fallback = $last; Expected = $last }
+        @{ Name = 'external foreground beats the fallback'; Foreground = $target; Self = @($self); Fallback = $last; Expected = $target }
+        @{ Name = 'never falls back to SnipIT'; Foreground = $self; Self = @($self); Fallback = $self; Expected = $null }
+        @{ Name = 'never falls back to zero'; Foreground = $self; Self = @($self); Fallback = [IntPtr]::Zero; Expected = $null }
+    ) {
+        param($c)
+        $arguments = @{ ForegroundHwnd = $c.Foreground }
+        if ($c.ContainsKey('Self')) { $arguments.SelfWindowHandles = $c.Self }
+        if ($c.ContainsKey('Fallback')) { $arguments.FallbackHwnd = $c.Fallback }
+        if ($c.ForegroundIsSelf) { $arguments.ForegroundIsSelf = $true }
+        $r = Resolve-WindowCaptureTarget @arguments
+        if ($null -eq $c.Expected) { ShouldBeTrue ($null -eq $r) } else { ShouldBe $r $c.Expected }
+    }
 }
 
 function ShouldThrowType {
@@ -1316,31 +1107,21 @@ It 'reports instead of throwing when nothing can be opened' {
 }
 
 Describe 'Test-SnipSettingsUnchanged (startup write-skip decision)'
-It 'reports unchanged for byte-identical content' {
-    $json = '{"Version":1,"SaveFormat":"Png"}'
-    ShouldBeTrue (Test-SnipSettingsUnchanged -Existing $json -Candidate $json)
-}
-It 'ignores the trailing terminator Set-Content appends' {
-    $candidate = "{`r`n  `"Version`": 1`r`n}"
-    ShouldBeTrue (Test-SnipSettingsUnchanged -Existing ($candidate + "`r`n") -Candidate $candidate)
-    ShouldBeTrue (Test-SnipSettingsUnchanged -Existing ($candidate + "`n") -Candidate $candidate)
-}
-It 'reports changed when any value differs' {
-    ShouldBeFalse (Test-SnipSettingsUnchanged `
-        -Existing '{"SaveFormat":"Png"}' -Candidate '{"SaveFormat":"Bmp"}')
-}
-It 'is ordinal, so casing counts as a change' {
-    ShouldBeFalse (Test-SnipSettingsUnchanged `
-        -Existing '{"SaveFormat":"Png"}' -Candidate '{"saveformat":"Png"}')
-}
-It 'treats a missing file as changed so the first write always lands' {
-    ShouldBeFalse (Test-SnipSettingsUnchanged -Existing $null -Candidate '{"Version":1}')
-}
-It 'treats an empty file as changed' {
-    ShouldBeFalse (Test-SnipSettingsUnchanged -Existing '' -Candidate '{"Version":1}')
-}
-It 'does not claim equality when there is nothing to compare against' {
-    ShouldBeFalse (Test-SnipSettingsUnchanged -Existing '{"Version":1}' -Candidate $null)
+It 'skips the write only for ordinally equal content, terminator aside' {
+    $crlf = "{`r`n  `"Version`": 1`r`n}"
+    ForEachCase @(
+        @{ Name = 'byte-identical'; Existing = '{"Version":1,"SaveFormat":"Png"}'; Candidate = '{"Version":1,"SaveFormat":"Png"}'; Expected = $true }
+        @{ Name = 'CRLF terminator Set-Content appends'; Existing = "$crlf`r`n"; Candidate = $crlf; Expected = $true }
+        @{ Name = 'LF terminator'; Existing = "$crlf`n"; Candidate = $crlf; Expected = $true }
+        @{ Name = 'a value differs'; Existing = '{"SaveFormat":"Png"}'; Candidate = '{"SaveFormat":"Bmp"}'; Expected = $false }
+        @{ Name = 'casing differs'; Existing = '{"SaveFormat":"Png"}'; Candidate = '{"saveformat":"Png"}'; Expected = $false }
+        @{ Name = 'missing file, so the first write lands'; Existing = $null; Candidate = '{"Version":1}'; Expected = $false }
+        @{ Name = 'empty file'; Existing = ''; Candidate = '{"Version":1}'; Expected = $false }
+        @{ Name = 'nothing to compare against'; Existing = '{"Version":1}'; Candidate = $null; Expected = $false }
+    ) {
+        param($c)
+        ShouldBe ([bool](Test-SnipSettingsUnchanged -Existing $c.Existing -Candidate $c.Candidate)) $c.Expected
+    }
 }
 
 Describe 'Smart capture hotkey contract'
@@ -1498,123 +1279,100 @@ It 'returns only rectangle properties and never mutates the crop it was given' {
 }
 
 Describe 'Preview key routing contract'
-$baseEditorState = @{
-    PopupOpen = $false; EditingText = $false; EditingProperty = $false
-    Draft = $null; SelectionId = $null; ActiveTool = 'Select'
-}
-It 'gives Ctrl+Shift+C ownership before focused controls' {
-    $state = $baseEditorState.Clone()
-    $state.EditingText = $true
-    ShouldBe (Resolve-PreviewKeyCommand -FocusedRole TextEditor -EditorState $state -Key C -Modifiers @('cTrL', 'sHiFt')) 'CopyKeepOpen'
-}
-It 'routes Alt+F4 and Alt+Space before focused controls' {
-    $state = $baseEditorState.Clone()
-    $state.PopupOpen = $true
-    ShouldBe (Resolve-PreviewKeyCommand -FocusedRole Popup -EditorState $state -Key F4 -Modifiers Alt) 'ClosePreview'
-    $state.PopupOpen = $false
-    $state.EditingText = $true
-    ShouldBe (Resolve-PreviewKeyCommand -FocusedRole TextEditor -EditorState $state -Key Space -Modifiers Alt) 'ShowSystemMenu'
-}
-It 'gives open popups navigation and one-level Escape ownership' {
-    $state = $baseEditorState.Clone()
-    $state.PopupOpen = $true
-    ShouldBe (Resolve-PreviewKeyCommand -FocusedRole Canvas -EditorState $state -Key Escape -Modifiers @()) 'ClosePopup'
-    foreach ($keyName in 'Up', 'Down', 'Home', 'End', 'Enter') {
-        ShouldBe (Resolve-PreviewKeyCommand -FocusedRole Canvas -EditorState $state -Key $keyName -Modifiers @()) 'PopupNavigation'
+function Resolve-TestKey {
+    param([string]$Role, [string]$Key, [string]$Modifiers, [hashtable]$State)
+    $editor = @{
+        PopupOpen = $false; EditingText = $false; EditingProperty = $false
+        Draft = $null; SelectionId = $null; ActiveTool = 'Select'
     }
-    ShouldBeTrue ($null -eq (Resolve-PreviewKeyCommand -FocusedRole Canvas -EditorState $state -Key A -Modifiers @()))
+    foreach ($name in $State.Keys) { $editor[$name] = $State[$name] }
+    $mods = [string[]]@(if ($Modifiers) { $Modifiers -split ',' })
+    Resolve-PreviewKeyCommand -FocusedRole $Role -EditorState $editor -Key $Key -Modifiers $mods
 }
-It 'treats Popup focus as an open popup' {
-    ShouldBe (Resolve-PreviewKeyCommand -FocusedRole Popup -EditorState $baseEditorState -Key Escape -Modifiers @()) 'ClosePopup'
-}
-It 'gives text editors ownership before image commands' {
-    $state = $baseEditorState.Clone()
-    $state.EditingText = $true
-    $state.ActiveTool = 'Text'
-    ShouldBe (Resolve-PreviewKeyCommand -FocusedRole TextEditor -EditorState $state -Key C -Modifiers Ctrl) 'TextCopy'
-    ShouldBe (Resolve-PreviewKeyCommand -FocusedRole TextEditor -EditorState $state -Key Enter -Modifiers Ctrl) 'CommitText'
-    ShouldBe (Resolve-PreviewKeyCommand -FocusedRole TextEditor -EditorState $state -Key Escape -Modifiers @()) 'CancelTextEdit'
-    ShouldBe (Resolve-PreviewKeyCommand -FocusedRole TextEditor -EditorState $state -Key A -Modifiers @()) 'TextInput'
-}
-It 'uses EditingText state even when focus role is not TextEditor' {
-    $state = $baseEditorState.Clone()
-    $state.EditingText = $true
-    ShouldBe (Resolve-PreviewKeyCommand -FocusedRole Canvas -EditorState $state -Key A -Modifiers @()) 'TextInput'
-}
-It 'gives editable properties ownership before image commands' {
-    $state = $baseEditorState.Clone()
-    $state.EditingProperty = $true
-    ShouldBe (Resolve-PreviewKeyCommand -FocusedRole PropertyEditor -EditorState $state -Key Escape -Modifiers @()) 'CancelPropertyEdit'
-    ShouldBe (Resolve-PreviewKeyCommand -FocusedRole PropertyEditor -EditorState $state -Key C -Modifiers Ctrl) 'PropertyInput'
-}
-It 'preserves focused button activation' {
-    ShouldBe (Resolve-PreviewKeyCommand -FocusedRole Button -EditorState $baseEditorState -Key Space -Modifiers @()) 'ActivateFocusedButton'
-    ShouldBe (Resolve-PreviewKeyCommand -FocusedRole Button -EditorState $baseEditorState -Key Enter -Modifiers @()) 'ActivateFocusedButton'
-}
-It 'cancels a draft before selection and window Escape behavior' {
-    $state = $baseEditorState.Clone()
-    $state.Draft = [pscustomobject]@{ Kind = 'Rectangle' }
-    $state.SelectionId = 'selection-1'
-    ShouldBe (Resolve-PreviewKeyCommand -FocusedRole Canvas -EditorState $state -Key Escape -Modifiers @()) 'CancelDraft'
-}
-It 'routes selected annotation Escape and Delete' {
-    $state = $baseEditorState.Clone()
-    $state.SelectionId = 'selection-1'
-    ShouldBe (Resolve-PreviewKeyCommand -FocusedRole Canvas -EditorState $state -Key Escape -Modifiers @()) 'ClearSelection'
-    ShouldBe (Resolve-PreviewKeyCommand -FocusedRole Canvas -EditorState $state -Key Delete -Modifiers @()) 'DeleteSelection'
-}
-foreach ($direction in 'Left', 'Right', 'Up', 'Down') {
-    It "moves a selected annotation $direction by one or ten" {
-        $state = $baseEditorState.Clone()
-        $state.SelectionId = 'selection-1'
-        ShouldBe (Resolve-PreviewKeyCommand -FocusedRole Canvas -EditorState $state -Key $direction -Modifiers @()) "MoveSelection${direction}1"
-        ShouldBe (Resolve-PreviewKeyCommand -FocusedRole Canvas -EditorState $state -Key $direction -Modifiers SHIFT) "MoveSelection${direction}10"
+It 'routes every key by focus and editor state, owners before image commands' {
+    $none = @{}
+    $popup = @{ PopupOpen = $true }
+    $typing = @{ EditingText = $true }
+    $textTool = @{ EditingText = $true; ActiveTool = 'Text' }
+    $property = @{ EditingProperty = $true }
+    $selected = @{ SelectionId = 'selection-1' }
+    $selectedPen = @{ SelectionId = 'selection-1'; ActiveTool = 'Pen' }
+    $crop = [pscustomobject]@{ Kind = 'Crop' }
+    ForEachCase @(
+        # role, key, modifiers, state, expected command
+        # Platform commands outrank focused controls.
+        ,@('TextEditor', 'C', 'cTrL,sHiFt', $typing, 'CopyKeepOpen')
+        ,@('Popup', 'F4', 'Alt', $popup, 'ClosePreview')
+        ,@('TextEditor', 'Space', 'Alt', $typing, 'ShowSystemMenu')
+        # An open popup (or Popup focus) owns navigation and one level of Escape.
+        ,@('Canvas', 'Escape', '', $popup, 'ClosePopup')
+        foreach ($key in 'Up', 'Down', 'Home', 'End', 'Enter') { ,@('Canvas', $key, '', $popup, 'PopupNavigation') }
+        ,@('Canvas', 'A', '', $popup, $null)
+        ,@('Popup', 'Escape', '', $none, 'ClosePopup')
+        # Text and property editors own their keys, whatever has focus.
+        ,@('TextEditor', 'C', 'Ctrl', $textTool, 'TextCopy')
+        ,@('TextEditor', 'Enter', 'Ctrl', $textTool, 'CommitText')
+        ,@('TextEditor', 'Escape', '', $textTool, 'CancelTextEdit')
+        ,@('TextEditor', 'A', '', $textTool, 'TextInput')
+        ,@('Canvas', 'A', '', $typing, 'TextInput')
+        ,@('TextEditor', 'Z', 'Ctrl', $typing, 'TextInput')
+        ,@('PropertyEditor', 'Escape', '', $property, 'CancelPropertyEdit')
+        ,@('PropertyEditor', 'C', 'Ctrl', $property, 'PropertyInput')
+        # Focused buttons activate on unmodified Space or Enter only.
+        ,@('Button', 'Space', '', $none, 'ActivateFocusedButton')
+        ,@('Button', 'Enter', '', $none, 'ActivateFocusedButton')
+        ,@('Button', 'Enter', 'Ctrl', $none, 'CopyAndClose')
+        ,@('Button', 'Space', 'Shift', $none, $null)
+        ,@('Button', 'Enter', 'Alt', $none, $null)
+        ,@('Button', 'Space', 'Ctrl', $none, $null)
+        # Escape: popup, editor, draft, selection, tool, then the window.
+        ,@('Canvas', 'Escape', '', @{ Draft = [pscustomobject]@{ Kind = 'Rectangle' }; SelectionId = 'selection-1' }, 'CancelDraft')
+        ,@('Popup', 'Escape', '', @{ PopupOpen = $true; SelectionId = 'selection-1'; ActiveTool = 'Pen' }, 'ClosePopup')
+        ,@('TextEditor', 'Escape', '', @{ EditingText = $true; SelectionId = 'selection-1'; ActiveTool = 'Pen' }, 'CancelTextEdit')
+        ,@('PropertyEditor', 'Escape', '', @{ EditingProperty = $true; SelectionId = 'selection-1'; ActiveTool = 'Pen' }, 'CancelPropertyEdit')
+        ,@('Window', 'Escape', '', @{ Draft = $crop; SelectionId = 'selection-1'; ActiveTool = 'Pen' }, 'CancelDraft')
+        foreach ($state in $selected, $selectedPen) {
+            foreach ($role in 'Canvas', 'Button', 'Chrome', 'Window') { ,@($role, 'Escape', '', $state, 'ClearSelection') }
+        }
+        ,@('Canvas', 'Escape', '', @{ ActiveTool = 'Pen' }, 'ActivateSelect')
+        ,@('Canvas', 'Escape', '', $none, 'ClosePreview')
+        # Selection movement and Delete belong to the canvas alone.
+        ,@('Canvas', 'Delete', '', $selected, 'DeleteSelection')
+        foreach ($direction in 'Left', 'Right', 'Up', 'Down') {
+            ,@('Canvas', $direction, '', $selected, "MoveSelection${direction}1")
+            ,@('Canvas', $direction, 'SHIFT', $selected, "MoveSelection${direction}10")
+        }
+        foreach ($role in 'Button', 'Chrome', 'Window') {
+            foreach ($key in 'Left', 'Right', 'Up', 'Down', 'Delete') { ,@($role, $key, '', $selected, $null) }
+        }
+        # Image commands, history and zoom on the canvas.
+        ,@('Canvas', 'C', 'Ctrl', $none, 'CopyKeepOpen')
+        ,@('Canvas', 'Enter', 'Ctrl', $none, 'CopyAndClose')
+        ,@('Canvas', 'S', 'Ctrl', $none, 'Save')
+        ,@('Canvas', 'N', 'Ctrl', $none, 'NewSmartCapture')
+        ,@('Canvas', 'Z', 'Ctrl', $none, 'Undo')
+        ,@('Canvas', 'Z', 'Ctrl,Shift', $none, 'Redo')
+        ,@('Canvas', 'Z', 'Ctrl', @{ Draft = $crop }, $null)
+        foreach ($key in 'Plus', 'OemPlus', 'Add') { ,@('Canvas', $key, 'Ctrl', $none, 'ZoomIn') }
+        foreach ($key in 'Minus', 'OemMinus', 'Subtract') { ,@('Canvas', $key, 'Ctrl', $none, 'ZoomOut') }
+        foreach ($key in 'D0', 'NumPad0') { ,@('Canvas', $key, 'Ctrl', $none, 'ZoomFit') }
+        ,@('Canvas', 'Space', '', $none, 'TemporaryPan')
+        ,@('Canvas', 'F9', '', $none, $null)
+        # One unmodified letter picks a tool; a modifier or a text field keeps it.
+        foreach ($pair in @(
+            @('V', 'ActivateSelect'), @('H', 'ActivateHighlight'), @('R', 'ActivateRectangle'),
+            @('E', 'ActivateEllipse'), @('A', 'ActivateArrow'), @('L', 'ActivateLine'),
+            @('T', 'ActivateText'), @('P', 'ActivatePen'), @('N', 'ActivateSteps'),
+            @('B', 'ActivateBlur'), @('X', 'ActivatePixelate'), @('C', 'ActivateCrop'))) {
+            foreach ($role in 'Canvas', 'Window', 'Button') { ,@($role, $pair[0], '', $none, $pair[1]) }
+        }
+        ,@('Canvas', 'R', 'Alt', $none, $null)
+        ,@('TextEditor', 'R', '', $typing, 'TextInput')
+        ,@('PropertyEditor', 'R', '', $property, 'PropertyInput')
+    ) {
+        param($c)
+        ShouldBe (Resolve-TestKey -Role $c[0] -Key $c[1] -Modifiers $c[2] -State $c[3]) $c[4]
     }
-}
-It 'deactivates a drawing tool on Escape before closing Preview' {
-    $state = $baseEditorState.Clone()
-    $state.ActiveTool = 'Pen'
-    ShouldBe (Resolve-PreviewKeyCommand -FocusedRole Canvas -EditorState $state -Key Escape -Modifiers @()) 'ActivateSelect'
-}
-It 'routes canvas image completion commands' {
-    ShouldBe (Resolve-PreviewKeyCommand -FocusedRole Canvas -EditorState $baseEditorState -Key C -Modifiers Ctrl) 'CopyKeepOpen'
-    ShouldBe (Resolve-PreviewKeyCommand -FocusedRole Canvas -EditorState $baseEditorState -Key Enter -Modifiers Ctrl) 'CopyAndClose'
-    ShouldBe (Resolve-PreviewKeyCommand -FocusedRole Canvas -EditorState $baseEditorState -Key S -Modifiers Ctrl) 'Save'
-    ShouldBe (Resolve-PreviewKeyCommand -FocusedRole Canvas -EditorState $baseEditorState -Key N -Modifiers Ctrl) 'NewSmartCapture'
-}
-It 'routes every zoom-key spelling' {
-    foreach ($keyName in 'Plus', 'OemPlus', 'Add') {
-        ShouldBe (Resolve-PreviewKeyCommand -FocusedRole Canvas -EditorState $baseEditorState -Key $keyName -Modifiers Ctrl) 'ZoomIn'
-    }
-    foreach ($keyName in 'Minus', 'OemMinus', 'Subtract') {
-        ShouldBe (Resolve-PreviewKeyCommand -FocusedRole Canvas -EditorState $baseEditorState -Key $keyName -Modifiers Ctrl) 'ZoomOut'
-    }
-    foreach ($keyName in 'D0', 'NumPad0') {
-        ShouldBe (Resolve-PreviewKeyCommand -FocusedRole Canvas -EditorState $baseEditorState -Key $keyName -Modifiers Ctrl) 'ZoomFit'
-    }
-}
-It 'routes canvas Space, final Escape, and unmatched keys' {
-    ShouldBe (Resolve-PreviewKeyCommand -FocusedRole Canvas -EditorState $baseEditorState -Key Space -Modifiers @()) 'TemporaryPan'
-    ShouldBe (Resolve-PreviewKeyCommand -FocusedRole Canvas -EditorState $baseEditorState -Key Escape -Modifiers @()) 'ClosePreview'
-    ShouldBeTrue ($null -eq (Resolve-PreviewKeyCommand -FocusedRole Canvas -EditorState $baseEditorState -Key F9 -Modifiers @()))
-}
-It 'activates a tool from one unmodified letter' {
-    foreach ($pair in @(
-        @('V','ActivateSelect'), @('H','ActivateHighlight'), @('R','ActivateRectangle'),
-        @('E','ActivateEllipse'), @('A','ActivateArrow'), @('L','ActivateLine'),
-        @('T','ActivateText'), @('P','ActivatePen'), @('N','ActivateSteps'),
-        @('B','ActivateBlur'), @('X','ActivatePixelate'), @('C','ActivateCrop'))) {
-        $keyName, $expected = $pair
-        ShouldBe (Resolve-PreviewKeyCommand -FocusedRole Canvas -EditorState $baseEditorState -Key $keyName -Modifiers @()) $expected
-        ShouldBe (Resolve-PreviewKeyCommand -FocusedRole Window -EditorState $baseEditorState -Key $keyName -Modifiers @()) $expected
-        ShouldBe (Resolve-PreviewKeyCommand -FocusedRole Button -EditorState $baseEditorState -Key $keyName -Modifiers @()) $expected
-    }
-    # A modifier makes it a different key, and a text field keeps its letters.
-    ShouldBeTrue ($null -eq (Resolve-PreviewKeyCommand -FocusedRole Canvas -EditorState $baseEditorState -Key R -Modifiers Alt))
-    $typing = $baseEditorState.Clone(); $typing.EditingText = $true
-    ShouldBe (Resolve-PreviewKeyCommand -FocusedRole TextEditor -EditorState $typing -Key R -Modifiers @()) 'TextInput'
-    $editing = $baseEditorState.Clone(); $editing.EditingProperty = $true
-    ShouldBe (Resolve-PreviewKeyCommand -FocusedRole PropertyEditor -EditorState $editing -Key R -Modifiers @()) 'PropertyInput'
 }
 
 function Assert-SnipCoordinatorDecision {
@@ -3388,87 +3146,6 @@ It 'crop math rejects malformed sources and degenerate candidates without mutati
         $shapeThrew = $_.Exception -is [ArgumentException]
     }
     ShouldBeTrue $shapeThrew
-}
-
-Describe 'Task 7 canvas-only selection key precedence'
-It 'does not route selection movement or Delete outside canvas focus' {
-    $state = @{
-        PopupOpen=$false; EditingText=$false; EditingProperty=$false
-        Draft=$null; SelectionId='selection-1'; ActiveTool='Select'
-    }
-    foreach ($role in 'Button','Chrome','Window') {
-        foreach ($keyName in 'Left','Right','Up','Down','Delete') {
-            ShouldBe (Resolve-PreviewKeyCommand -FocusedRole $role -EditorState $state `
-                -Key $keyName -Modifiers @()) $null
-        }
-    }
-}
-It 'clears selection on Escape across non-editor focus roles before tool or window handling' {
-    foreach ($activeTool in 'Select','Pen') {
-        $state = @{
-            PopupOpen=$false; EditingText=$false; EditingProperty=$false
-            Draft=$null; SelectionId='selection-1'; ActiveTool=$activeTool
-        }
-        foreach ($role in 'Canvas','Button','Chrome','Window') {
-            ShouldBe (Resolve-PreviewKeyCommand -FocusedRole $role -EditorState $state `
-                -Key Escape -Modifiers @()) 'ClearSelection'
-        }
-    }
-}
-It 'keeps popup editor and draft Escape ownership ahead of selection clearing' {
-    $state = @{
-        PopupOpen=$true; EditingText=$false; EditingProperty=$false
-        Draft=$null; SelectionId='selection-1'; ActiveTool='Pen'
-    }
-    ShouldBe (Resolve-PreviewKeyCommand -FocusedRole Popup -EditorState $state `
-        -Key Escape -Modifiers @()) 'ClosePopup'
-    $state.PopupOpen = $false
-    $state.EditingText = $true
-    ShouldBe (Resolve-PreviewKeyCommand -FocusedRole TextEditor -EditorState $state `
-        -Key Escape -Modifiers @()) 'CancelTextEdit'
-    $state.EditingText = $false
-    $state.EditingProperty = $true
-    ShouldBe (Resolve-PreviewKeyCommand -FocusedRole PropertyEditor -EditorState $state `
-        -Key Escape -Modifiers @()) 'CancelPropertyEdit'
-    $state.EditingProperty = $false
-    $state.Draft = [pscustomobject]@{ Kind='Crop' }
-    ShouldBe (Resolve-PreviewKeyCommand -FocusedRole Window -EditorState $state `
-        -Key Escape -Modifiers @()) 'CancelDraft'
-}
-It 'activates focused buttons only for unmodified Space or Enter' {
-    $state = @{
-        PopupOpen=$false; EditingText=$false; EditingProperty=$false
-        Draft=$null; SelectionId=$null; ActiveTool='Select'
-    }
-    ShouldBe (Resolve-PreviewKeyCommand -FocusedRole Button -EditorState $state `
-        -Key Space -Modifiers @()) 'ActivateFocusedButton'
-    ShouldBe (Resolve-PreviewKeyCommand -FocusedRole Button -EditorState $state `
-        -Key Enter -Modifiers @()) 'ActivateFocusedButton'
-    ShouldBe (Resolve-PreviewKeyCommand -FocusedRole Button -EditorState $state `
-        -Key Enter -Modifiers Ctrl) 'CopyAndClose'
-    ShouldBe (Resolve-PreviewKeyCommand -FocusedRole Button -EditorState $state `
-        -Key Space -Modifiers Shift) $null
-    ShouldBe (Resolve-PreviewKeyCommand -FocusedRole Button -EditorState $state `
-        -Key Enter -Modifiers Alt) $null
-    ShouldBe (Resolve-PreviewKeyCommand -FocusedRole Button -EditorState $state `
-        -Key Space -Modifiers Ctrl) $null
-}
-It 'routes Undo and Redo only after editor and draft ownership' {
-    $state = @{
-        PopupOpen=$false; EditingText=$false; EditingProperty=$false
-        Draft=$null; SelectionId=$null; ActiveTool='Select'
-    }
-    ShouldBe (Resolve-PreviewKeyCommand -FocusedRole Canvas -EditorState $state `
-        -Key Z -Modifiers Ctrl) 'Undo'
-    ShouldBe (Resolve-PreviewKeyCommand -FocusedRole Canvas -EditorState $state `
-        -Key Z -Modifiers @('Ctrl','Shift')) 'Redo'
-    $state.EditingText = $true
-    ShouldBe (Resolve-PreviewKeyCommand -FocusedRole TextEditor -EditorState $state `
-        -Key Z -Modifiers Ctrl) 'TextInput'
-    $state.EditingText = $false
-    $state.Draft = [pscustomobject]@{ Kind='Crop' }
-    ShouldBe (Resolve-PreviewKeyCommand -FocusedRole Canvas -EditorState $state `
-        -Key Z -Modifiers Ctrl) $null
 }
 
 Describe 'Get-SnipArrowGeometry'
