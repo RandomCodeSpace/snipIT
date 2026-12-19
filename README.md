@@ -31,7 +31,7 @@
 
 ## Why snipIT
 
-- **Capture any way you like:** a window, a dragged region, the full desktop, the active window, a single monitor, or a delayed shot.
+- **Capture any way you like:** a window, a dragged region, the full screen, the active window, a single monitor, or a delayed shot.
 - **Annotate without touching the original:** highlight, draw rectangles, ellipses, arrows and lines, add text or numbered steps, sketch with a pen, blur or pixelate anything private — all non-destructive, all undoable.
 - **Multi-monitor aware:** capture crosses displays cleanly and remembers which monitor you're working on.
 - **Finish your way:** copy straight to the clipboard or save as PNG, JPEG, or BMP, to a default folder and format you choose.
@@ -58,9 +58,9 @@ Press `Ctrl+Alt+Shift+Q`, double-click the tray icon, or right-click it and choo
 | Mode | What it does |
 |---|---|
 | Smart capture | Hover to grab a whole window, or drag to select a custom region |
-| Full desktop | Grabs everything across all connected monitors |
+| Full screen | Grabs the whole monitor the pointer is on when the capture fires |
 | Active window | Captures whatever window is currently in front |
-| Display | Pick one connected monitor by name from the tray menu |
+| Display | Pick one connected monitor by name from the tray menu, or **All displays** to grab every monitor as one image |
 | Delayed capture | Runs any of the above after a short delay, so you can set up the shot |
 
 Press `Esc` any time to cancel.

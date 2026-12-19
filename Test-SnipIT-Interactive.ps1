@@ -5045,6 +5045,7 @@ Describe 'Runtime Window capture services' {
         $state = @{ Reads=0; Seen=[System.Collections.ArrayList]::new() }
         $services = New-SnipRuntimeCaptureServices `
             -GetTopology { $state.Reads++; $topology }.GetNewClosure() `
+            -GetCursorPosition { $null } `
             -HideWindows { @() } `
             -RestoreWindows { param($hidden) } `
             -CaptureRectangle {
@@ -5053,19 +5054,51 @@ Describe 'Runtime Window capture services' {
                 [System.Drawing.Bitmap]::new(2, 2)
             }.GetNewClosure()
 
+        # No pointer reading: Full falls back to the primary monitor.
         $full = & $services.FullCapture $null `
             (New-SnipCaptureRequest -Mode Full -Source FullTopology)
         $display = & $services.DisplayCapture $null `
             (New-SnipCaptureRequest -Mode Display -MonitorId portrait-left -Source DisplayTopology)
+        $all = & $services.DisplayCapture $null `
+            (New-SnipCaptureRequest -Mode Display -MonitorId $script:SnipAllDisplaysId -Source DisplayTopology)
 
-        Should-Be $state.Reads 2
-        Should-Be ($state.Seen -join ';') '-1200,-300,3120,1920;-1200,-300,1200,1920'
+        Should-Be $state.Reads 3
+        Should-Be ($state.Seen -join ';') '0,0,1920,1080;-1200,-300,1200,1920;-1200,-300,3120,1920'
         Should-BeTrue ([object]::ReferenceEquals($full.Tag.DisplayTopology, $topology))
         Should-BeTrue ([object]::ReferenceEquals($display.Tag.DisplayTopology, $topology))
         Should-Be $display.Tag.X -1200
         Should-Be $display.Tag.Height 1920
+        Should-Be $all.Tag.Width 3120
         $full.Dispose()
         $display.Dispose()
+        $all.Dispose()
+    }
+
+    It 'captures the monitor the pointer is on when Full fires, read at that moment' {
+        $descriptors = @(
+            [pscustomobject]@{ Id='portrait-left'; X=-1200; Y=-300; Width=1200; Height=1920; WorkX=-1200; WorkY=-260; WorkWidth=1200; WorkHeight=1880; DpiX=144; DpiY=192; IsPrimary=$false },
+            [pscustomobject]@{ Id='primary'; X=0; Y=0; Width=1920; Height=1080; WorkX=0; WorkY=0; WorkWidth=1920; WorkHeight=1040; DpiX=96; DpiY=96; IsPrimary=$true }
+        )
+        $topology = New-SnipDisplayTopology -MonitorDescriptors $descriptors -RequestId full-pointer
+        $state = @{ Pointer = [pscustomobject]@{ X=-5; Y=100 }; Seen = [System.Collections.ArrayList]::new() }
+        $services = New-SnipRuntimeCaptureServices `
+            -GetTopology { $topology }.GetNewClosure() `
+            -GetCursorPosition { $state.Pointer }.GetNewClosure() `
+            -HideWindows { @() } `
+            -RestoreWindows { param($hidden) } `
+            -CaptureRectangle {
+                param($bounds)
+                [void]$state.Seen.Add("$($bounds.X),$($bounds.Y),$($bounds.Width),$($bounds.Height)")
+                [System.Drawing.Bitmap]::new(2, 2)
+            }.GetNewClosure()
+        $request = New-SnipCaptureRequest -Mode Full -Source FullPointer
+        $first = & $services.FullCapture $null $request
+        $state.Pointer = [pscustomobject]@{ X=10; Y=10 }
+        $second = & $services.FullCapture $null $request
+        $state.Pointer = $null
+        $third = & $services.FullCapture $null $request
+        Should-Be ($state.Seen -join ';') '-1200,-300,1200,1920;0,0,1920,1080;0,0,1920,1080'
+        foreach ($shot in $first, $second, $third) { $shot.Dispose() }
     }
 
     It 'resolves fresh HWND bounds for every Window transaction' {
@@ -5777,7 +5810,7 @@ Describe 'Utility window UI Automation exposure' {
         $null = Show-FloatingWidget -Context $context -TestAction {
             param($kit)
             $map = Get-SnipUiaDescendantMap -Window $kit.Window -ExpectedName 'SnipIT capture widget'
-            foreach ($name in 'Smart capture','Full desktop capture','Active window capture',
+            foreach ($name in 'Smart capture','Full screen capture','Active window capture',
                 'Open SnipIT Settings') {
                 $matched = @($map.Values | Where-Object { $_.Current.Name -eq $name })
                 if ($matched.Count -eq 0) {
@@ -6173,7 +6206,8 @@ Describe 'Stock tray menu presentation' {
             $menu.Tag.DisplayOpeningHandler.Invoke(
                 $menu.Tag.Items.Display, [EventArgs]::Empty)
             Should-Be $topologyCalls.Count 1
-            Should-Be ($menu.Tag.Items.Display.DropDownItems.Count) 2
+            Should-Be ($menu.Tag.Items.Display.DropDownItems.Count) 3
+            Should-Be $menu.Tag.Items.Display.DropDownItems[2].Text 'All displays'
             $primary = $menu.Tag.Items.Display.DropDownItems[1]
             Should-Be $primary.Text 'Primary display - 1920 x 1080 (Primary)'
             Should-Be $primary.Tag.MonitorId 'Primary display'
@@ -6182,6 +6216,10 @@ Describe 'Stock tray menu presentation' {
             Should-Be $requests[0].Mode 'Display'
             Should-Be $requests[0].MonitorId 'Primary display'
             Should-Be $requests[0].Source 'Tray'
+            $menu.Tag.Items.Display.DropDownItems[2].PerformClick()
+            Should-Be $requests.Count 2
+            Should-Be $requests[1].Mode 'Display'
+            Should-Be $requests[1].MonitorId $script:SnipAllDisplaysId
 
             $topologyState.Value = $nextTopology
             $menu.Close()
@@ -6234,13 +6272,13 @@ Describe 'Stock tray menu presentation' {
 
             $onDropDownShow.Invoke($display, @([EventArgs]::Empty))
             Should-Be $topologyCalls.Count 1
-            Should-Be $display.DropDownItems.Count (@($topology.Descriptors).Count)
+            Should-Be $display.DropDownItems.Count (@($topology.Descriptors).Count + 1)
             $expected = @($topology.Descriptors | ForEach-Object {
                 '{0} - {1} x {2}{3}' -f $_.DisplayName, [int]$_.Width, [int]$_.Height,
                     $(if ([bool]$_.IsPrimary) { ' (Primary)' } else { '' })
-            })
+            }) + 'All displays'
             Should-Be ((@($display.DropDownItems) | ForEach-Object Text) -join '|') ($expected -join '|')
-            Should-Be ((@($display.DropDownItems) | ForEach-Object { $_.Tag.MonitorId }) -join ',') 'left,primary'
+            Should-Be ((@($display.DropDownItems) | ForEach-Object { $_.Tag.MonitorId }) -join ',') 'left,primary,*'
             foreach ($child in $display.DropDownItems) {
                 Should-BeTrue $child.Enabled
                 Should-BeTrue ($child.Tag.ClickHandler -is [EventHandler])
@@ -6291,10 +6329,10 @@ Describe 'Stock tray menu presentation' {
                 [pscustomobject]@{ Id='hotplug'; X=1920; Y=0; Width=2560; Height=1440; WorkX=1920; WorkY=0; WorkWidth=2560; WorkHeight=1400; DpiX=96; DpiY=96; IsPrimary=$false; DisplayName='LG ULTRAWIDE' }
             )
             $onDropDownShow.Invoke($display, @([EventArgs]::Empty))
-            Should-Be $display.DropDownItems.Count 2
+            Should-Be $display.DropDownItems.Count 3
             Should-BeTrue $display.HasDropDownItems
             $ids = @($display.DropDownItems | ForEach-Object { $_.Tag.MonitorId })
-            Should-Be ($ids -join ',') 'primary,hotplug'
+            Should-Be ($ids -join ',') 'primary,hotplug,*'
             Should-Be $ids.Count (@($ids | Sort-Object -Unique).Count)
             $names = @($display.DropDownItems | ForEach-Object Name)
             Should-Be $names.Count (@($names | Sort-Object -Unique).Count)

@@ -3431,13 +3431,30 @@ It 'builds one row per monitor with the friendly name, size and primary suffix' 
             IsPrimary=$true; DisplayName='DELL U2412M' },
         [pscustomobject]@{ Id='right'; Width=2560; Height=1440
             IsPrimary=$false; DisplayName='Display 2' }))
-    ShouldBe $rows.Count 2
+    ShouldBe $rows.Count 3
     ShouldBe $rows[0].Text 'DELL U2412M - 1920 x 1080 (Primary)'
     ShouldBe $rows[0].MonitorId 'primary'
     ShouldBeTrue $rows[0].Enabled
     ShouldBeFalse $rows[0].IsPlaceholder
     ShouldBe $rows[1].Text 'Display 2 - 2560 x 1440'
     ShouldBe $rows[1].MonitorId 'right'
+}
+It 'adds an All displays row after the monitors only when there are two or more' {
+    $one = @(Get-SnipDisplayMenuModel -Descriptors @(
+        [pscustomobject]@{ Id='primary'; Width=1920; Height=1080; IsPrimary=$true }))
+    ShouldBe $one.Count 1
+    ShouldBeFalse ($one.Text -contains 'All displays')
+    $two = @(Get-SnipDisplayMenuModel -Descriptors @(
+        [pscustomobject]@{ Id='a'; Width=1920; Height=1080; IsPrimary=$true },
+        [pscustomobject]@{ Id='b'; Width=1920; Height=1080; IsPrimary=$false }))
+    ShouldBe $two.Count 3
+    ShouldBe $two[2].Text 'All displays'
+    ShouldBe $two[2].Name 'Display_All'
+    ShouldBe $two[2].MonitorId $script:SnipAllDisplaysId
+    ShouldBeTrue $two[2].Enabled
+    ShouldBeFalse $two[2].IsPlaceholder
+    # The row's request is a valid Display request.
+    ShouldBe (New-SnipCaptureRequest -Mode Display -Source Tray -MonitorId $two[2].MonitorId).MonitorId '*'
 }
 It 'falls back to the monitor ID when no display name survives enumeration' {
     $rows = @(Get-SnipDisplayMenuModel -Descriptors @(
@@ -3466,6 +3483,48 @@ It 'yields one disabled placeholder when enumeration finds nothing' {
         ShouldBe $rows[0].MonitorId ''
         ShouldBeFalse $rows[0].Enabled
         ShouldBeTrue $rows[0].IsPlaceholder
+    }
+}
+
+Describe 'Select-SnipPointerLayout'
+$pointerTopology = New-SnipDisplayTopology -RequestId pointer -MonitorDescriptors @(
+    [pscustomobject]@{ Id='left'; X=-1920; Y=-200; Width=1920; Height=1080; DpiX=96; DpiY=96; IsPrimary=$false },
+    [pscustomobject]@{ Id='main'; X=0; Y=0; Width=3840; Height=2160; DpiX=192; DpiY=192; IsPrimary=$true })
+It 'selects the monitor holding the pointer, including one at negative coordinates' {
+    ForEachCase @(
+        @(-1,   -200, 'left'), @(-1920, 879, 'left'), @(-960, 400, 'left'),
+        @(0,    0,    'main'), @(3839, 2159, 'main'), @(1000, 1000, 'main')
+    ) {
+        param($c)
+        $layout = Select-SnipPointerLayout -Topology $pointerTopology `
+            -PointerPhysicalPosition ([pscustomobject]@{ X=$c[0]; Y=$c[1] })
+        ShouldBe $layout.Id $c[2]
+    }
+    $left = Select-SnipPointerLayout -Topology $pointerTopology `
+        -PointerPhysicalPosition ([pscustomobject]@{ X=-5; Y=0 })
+    ShouldBe "$($left.PhysicalX),$($left.PhysicalY),$($left.PhysicalWidth),$($left.PhysicalHeight)" `
+        '-1920,-200,1920,1080'
+}
+It 'falls back to the primary monitor when the pointer is unknown' {
+    foreach ($unknown in $null, [pscustomobject]@{ Z=1 }) {
+        ShouldBe (Select-SnipPointerLayout -Topology $pointerTopology `
+            -PointerPhysicalPosition $unknown).Id 'main'
+    }
+}
+It 'falls back to the nearest monitor when the pointer is in no monitor' {
+    # (-100, 1500) is below the left monitor (ends y=880) and left of main.
+    ShouldBe (Select-SnipPointerLayout -Topology $pointerTopology `
+        -PointerPhysicalPosition ([pscustomobject]@{ X=-100; Y=1500 })).Id 'main'
+    ShouldBe (Select-SnipPointerLayout -Topology $pointerTopology `
+        -PointerPhysicalPosition ([pscustomobject]@{ X=-1500; Y=-5000 })).Id 'left'
+    ShouldBe (Select-SnipPointerLayout -Topology $pointerTopology `
+        -PointerPhysicalPosition ([pscustomobject]@{ X=99999; Y=99999 })).Id 'main'
+}
+It 'returns the only monitor whatever the pointer says' {
+    $single = New-SnipDisplayTopology -RequestId single -MonitorDescriptors @(
+        [pscustomobject]@{ Id='only'; X=0; Y=0; Width=1920; Height=1080; DpiX=96; DpiY=96; IsPrimary=$true })
+    foreach ($pointer in $null, [pscustomobject]@{ X=5; Y=5 }, [pscustomobject]@{ X=-9000; Y=9000 }) {
+        ShouldBe (Select-SnipPointerLayout -Topology $single -PointerPhysicalPosition $pointer).Id 'only'
     }
 }
 

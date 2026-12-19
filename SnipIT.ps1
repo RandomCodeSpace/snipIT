@@ -5,15 +5,15 @@
 
     Capture modes:
       Smart    Hover-highlight a window or drag a region, with a magnifier loupe
-      Full     The whole virtual desktop across every display
+      Full     The display the pointer is on when the capture fires
       Window   The active (foreground) window
-      Display  A single monitor, picked from the live display list
+      Display  A single monitor picked from the live display list, or All displays
       Delayed  Smart after 3 / 5 / 10 seconds, or Full / Window after 3 seconds
 
     Hotkey:
       Ctrl+Alt+Shift+Q  Smart capture (default binding; rebindable in Settings)
 
-    Tray menu: Smart capture / Full desktop / Active window / Display >
+    Tray menu: Smart capture / Full screen / Active window / Display >
       Delay capture > / Settings / Edge-reveal widget / Open snips folder /
       About SnipIT / Uninstall / Exit
 
@@ -6946,8 +6946,8 @@ $script:SnipEmbeddedXaml = [ordered]@{
     </Button>
     <Button x:Name="FullBtn" TabIndex="1"
             Style="{StaticResource SnipWidgetTileStyle}"
-            ToolTip="Capture the full desktop"
-            AutomationProperties.Name="Full desktop capture">
+            ToolTip="Capture the full screen the pointer is on"
+            AutomationProperties.Name="Full screen capture">
       <StackPanel>
         <TextBlock Text="&#xE740;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets"
                    FontSize="18" HorizontalAlignment="Center" Margin="0,0,0,4"/>
@@ -7064,7 +7064,49 @@ function New-SnipDisplayTopology {
     }
 }
 
-# Rows for the tray's Display submenu, one per monitor. Pure so the WinForms
+# MonitorId a Display request carries to mean every monitor as one image.
+$script:SnipAllDisplaysId = '*'
+
+# The layout a Full capture grabs: the one whose physical rectangle holds the
+# pointer, else the nearest one (a pointer can sit in a gap between monitors of
+# a non-rectangular arrangement, or be unreadable), else the primary one.
+# Physical pixels only, so negative origins and mixed DPI need no conversion.
+function Select-SnipPointerLayout {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)] $Topology,
+        [AllowNull()] $PointerPhysicalPosition = $null
+    )
+
+    $layouts = @($Topology.Layouts)
+    if ($layouts.Count -eq 0) { return $null }
+    $primary = @($layouts | Where-Object { [bool]$_.IsPrimary }) | Select-Object -First 1
+    if ($null -eq $primary) { $primary = $layouts[0] }
+    if ($null -eq $PointerPhysicalPosition -or
+        $null -eq $PointerPhysicalPosition.PSObject.Properties['X'] -or
+        $null -eq $PointerPhysicalPosition.PSObject.Properties['Y']) { return $primary }
+
+    $pointerX = [double]$PointerPhysicalPosition.X
+    $pointerY = [double]$PointerPhysicalPosition.Y
+    $best = $null
+    $bestDistance = [double]::PositiveInfinity
+    foreach ($layout in $layouts) {
+        $left = [double]$layout.PhysicalX
+        $top = [double]$layout.PhysicalY
+        $right = $left + [double]$layout.PhysicalWidth
+        $bottom = $top + [double]$layout.PhysicalHeight
+        if ($pointerX -ge $left -and $pointerX -lt $right -and
+            $pointerY -ge $top -and $pointerY -lt $bottom) { return $layout }
+        $dx = [math]::Max([math]::Max($left - $pointerX, $pointerX - $right), 0.0)
+        $dy = [math]::Max([math]::Max($top - $pointerY, $pointerY - $bottom), 0.0)
+        $distance = $dx * $dx + $dy * $dy
+        if ($distance -lt $bestDistance) { $best = $layout; $bestDistance = $distance }
+    }
+    if ($null -ne $best) { $best } else { $primary }
+}
+
+# Rows for the tray's Display submenu, one per monitor, plus an "All displays"
+# row when there are two or more. Pure so the WinForms
 # side has nothing left to decide: the list seeded at menu construction and the
 # list rebuilt on DropDownOpening come from this one builder. An empty monitor
 # list yields a single disabled placeholder row, because WinForms gates both the
@@ -7093,6 +7135,15 @@ function Get-SnipDisplayMenuModel {
             Name = $itemName
             Text = $itemText
             MonitorId = $monitorId
+            Enabled = $true
+            IsPlaceholder = $false
+        })
+    }
+    if ($rows.Count -gt 1) {
+        $rows.Add([pscustomobject][ordered]@{
+            Name = 'Display_All'
+            Text = 'All displays'
+            MonitorId = $script:SnipAllDisplaysId
             Enabled = $true
             IsPlaceholder = $false
         })
@@ -10628,6 +10679,7 @@ function New-SnipRuntimeCaptureServices {
                 -DisplayTopology $displayTopology
         },
         [scriptblock]$GetTopology,
+        [scriptblock]$GetCursorPosition = { Get-SnipPhysicalCursorPosition },
         [scriptblock]$ResolveWindow = {
             $foreground = [Native]::GetForegroundWindow()
             # The widget button or tray menu that asked for this capture owns
@@ -10687,6 +10739,8 @@ function New-SnipRuntimeCaptureServices {
 
     $smartOverlayForCapture = $SmartOverlay
     $getTopologyForCapture = $GetTopology
+    $getCursorForCapture = $GetCursorPosition
+    $allDisplaysIdForCapture = $script:SnipAllDisplaysId
     $resolveWindowForCapture = $ResolveWindow
     $hideWindowsForCapture = $HideWindows
     $restoreWindowsForCapture = $RestoreWindows
@@ -10740,7 +10794,20 @@ function New-SnipRuntimeCaptureServices {
     $fullCapture = {
         param($coordinator,$request)
         $topology = & $resolveTopology
-        & $captureBounds $topology.VirtualPhysicalBounds $topology
+        # The pointer is read now, so a delayed Full follows it to wherever it
+        # is when the delay ends. An unreadable pointer falls back to primary.
+        $pointer = try {
+            $output = @(& $getCursorForCapture)
+            if ($output.Count) { $output[-1] } else { $null }
+        } catch { $null }
+        $layout = Select-SnipPointerLayout -Topology $topology -PointerPhysicalPosition $pointer
+        $bounds = if ($null -eq $layout) { $topology.VirtualPhysicalBounds } else {
+            [pscustomobject][ordered]@{
+                X=[int]$layout.PhysicalX; Y=[int]$layout.PhysicalY
+                Width=[int]$layout.PhysicalWidth; Height=[int]$layout.PhysicalHeight
+            }
+        }
+        & $captureBounds $bounds $topology
     }.GetNewClosure()
 
     $windowCapture = {
@@ -10769,6 +10836,10 @@ function New-SnipRuntimeCaptureServices {
         param($coordinator,$request)
         $topology = & $resolveTopology
         $monitorId = [string]$request.MonitorId
+        # The "All displays" row: every monitor as one image.
+        if ($monitorId -ceq $allDisplaysIdForCapture) {
+            return (& $captureBounds $topology.VirtualPhysicalBounds $topology)
+        }
         $layout = @($topology.Layouts | Where-Object {
             [string]$_.Id -ceq $monitorId
         } | Select-Object -First 1)
@@ -17155,7 +17226,7 @@ function New-SnipTrayMenu {
     # accessible name still carries it.
     $items.Smart.AccessibleName = "Smart capture ($activeShortcut)"
     if ($activeShortcut -ne 'Unavailable') { $items.Smart.ShortcutKeyDisplayString = $activeShortcut }
-    & $addItem Full 'Full desktop' {
+    & $addItem Full 'Full screen' {
         param($sender,$eventArgs) & $submitRequest 'Full' ([timespan]::Zero) | Out-Null
     }.GetNewClosure()
     & $addItem Window 'Active window' {
