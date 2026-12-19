@@ -7491,7 +7491,7 @@ Describe 'Floating Studio isolated popup fixtures' {
         }
     }
 
-    It 'a new routed crop edit clears redo and semantic snapshots deep-copy crop points and properties' {
+    It 'a new routed crop edit clears redo and semantic snapshots copy the crop and share records' {
         Invoke-SnipFreshPreviewFixture -TestAction {
             param($kit, $drivers)
             $raiseClick = $drivers.RaiseClick
@@ -7536,15 +7536,12 @@ Describe 'Floating Studio isolated popup fixtures' {
                 Should-BeTrue ($null -ne $snapshot.CropRectangle)
                 Should-BeFalse ([object]::ReferenceEquals(
                         $snapshot.Annotations, $kit.Context.Annotations))
-                Should-BeFalse ([object]::ReferenceEquals(
+                # Committed records are immutable values: history shares them
+                # and owns only its list and its copy of the crop.
+                Should-BeTrue ([object]::ReferenceEquals(
                         $snapshot.Annotations[0], $kit.Context.Annotations[0]))
-                Should-BeFalse ([object]::ReferenceEquals(
-                        $snapshot.Annotations[0].Geometry, $kit.Context.Annotations[0].Geometry))
-                Should-BeFalse ([object]::ReferenceEquals(
-                        $snapshot.Annotations[0].Geometry.Points,
-                        $kit.Context.Annotations[0].Geometry.Points))
-                Should-BeFalse ([object]::ReferenceEquals(
-                        $snapshot.Annotations[0].Properties, $kit.Context.Annotations[0].Properties))
+                Should-Be @($snapshot.Annotations[0].Geometry.Points).Count 2
+                Should-Be ($snapshot.Annotations[0].Properties.Labels -join ',') 'one,two'
                 Should-BeFalse ([object]::ReferenceEquals(
                         $snapshot.CropRectangle, $appliedReference))
 
