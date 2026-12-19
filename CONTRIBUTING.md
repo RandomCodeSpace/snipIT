@@ -54,6 +54,7 @@ CI gates every PR on the following — please run them locally before requesting
 
 The quality bar for this repo, in short: every commit on `main` is signed (run `scripts/setup-git-signed.sh` once per worktree) and follows [Conventional Commits](https://www.conventionalcommits.org/); code is PowerShell 7.5+ in `Verb-Noun` style with no PS5.1 fallbacks; new behaviour ships with at least one test where the logic is testable without a desktop session, and UI-only paths are called out in the PR; and the CI gates in the table above are hard gates with zero tolerance — a finding is fixed in the same PR or the merge is blocked. The most load-bearing rules:
 
+- **Update the `Last updated:` line** in the `SnipIT.ps1` header (UTC, `YYYY-MM-DD HH:MM`) in every change to `SnipIT.ps1`; the pull-request check in `.github/workflows/test.yml` fails when the script changes and that line does not.
 - **PowerShell 7.5+ only.** No PS5.1 fallbacks, no `Add-Type` shims that only compile on Windows PowerShell.
 - **Functions: `Verb-Noun` PascalCase**, [approved verbs](https://learn.microsoft.com/powershell/scripting/developer/cmdlet/approved-verbs-for-windows-powershell-commands), `[CmdletBinding()]` + `param()` for any function with > 1 parameter.
 - **`SnipIT.ps1` is the single authoritative source.** Edit it directly — there is no generator, no build step, and no split sources to keep in sync. The XAML for every window lives inline in the script as here-strings.

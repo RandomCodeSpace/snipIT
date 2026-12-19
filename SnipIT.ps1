@@ -2,6 +2,7 @@
 <#
     SnipIT — professional snipping tool for Windows 11
     Pure PowerShell 7.5+ on .NET 9. No admin. No external dependencies.
+    Last updated: 2026-12-19 15:26 UTC
 
     Capture modes:
       Smart    Hover-highlight a window or drag a region, with a magnifier loupe

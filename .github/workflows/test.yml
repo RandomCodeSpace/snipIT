@@ -24,6 +24,18 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4.2.2
+      - name: Require the Last updated stamp to change with SnipIT.ps1
+        if: github.event_name == 'pull_request'
+        shell: bash
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          git fetch --no-tags --depth=1 origin "$BASE_REF"
+          if ! git diff --quiet FETCH_HEAD HEAD -- SnipIT.ps1 &&
+             [ "$(git show FETCH_HEAD:SnipIT.ps1 | grep -m1 'Last updated:')" = "$(grep -m1 'Last updated:' SnipIT.ps1)" ]; then
+            echo "::error file=SnipIT.ps1::SnipIT.ps1 changed, so update its 'Last updated:' header line to the current UTC time."
+            exit 1
+          fi
       - name: Install PowerShell 7.5.7
         shell: bash
         run: |

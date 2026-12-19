@@ -660,6 +660,14 @@ It 'sends the hotkey, the utility surfaces and Preview New through the coordinat
         if (-not $script:SnipITFlatSource.Contains($call)) { throw "SnipIT.ps1 no longer makes: $call" }
     }
 }
+It 'carries exactly one well-formed Last updated stamp in its header' {
+    $stamps = @([regex]::Matches($script:SnipITFlatSource, '(?m)^\s*Last updated: (\d{4}-\d{2}-\d{2} \d{2}:\d{2}) UTC\s*$'))
+    ShouldBe @([regex]::Matches($script:SnipITFlatSource, 'Last updated:')).Count 1
+    ShouldBe $stamps.Count 1
+    $parsed = [datetime]::MinValue
+    ShouldBeTrue ([datetime]::TryParseExact($stamps[0].Groups[1].Value, 'yyyy-MM-dd HH:mm',
+        [cultureinfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref]$parsed))
+}
 It 'opts WinForms into its colour mode before the first form exists' {
     # WinForms latches its palette when the first control is created.
     $optIn = $script:SnipITFlatSource.IndexOf('[void](Enable-SnipWinFormsColorMode)', [StringComparison]::Ordinal)
