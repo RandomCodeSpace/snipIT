@@ -2517,6 +2517,33 @@ Describe 'Display topology cache' {
         }
     }
 
+    It 'survives an empty monitor enumeration without caching the stand-in' {
+        $saved = $script:SnipDisplayTopologyCache
+        try {
+            $script:SnipDisplayTopologyCache = $null
+            $standIn = Get-SnipDisplayTopology -SkipNameLookup -EnumerateMonitors { @() }
+            Should-BeTrue ($null -eq $script:SnipDisplayTopologyCache)
+            $primary = [System.Windows.Forms.Screen]::PrimaryScreen
+            Should-Be @($standIn.Descriptors).Count 1
+            $only = @($standIn.Descriptors)[0]
+            Should-Be $only.Id $primary.DeviceName
+            Should-BeTrue $only.IsPrimary
+            Should-Be "$($only.X),$($only.Y),$($only.Width),$($only.Height)" `
+                "$($primary.Bounds.X),$($primary.Bounds.Y),$($primary.Bounds.Width),$($primary.Bounds.Height)"
+            Should-Be $only.WorkHeight $primary.WorkingArea.Height
+            Should-Be $standIn.VirtualPhysicalBounds.Width $primary.Bounds.Width
+
+            # With a good topology cached, an empty enumeration reuses it as is.
+            $good = Get-SnipDisplayTopology -SkipNameLookup
+            $cacheEntry = $script:SnipDisplayTopologyCache
+            $reused = Get-SnipDisplayTopology -SkipNameLookup -EnumerateMonitors { @() }
+            Should-BeTrue ([object]::ReferenceEquals($reused, $good))
+            Should-BeTrue ([object]::ReferenceEquals($script:SnipDisplayTopologyCache, $cacheEntry))
+        } finally {
+            $script:SnipDisplayTopologyCache = $saved
+        }
+    }
+
     It 'warms the capture path without throwing and leaves a named topology cached' {
         $script:SnipDisplayTopologyCache = $null
         $timings = Initialize-SnipCaptureWarmup

@@ -8179,13 +8179,44 @@ function Get-SnipDisplayTopology {
     # never leave a capture placed on a stale layout.
     # -SkipNameLookup is for the capture path: it never waits on WMI. A later
     # call without it rebuilds once to add the names.
+    # No monitors at all (a disconnected or locked session, a display driver
+    # mid-reset) is not an error: the last good topology is reused, or else
+    # the primary screen alone stands in, and neither is cached.
     [CmdletBinding()]
-    param([switch]$SkipNameLookup)
+    param(
+        [switch]$SkipNameLookup,
+        [scriptblock]$EnumerateMonitors = { [SnipCaptureNative]::GetMonitors() }
+    )
 
     Initialize-SnipCaptureNative
-    $monitors = [SnipCaptureNative]::GetMonitors()
-    $key = [SnipCaptureNative]::GetLayoutKey($monitors)
+    $monitors = [SnipCaptureNative+Monitor[]]@(& $EnumerateMonitors)
     $cache = $script:SnipDisplayTopologyCache
+    if ($monitors.Count -eq 0) {
+        if ($null -ne $cache) { return $cache.Topology }
+        $screen = [System.Windows.Forms.Screen]::PrimaryScreen
+        $center = [Native+POINT]::new()
+        $center.X = [int]($screen.Bounds.Left + [math]::Floor($screen.Bounds.Width / 2))
+        $center.Y = [int]($screen.Bounds.Top + [math]::Floor($screen.Bounds.Height / 2))
+        [uint32]$dpiX = 96
+        [uint32]$dpiY = 96
+        try {
+            $handle = [Native]::MonitorFromPoint($center, [Native]::MONITOR_DEFAULTTONEAREST)
+            if ([Native]::GetDpiForMonitor($handle, [Native]::MDT_EFFECTIVE_DPI,
+                    [ref]$dpiX, [ref]$dpiY) -ne 0) { $dpiX = 96; $dpiY = 96 }
+        } catch { $dpiX = 96; $dpiY = 96 }
+        $primary = [SnipCaptureNative+Monitor]::new()
+        $primary.DeviceName = [string]$screen.DeviceName
+        $primary.X = $screen.Bounds.X; $primary.Y = $screen.Bounds.Y
+        $primary.Width = $screen.Bounds.Width; $primary.Height = $screen.Bounds.Height
+        $primary.WorkX = $screen.WorkingArea.X; $primary.WorkY = $screen.WorkingArea.Y
+        $primary.WorkWidth = $screen.WorkingArea.Width
+        $primary.WorkHeight = $screen.WorkingArea.Height
+        $primary.DpiX = $dpiX; $primary.DpiY = $dpiY
+        $primary.IsPrimary = $true
+        return New-SnipDisplayTopology -MonitorDescriptors @(
+            Get-SnipMonitorDescriptors -Monitors @($primary) -SkipNameLookup)
+    }
+    $key = [SnipCaptureNative]::GetLayoutKey($monitors)
     if ($null -ne $cache -and [string]$cache.Key -ceq $key -and
         ($SkipNameLookup -or $cache.NamesResolved)) {
         return $cache.Topology
