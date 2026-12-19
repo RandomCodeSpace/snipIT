@@ -10165,90 +10165,46 @@ $null = Show-PreviewWindow -Bitmap $bmp -TestAction {
         }
     }
 
-    Describe 'Drawing: highlight' {
-        It 'produces an annotation with correct image-pixel coords at 1x zoom' {
-            $kit.State.Annotations.Clear()
-            & $kit.SetZoom 1.0
-            $kit.HighlightBtn.IsChecked = $true
-            $kit.State.ActiveColor = 'Yellow'
-
-            & $kit.BeginDraw 'highlight' ([System.Windows.Point]::new(100, 150))
-            & $kit.UpdateDraw              ([System.Windows.Point]::new(300, 350))
-            & $kit.FinishDraw
-
-            Should-Be $kit.State.Annotations.Count 1
-            $a = $kit.State.Annotations[0]
-            Should-Be $a.Kind  'Highlight'
-            Should-Be $a.Color 'Yellow'
-            Should-BeRect $a.Geometry '100,150,200,200'
-            $kit.HighlightBtn.IsChecked = $false
-        }
-    }
-
-    Describe 'Drawing: rect' {
-        It 'produces a rect annotation' {
-            $kit.State.Annotations.Clear()
-            & $kit.SetZoom 1.0
-            $kit.RectBtn.IsChecked = $true
-            $kit.State.ActiveColor = 'Coral'
-
-            & $kit.BeginDraw 'rect' ([System.Windows.Point]::new(50, 60))
-            & $kit.UpdateDraw         ([System.Windows.Point]::new(200, 260))
-            & $kit.FinishDraw
-
-            Should-Be $kit.State.Annotations.Count 1
-            $a = $kit.State.Annotations[0]
-            Should-Be $a.Kind 'Rectangle'
-            Should-Be $a.Color 'Coral'
-            Should-Be $a.Geometry.Width 150
-            Should-Be $a.Geometry.Height 200
-            $kit.RectBtn.IsChecked = $false
-        }
-    }
-
-    Describe 'Drawing: arrow' {
-        It 'produces an arrow annotation with start+delta' {
-            $kit.State.Annotations.Clear()
-            & $kit.SetZoom 1.0
-            $kit.ArrowBtn.IsChecked = $true
-            $kit.State.ActiveColor = 'Blue'
-
-            & $kit.BeginDraw 'arrow' ([System.Windows.Point]::new(100, 100))
-            & $kit.UpdateDraw          ([System.Windows.Point]::new(400, 300))
-            & $kit.FinishDraw
-
-            Should-Be $kit.State.Annotations.Count 1
-            $a = $kit.State.Annotations[0]
-            Should-Be $a.Kind 'Arrow'
-            Should-Be $a.Geometry.Start.X 100; Should-Be $a.Geometry.Start.Y 100
-            Should-Be $a.Geometry.End.X 400; Should-Be $a.Geometry.End.Y 300
-            $kit.ArrowBtn.IsChecked = $false
+    Describe 'Drawing tools record image-pixel geometry' {
+        # The HighlightLayer is in image-pixel coords regardless of zoom
+        # (LayoutTransform only affects rendering), so canvas positions equal
+        # image pixels 1:1 at any zoom.
+        It 'records highlight, rect and arrow drags at 1x and 2x zoom' {
+            foreach ($case in @(
+                    @{ Tool='highlight'; Button='HighlightBtn'; Zoom=1.0; Color='Yellow'; From=@(100,150); To=@(300,350); Kind='Highlight'; Rect='100,150,200,200' },
+                    @{ Tool='rect'; Button='RectBtn'; Zoom=1.0; Color='Coral'; From=@(50,60); To=@(200,260); Kind='Rectangle'; Rect='50,60,150,200' },
+                    @{ Tool='arrow'; Button='ArrowBtn'; Zoom=1.0; Color='Blue'; From=@(100,100); To=@(400,300); Kind='Arrow'; Line='100,100>400,300' },
+                    @{ Tool='highlight'; Button='HighlightBtn'; Zoom=2.0; Color='Yellow'; From=@(10,20); To=@(110,120); Kind='Highlight'; Rect='10,20,100,100' })) {
+                $label = "$($case.Tool) at $($case.Zoom)x"
+                try {
+                    $kit.State.Annotations.Clear()
+                    & $kit.SetZoom $case.Zoom
+                    $kit.($case.Button).IsChecked = $true
+                    $kit.State.ActiveColor = $case.Color
+                    & $kit.BeginDraw $case.Tool ([System.Windows.Point]::new($case.From[0], $case.From[1]))
+                    & $kit.UpdateDraw ([System.Windows.Point]::new($case.To[0], $case.To[1]))
+                    & $kit.FinishDraw
+                    Should-Be $kit.State.Annotations.Count 1
+                    $a = $kit.State.Annotations[0]
+                    Should-Be $a.Kind $case.Kind
+                    Should-Be $a.Color $case.Color
+                    if ($case.ContainsKey('Rect')) { Should-BeRect $a.Geometry $case.Rect }
+                    else {
+                        Should-Be "$($a.Geometry.Start.X),$($a.Geometry.Start.Y)>$($a.Geometry.End.X),$($a.Geometry.End.Y)" $case.Line
+                    }
+                } catch { throw "[$label] $($_.Exception.Message)" }
+                finally { $kit.($case.Button).IsChecked = $false }
+            }
         }
         It 'discards arrows shorter than 6 canvas units' {
             $kit.State.Annotations.Clear()
+            & $kit.SetZoom 1.0
             $kit.ArrowBtn.IsChecked = $true
             & $kit.BeginDraw 'arrow' ([System.Windows.Point]::new(100, 100))
             & $kit.UpdateDraw          ([System.Windows.Point]::new(102, 101))
             & $kit.FinishDraw
             Should-Be $kit.State.Annotations.Count 0
             $kit.ArrowBtn.IsChecked = $false
-        }
-    }
-
-    Describe 'Drawing at zoom != 1 maps to image-pixel coords' {
-        It 'at 2x zoom, canvas-pixel drag 100px=> 100 image pixels (Canvas is in natural coords)' {
-            # The HighlightLayer is in image-pixel coords regardless of zoom
-            # (LayoutTransform only affects rendering). So BeginDraw/UpdateDraw
-            # positions in canvas space equal image pixels 1:1.
-            $kit.State.Annotations.Clear()
-            & $kit.SetZoom 2.0
-            $kit.HighlightBtn.IsChecked = $true
-            & $kit.BeginDraw 'highlight' ([System.Windows.Point]::new(10, 20))
-            & $kit.UpdateDraw              ([System.Windows.Point]::new(110, 120))
-            & $kit.FinishDraw
-            $a = $kit.State.Annotations[0]
-            Should-BeRect $a.Geometry '10,20,100,100'
-            $kit.HighlightBtn.IsChecked = $false
         }
     }
 
