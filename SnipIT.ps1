@@ -9132,23 +9132,25 @@ public sealed class SnipOverlaySession : IDisposable
         return -1;
     }
 
+    // Top-level windows front to back, found the way the WPF overlay's hit
+    // test found them: WindowFromPoint, GetAncestor and a GetWindow walk.
     public static SnipOverlayWindowEntry[] SnapshotWindows(IntPtr[] exclude)
     {
         var excluded = new HashSet<IntPtr>(exclude ?? new IntPtr[0]);
         var list = new List<SnipOverlayWindowEntry>();
-        SnipOverlayNative.EnumWindows((hwnd, lParam) =>
+        IntPtr hwnd = SnipOverlayNative.WindowFromPoint(new SnipOverlayNative.POINT());
+        if (hwnd != IntPtr.Zero) hwnd = SnipOverlayNative.GetAncestor(hwnd, 2);  // GA_ROOT
+        if (hwnd != IntPtr.Zero) hwnd = SnipOverlayNative.GetWindow(hwnd, 0);    // GW_HWNDFIRST
+        for (int guard = 0; hwnd != IntPtr.Zero && guard < 8192; guard++, hwnd = SnipOverlayNative.GetWindow(hwnd, 2))  // GW_HWNDNEXT
         {
-            if (excluded.Contains(hwnd) || !SnipOverlayNative.IsWindowVisible(hwnd) || SnipOverlayNative.IsIconic(hwnd)) return true;
+            if (excluded.Contains(hwnd) || !SnipOverlayNative.IsWindowVisible(hwnd) || SnipOverlayNative.IsIconic(hwnd)) continue;
             int cloaked = 0;
-            if (SnipOverlayNative.DwmGetWindowAttribute(hwnd, 14, out cloaked, 4) == 0 && cloaked != 0) return true;
-            long exStyle = SnipOverlayNative.GetWindowLongPtr(hwnd, -20).ToInt64();
-            if ((exStyle & 0x20) != 0) return true;  // WS_EX_TRANSPARENT: clicks fall through it
+            if (SnipOverlayNative.DwmGetWindowAttribute(hwnd, 14, out cloaked, 4) == 0 && cloaked != 0) continue;
             SnipOverlayNative.RECT r;
-            if (SnipOverlayNative.DwmGetWindowAttribute(hwnd, 9, out r, 16) != 0 && !SnipOverlayNative.GetWindowRect(hwnd, out r)) return true;
-            if (r.Right <= r.Left || r.Bottom <= r.Top) return true;
+            if (SnipOverlayNative.DwmGetWindowAttribute(hwnd, 9, out r, 16) != 0 && !SnipOverlayNative.GetWindowRect(hwnd, out r)) continue;
+            if (r.Right <= r.Left || r.Bottom <= r.Top) continue;
             list.Add(new SnipOverlayWindowEntry { Hwnd = hwnd, Bounds = Rectangle.FromLTRB(r.Left, r.Top, r.Right, r.Bottom) });
-            return true;
-        }, IntPtr.Zero);
+        }
         return list.ToArray();
     }
 
@@ -9953,7 +9955,6 @@ public static class SnipOverlayNative
     }
 
     delegate IntPtr WndProcDelegate(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam);
-    public delegate bool EnumWindowsProc(IntPtr hwnd, IntPtr lParam);
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
     struct WNDCLASSEX
@@ -10011,8 +10012,9 @@ public static class SnipOverlayNative
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hwnd, out RECT rect);
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hwnd);
     [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hwnd);
-    [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc callback, IntPtr lParam);
-    [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW")] public static extern IntPtr GetWindowLongPtr(IntPtr hwnd, int index);
+    [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(POINT point);
+    [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
+    [DllImport("user32.dll")] public static extern IntPtr GetWindow(IntPtr hwnd, uint command);
     [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam);
     [DllImport("user32.dll")] static extern IntPtr LoadCursor(IntPtr instance, IntPtr name);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern IntPtr GetModuleHandle(string name);
