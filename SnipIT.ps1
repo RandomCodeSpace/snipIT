@@ -5926,6 +5926,40 @@ function Invoke-SnipPreviewTransfer {
         $errorRecord = $surfaceResult.ErrorRecord
     } catch {
         $result = 'Failed'
+# Asks a surface to close with -Result: through its Close scriptblock, or its
+# Close() method with RequestedResult set first. $false when it has neither.
+function Close-SnipSurfaceObject {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] $Surface, [Parameter(Mandatory)] [string]$Result)
+
+    $closeProperty = $Surface.PSObject.Properties['Close']
+    if ($null -ne $closeProperty -and $closeProperty.Value -is [scriptblock]) {
+        & $closeProperty.Value $Result
+        return $true
+    }
+    if ($null -eq $Surface.PSObject.Methods['Close']) { return $false }
+    $requestedProperty = $Surface.PSObject.Properties['RequestedResult']
+    if ($null -ne $requestedProperty) { $requestedProperty.Value = $Result }
+    $Surface.Close()
+    $true
+}
+
+# Promotes the pending request and pumps it, or with none pending leaves the
+# coordinator in -IdlePhase.
+function Start-SnipPendingRequest {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] $Coordinator, [string]$IdlePhase = 'Idle')
+
+    if ($null -eq $Coordinator.PendingRequest) {
+        $Coordinator.Phase = $IdlePhase
+        return
+    }
+    $Coordinator.ActiveRequest = $Coordinator.PendingRequest
+    $Coordinator.PendingRequest = $null
+    $Coordinator.Phase = 'CaptureStarting'
+    Send-SnipCapturePump -Coordinator $Coordinator
+}
+
         $errorRecord = $_
     } finally {
         if (-not $ownership.Accepted) {
@@ -5956,14 +5990,7 @@ function Set-SnipAuxiliarySurface {
         $closeResult = if ($Coordinator.ShutdownRequested -or
             $Coordinator.Phase -eq 'ShuttingDown') { 'Shutdown' } else { 'Preempted' }
         try {
-            $closeProperty = $Surface.PSObject.Properties['Close']
-            if ($null -ne $closeProperty -and $closeProperty.Value -is [scriptblock]) {
-                & $closeProperty.Value $closeResult
-            } elseif ($null -ne $Surface.PSObject.Methods['Close']) {
-                $requestedProperty = $Surface.PSObject.Properties['RequestedResult']
-                if ($null -ne $requestedProperty) { $requestedProperty.Value = $closeResult }
-                $Surface.Close()
-            }
+            [void](Close-SnipSurfaceObject -Surface $Surface -Result $closeResult)
         } catch {
             $Coordinator.LastError = $_
         }
@@ -6008,16 +6035,8 @@ function Close-SnipActiveSurface {
         Invoke-SnipCancelDelay -Coordinator $Coordinator
         $Coordinator.LastResult = $Result
         $Coordinator.ActiveRequest = $null
-        if ($null -ne $Coordinator.PendingRequest) {
-            $Coordinator.ActiveRequest = $Coordinator.PendingRequest
-            $Coordinator.PendingRequest = $null
-            $Coordinator.Phase = 'CaptureStarting'
-            Send-SnipCapturePump -Coordinator $Coordinator
-        } elseif ($Result -eq 'Shutdown') {
-            $Coordinator.Phase = 'ShuttingDown'
-        } else {
-            $Coordinator.Phase = 'Idle'
-        }
+        Start-SnipPendingRequest -Coordinator $Coordinator `
+            -IdlePhase $(if ($Result -eq 'Shutdown') { 'ShuttingDown' } else { 'Idle' })
         return $true
     }
 
@@ -6030,14 +6049,7 @@ function Close-SnipActiveSurface {
 
     $Coordinator.SurfaceCloseRequested = $true
     try {
-        $closeProperty = $surface.PSObject.Properties['Close']
-        if ($null -ne $closeProperty -and $closeProperty.Value -is [scriptblock]) {
-            & $closeProperty.Value $Result
-        } elseif ($null -ne $surface.PSObject.Methods['Close']) {
-            $requestedProperty = $surface.PSObject.Properties['RequestedResult']
-            if ($null -ne $requestedProperty) { $requestedProperty.Value = $Result }
-            $surface.Close()
-        } else {
+        if (-not (Close-SnipSurfaceObject -Surface $surface -Result $Result)) {
             $Coordinator.SurfaceCloseRequested = $false
             return $false
         }
@@ -6102,15 +6114,7 @@ function Complete-SnipSurface {
         Send-SnipCapturePump -Coordinator $Coordinator
         return
     }
-
-    if ($null -ne $Coordinator.PendingRequest) {
-        $Coordinator.ActiveRequest = $Coordinator.PendingRequest
-        $Coordinator.PendingRequest = $null
-        $Coordinator.Phase = 'CaptureStarting'
-        Send-SnipCapturePump -Coordinator $Coordinator
-    } else {
-        $Coordinator.Phase = 'Idle'
-    }
+    Start-SnipPendingRequest -Coordinator $Coordinator
 }
 
 function Stop-SnipCaptureCoordinator {
@@ -6142,15 +6146,8 @@ function Invoke-SnipCapturePump {
     if ($Coordinator.ShutdownRequested) { return }
 
     if ($Coordinator.Phase -eq 'Recovering') {
-        if ($null -ne $Coordinator.PendingRequest) {
-            $Coordinator.ActiveRequest = $Coordinator.PendingRequest
-            $Coordinator.PendingRequest = $null
-            $Coordinator.Phase = 'CaptureStarting'
-            Send-SnipCapturePump -Coordinator $Coordinator
-        } else {
-            $Coordinator.ActiveRequest = $null
-            $Coordinator.Phase = 'Idle'
-        }
+        $Coordinator.ActiveRequest = $null
+        Start-SnipPendingRequest -Coordinator $Coordinator
         return
     }
     if ($Coordinator.Phase -ne 'CaptureStarting' -or
