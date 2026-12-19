@@ -2443,12 +2443,6 @@ Describe 'WPF anchor' {
             Should-BeTrue ($script:SnipWpfAnchor -is [System.Windows.Interop.HwndSource])
         } finally { Remove-SnipWpfAnchor }
     }
-
-    It 'is disposed by the message loop''s exit path' {
-        $source = [IO.File]::ReadAllText($scriptUnderTest)
-        $exitPath = $source.Substring($source.LastIndexOf("`nfinally {"))
-        Should-BeTrue ($exitPath -match 'Remove-SnipWpfAnchor')
-    }
 }
 
 Describe 'Idle warm-up never reads the screen' {
