@@ -92,7 +92,6 @@ public static class Native {
         int x, int y, int width, int height, uint flags);
     public const int SW_HIDE   = 0;
     public const int SW_SHOWNA = 8;   // show without activating (don't steal focus)
-    public static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
     public const uint SWP_NOZORDER = 0x0004;
     public const uint SWP_NOACTIVATE = 0x0010;
     public const uint SWP_SHOWWINDOW = 0x0040;
@@ -10333,8 +10332,7 @@ function Show-SmartOverlaySet {
     try {
         if ($null -eq $overlayServices) {
             $overlayServices = [pscustomobject][ordered]@{
-                GetMonitorDescriptors = { @(Get-SnipMonitorDescriptors) }
-                GetVirtualBounds = { Get-VirtualScreenBounds }
+                GetDisplayTopology = { Get-SnipDisplayTopology -SkipNameLookup }
                 HideWindows = $HideWindows
                 RestoreWindows = $RestoreWindows
                 CaptureSnapshot = $CaptureFactory
@@ -10346,20 +10344,6 @@ function Show-SmartOverlaySet {
                 GetForegroundWindow = { [Native]::GetForegroundWindow() }
                 GetUtcNow = { [datetime]::UtcNow }
                 WriteDiagnostic = { param($message) Write-SnipDiag -Message $message }
-                PositionWindow = {
-                    param($hwnd,$layout)
-                    if (-not [Native]::SetWindowPos(
-                            $hwnd, [Native]::HWND_TOPMOST,
-                            [int]$layout.PhysicalX, [int]$layout.PhysicalY,
-                            [int]$layout.PhysicalWidth, [int]$layout.PhysicalHeight,
-                            [Native]::SWP_NOACTIVATE)) {
-                        $nativeError = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
-                        throw [ComponentModel.Win32Exception]::new(
-                            $nativeError,
-                            "SetWindowPos failed for monitor '$($layout.Id)'.")
-                    }
-                    $true
-                }
                 RegisterWindow = { param($hwnd) Register-SelfWindowHandle -Hwnd $hwnd }
                 UnregisterWindow = { param($hwnd) Unregister-SelfWindowHandle -Hwnd $hwnd }
                 HighContrast = [bool][System.Windows.SystemParameters]::HighContrast
@@ -10367,29 +10351,17 @@ function Show-SmartOverlaySet {
             }
         }
 
-        $topologyWasSupplied = $null -ne $DisplayTopology
         $requiredServices = @('HideWindows','RestoreWindows','CaptureSnapshot',
-            'GetWindowSnapshot','GetOwnWindowHandles','PositionWindow',
-            'RegisterWindow','UnregisterWindow','HighContrast')
-        if (-not $topologyWasSupplied) {
-            $requiredServices = @('GetMonitorDescriptors','GetVirtualBounds') + $requiredServices
-        }
+            'GetWindowSnapshot','GetOwnWindowHandles','RegisterWindow','UnregisterWindow','HighContrast')
+        if ($null -eq $DisplayTopology) { $requiredServices += 'GetDisplayTopology' }
         foreach ($name in $requiredServices) {
             [void](Get-SnipOverlayService -Services $overlayServices -Name $name)
         }
-        if ($topologyWasSupplied) {
-            $layouts = @($DisplayTopology.Layouts)
-            $virtualBounds = $DisplayTopology.VirtualPhysicalBounds
-        } else {
-            $getDescriptors = Get-SnipOverlayService -Services $overlayServices `
-                -Name GetMonitorDescriptors
-            $descriptors = @(& $getDescriptors)
-            $layouts = @(Get-SnipMonitorLayouts -MonitorDescriptors $descriptors)
-            $getVirtualBounds = Get-SnipOverlayService -Services $overlayServices `
-                -Name GetVirtualBounds
-            $virtualOutput = @(& $getVirtualBounds)
-            $virtualBounds = if ($virtualOutput.Count) { $virtualOutput[-1] } else { $null }
+        if ($null -eq $DisplayTopology) {
+            $DisplayTopology = & (Get-SnipOverlayService -Services $overlayServices -Name GetDisplayTopology)
         }
+        $layouts = @($DisplayTopology.Layouts)
+        $virtualBounds = $DisplayTopology.VirtualPhysicalBounds
         if ($null -eq $virtualBounds) {
             throw [InvalidOperationException]::new('Virtual screen bounds are unavailable.')
         }
@@ -10476,19 +10448,13 @@ function Show-SmartOverlaySet {
 
         if ($showSurface -and -not $context.Closing) {
             # Created here, under the calling thread's DPI context, so the
-            # physical bounds mean the same thing they meant to the topology.
+            # physical bounds CreateWindowEx gets mean the same thing they
+            # meant to the topology.
             $session.CreateWindows()
             $register = Get-SnipOverlayService -Services $overlayServices -Name RegisterWindow
-            $position = Get-SnipOverlayService -Services $overlayServices -Name PositionWindow
-            for ($index = 0; $index -lt $session.Windows.Length; $index++) {
-                $hwnd = $session.Windows[$index].Hwnd
-                $registered.Add($hwnd)
-                & $register $hwnd | Out-Null
-                $positioned = @(& $position $hwnd $layouts[$index])
-                if ($positioned.Count -gt 0 -and $positioned[-1] -is [bool] -and -not $positioned[-1]) {
-                    throw [InvalidOperationException]::new(
-                        "SetWindowPos failed for monitor '$($layouts[$index].Id)'.")
-                }
+            foreach ($window in $session.Windows) {
+                $registered.Add($window.Hwnd)
+                & $register $window.Hwnd | Out-Null
             }
             $session.Start($session.ReadPointer())
 

@@ -2793,7 +2793,6 @@ function New-SnipOverlayTestFixture {
         HoverWidth = 400
         OwnRegistryHandles = @()
         OwnRegistryReads = 0
-        PositionCalls = 0
         # The hover targets, front to back, as the window snapshot reports
         # them. $null means the one default window from HoverWidth.
         WindowEntries = $null
@@ -2805,12 +2804,9 @@ function New-SnipOverlayTestFixture {
         Diagnostics = [System.Collections.ArrayList]::new()
     }
     $services = [pscustomobject][ordered]@{
-        GetMonitorDescriptors = {
-            @($state.MonitorDescriptors)
+        GetDisplayTopology = {
+            New-SnipDisplayTopology -MonitorDescriptors @($state.MonitorDescriptors)
         }.GetNewClosure()
-        GetVirtualBounds = {
-            [pscustomobject][ordered]@{ X=-1600; Y=0; Width=3520; Height=1080 }
-        }
         HideWindows = {
             $state.HideCount++
             @('utility-window')
@@ -2850,11 +2846,6 @@ function New-SnipOverlayTestFixture {
         WriteDiagnostic = {
             param($message)
             [void]$state.Diagnostics.Add([string]$message)
-        }.GetNewClosure()
-        PositionWindow = {
-            param($hwnd,$layout)
-            $state.PositionCalls++
-            $true
         }.GetNewClosure()
         RegisterWindow = {
             param($hwnd)
@@ -3587,7 +3578,6 @@ Describe 'Per-monitor Smart overlay set' {
         Should-Be $fixture.State.Snapshot.DisposeCount 1
         Should-Be (($fixture.State.RegisterHandles | Sort-Object) -join ',') (($observed.Hwnds | Sort-Object) -join ',')
         Should-Be $fixture.State.UnregisterHandles.Count 2
-        Should-Be $fixture.State.PositionCalls 2
         Should-Be ($observed.Rects -join ';') '-1600,0,0,900;0,0,1920,1080'
         Should-Be $observed.Visible.Count 0
         foreach ($window in $observed.Session.Windows) { Should-BeTrue $window.Closed }
@@ -4556,7 +4546,6 @@ Describe 'Per-monitor Smart overlay set' {
         Should-Be $result.Result 'Preempted'
         Should-Be $fixture.State.RegisterHandles.Count 0
         Should-Be $fixture.State.UnregisterHandles.Count 0
-        Should-Be $fixture.State.PositionCalls 0
         Should-Be $fixture.State.Snapshot.DisposeCount 1
         foreach ($window in $observed.Session.Windows) {
             Should-BeFalse $window.Created
@@ -4581,42 +4570,6 @@ Describe 'Per-monitor Smart overlay set' {
         Should-Be $fixture.State.UnregisterHandles.Count 1
         Should-Be $fixture.State.Snapshot.DisposeCount 1
         foreach ($window in $observed.Session.Windows) { Should-BeTrue $window.Closed }
-    }
-
-    It 'fails and cleans the complete overlay set when physical HWND positioning fails' {
-        foreach ($failureMode in 'False','Throw') {
-            $fixture = New-SnipOverlayTestFixture
-            $fixture.State.TestActionRuns = 0
-            $observed = @{ Session=$null }
-            $fixture.Services.PositionWindow = {
-                param($hwnd,$layout)
-                $fixture.State.PositionCalls++
-                if ($failureMode -eq 'Throw') { throw "SetWindowPos failed for monitor '$($layout.Id)'." }
-                $false
-            }.GetNewClosure()
-            $result = Show-SmartOverlay -Services $fixture.Services `
-                -OnSurfaceReady {
-                    param($surface)
-                    $observed.Session = $surface.Session
-                    $true
-                }.GetNewClosure() `
-                -TestAction {
-                    param($kit)
-                    $fixture.State.TestActionRuns++
-                    & $kit.Cancel
-                }.GetNewClosure()
-
-            Should-Be $result.Result 'Failed'
-            Should-Be $fixture.State.PositionCalls 1
-            Should-Be $fixture.State.TestActionRuns 0
-            Should-BeTrue ($result.ErrorRecord.Exception.Message -match
-                'SetWindowPos.*left-125')
-            Should-Be $fixture.State.Snapshot.DisposeCount 1
-            Should-BeGreaterThan $fixture.State.RegisterHandles.Count 0
-            Should-Be $fixture.State.UnregisterHandles.Count `
-                $fixture.State.RegisterHandles.Count
-            foreach ($window in $observed.Session.Windows) { Should-BeTrue $window.Closed }
-        }
     }
 
     It 'fails the capture with the fault when a native overlay callback throws' {
