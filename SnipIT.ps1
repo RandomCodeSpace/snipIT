@@ -10429,9 +10429,16 @@ function Show-SmartOverlaySet {
         [scriptblock]$OnSurfaceReady,
         $Services,
         [scriptblock]$TestAction,
-        [scriptblock]$HideWindows,
-        [scriptblock]$RestoreWindows,
-        [scriptblock]$CaptureFactory,
+        [scriptblock]$HideWindows = { Hide-OwnSnipITWindowsForCapture },
+        [scriptblock]$RestoreWindows = {
+            param($hidden)
+            Show-OwnSnipITWindowsForCapture -Hidden $hidden
+        },
+        [scriptblock]$CaptureFactory = {
+            param($bounds)
+            New-ScreenBitmap -X $bounds.X -Y $bounds.Y `
+                -Width $bounds.Width -Height $bounds.Height
+        },
         $DisplayTopology,
         [timespan]$IdleTimeout = ([timespan]::FromSeconds(20))
     )
@@ -10686,43 +10693,14 @@ function Show-SmartOverlaySet {
     }
 }
 
-function Show-SmartOverlay {
-    [CmdletBinding()]
-    param(
-        [scriptblock]$OnSurfaceReady,
-        $Services,
-        [scriptblock]$TestAction,
-        [scriptblock]$HideWindows = { Hide-OwnSnipITWindowsForCapture },
-        [scriptblock]$RestoreWindows = {
-            param($hidden)
-            Show-OwnSnipITWindowsForCapture -Hidden $hidden
-        },
-        [scriptblock]$CaptureFactory = {
-            param($bounds)
-            New-ScreenBitmap -X $bounds.X -Y $bounds.Y `
-                -Width $bounds.Width -Height $bounds.Height
-        },
-        $DisplayTopology,
-        [timespan]$IdleTimeout = ([timespan]::FromSeconds(20))
-    )
-
-    Show-SmartOverlaySet -OnSurfaceReady $OnSurfaceReady `
-        -Services $Services -TestAction $TestAction `
-        -HideWindows $HideWindows -RestoreWindows $RestoreWindows `
-        -CaptureFactory $CaptureFactory `
-        -DisplayTopology $DisplayTopology -IdleTimeout $IdleTimeout
-}
-
 function New-SnipRuntimeCaptureServices {
     [CmdletBinding()]
     param(
         [scriptblock]$SmartOverlay = {
             param($onSurfaceReady,$coordinator,$request,$displayTopology)
-            Show-SmartOverlay -OnSurfaceReady $onSurfaceReady `
+            Show-SmartOverlaySet -OnSurfaceReady $onSurfaceReady `
                 -DisplayTopology $displayTopology
         },
-        # Accepted and ignored: the topology carries the virtual bounds.
-        [scriptblock]$GetVirtualBounds,
         [scriptblock]$GetTopology,
         [scriptblock]$ResolveWindow = {
             $foreground = [Native]::GetForegroundWindow()

@@ -3024,7 +3024,7 @@ function Invoke-SnipSeamDrag {
 
     $Fixture.State.CursorX = -500
     $Fixture.State.CursorY = 100
-    $result = Show-SmartOverlay -Services $Fixture.Services -TestAction {
+    $result = Show-SmartOverlaySet -Services $Fixture.Services -TestAction {
         param($kit)
         $left = Get-SnipOverlayTestWindow $kit 'left-125'
         $primary = Get-SnipOverlayTestWindow $kit 'primary-100'
@@ -3044,7 +3044,7 @@ function Invoke-SnipSeamDrag {
 Describe 'Smart overlay snapshot ownership' {
     It 'restores hidden windows when snapshot allocation fails' {
         $state = @{ Hidden = 0; Restored = 0 }
-        $result = Show-SmartOverlay `
+        $result = Show-SmartOverlaySet `
             -HideWindows { $state.Hidden++; @('own-window') }.GetNewClosure() `
             -RestoreWindows { param($hidden) $state.Restored++; Should-Be @($hidden)[0] 'own-window' }.GetNewClosure() `
             -CaptureFactory { param($bounds) throw 'snapshot failed' }
@@ -3057,7 +3057,7 @@ Describe 'Smart overlay snapshot ownership' {
     It 'disposes the virtual snapshot once when reading the hover targets fails' {
         $fixture = New-SnipOverlayTestFixture
         $fixture.Services.GetWindowSnapshot = { param($ownHandles) throw 'window enumeration failed' }
-        $result = Show-SmartOverlay -Services $fixture.Services -TestAction {
+        $result = Show-SmartOverlaySet -Services $fixture.Services -TestAction {
             throw 'test action must not run'
         }
 
@@ -3071,7 +3071,7 @@ Describe 'Smart overlay snapshot ownership' {
     It 'releases the snapshot as soon as the native session holds its pixels' {
         $fixture = New-SnipOverlayTestFixture
         $observed = @{ DisposedDuringSession = $null }
-        $result = Show-SmartOverlay -Services $fixture.Services -TestAction {
+        $result = Show-SmartOverlaySet -Services $fixture.Services -TestAction {
             param($kit)
             $observed.DisposedDuringSession = $fixture.State.Snapshot.DisposeCount
             & $kit.Cancel
@@ -3085,7 +3085,7 @@ Describe 'Smart overlay snapshot ownership' {
     It 'skips the modal overlay when surface readiness declines it' {
         $snapshot = New-OwnershipProbe -Id declined-smart-surface
         $state = @{ ReadyCount = 0 }
-        $result = Show-SmartOverlay `
+        $result = Show-SmartOverlaySet `
             -HideWindows { @() } `
             -RestoreWindows { param($hidden) } `
             -CaptureFactory { param($bounds) $snapshot }.GetNewClosure() `
@@ -3508,7 +3508,7 @@ Describe 'Per-monitor Smart overlay set' {
     It 'creates one registered HWND per monitor around one shared frozen session' {
         $fixture = New-SnipOverlayTestFixture
         $observed = @{ Session=$null; Hwnds=$null; Rects=$null; Visible=$null }
-        $result = Show-SmartOverlay -Services $fixture.Services -TestAction {
+        $result = Show-SmartOverlaySet -Services $fixture.Services -TestAction {
             param($kit)
             $observed.Session = $kit.Session
             Should-Be $kit.Session.Windows.Length 2
@@ -3541,7 +3541,7 @@ Describe 'Per-monitor Smart overlay set' {
         $fixture = New-SnipOverlayTestFixture
         $fixture.State.CursorX = 100
         $observed = @{}
-        $result = Show-SmartOverlay -Services $fixture.Services -TestAction {
+        $result = Show-SmartOverlaySet -Services $fixture.Services -TestAction {
             param($kit)
             $session = $kit.Session
             $primary = Get-SnipOverlayTestWindow $kit 'primary-100'
@@ -3587,7 +3587,7 @@ Describe 'Per-monitor Smart overlay set' {
     It 'hands the live own-window registry to the hover snapshot once, at capture time' {
         $fixture = New-SnipOverlayTestFixture
         $fixture.State.OwnRegistryHandles = @([IntPtr]777, [IntPtr]888)
-        $result = Show-SmartOverlay -Services $fixture.Services -TestAction {
+        $result = Show-SmartOverlaySet -Services $fixture.Services -TestAction {
             param($kit)
             & $kit.Cancel
         }.GetNewClosure()
@@ -3602,7 +3602,7 @@ Describe 'Per-monitor Smart overlay set' {
         $fixture = New-SnipOverlayTestFixture
         $fixture.State.CursorX = 100
         $fixture.State.CursorY = 100
-        $result = Show-SmartOverlay -Services $fixture.Services -TestAction {
+        $result = Show-SmartOverlaySet -Services $fixture.Services -TestAction {
             param($kit)
             & $kit.QueuePointer
             & $kit.RenderTick
@@ -3623,7 +3623,7 @@ Describe 'Per-monitor Smart overlay set' {
             [pscustomobject]@{ Hwnd=[IntPtr]4200; X=40; Y=60; Width=640; Height=360 },
             [pscustomobject]@{ Hwnd=[IntPtr]4100; X=-200; Y=40; Width=400; Height=300 }
         )
-        $result = Show-SmartOverlay -Services $fixture.Services -TestAction {
+        $result = Show-SmartOverlaySet -Services $fixture.Services -TestAction {
             param($kit)
             & $kit.QueuePointer
             & $kit.RenderTick
@@ -3644,7 +3644,7 @@ Describe 'Per-monitor Smart overlay set' {
     It 'shares one physical drag across windows and uses cursor position while captured' {
         $fixture = New-SnipOverlayTestFixture
         $observed = @{ Parts=$null; Selection=$null }
-        $result = Show-SmartOverlay -Services $fixture.Services -TestAction {
+        $result = Show-SmartOverlaySet -Services $fixture.Services -TestAction {
             param($kit)
             $fixture.State.CursorX = -500
             $fixture.State.CursorY = 100
@@ -3679,7 +3679,7 @@ Describe 'Per-monitor Smart overlay set' {
         $snapshot.SetPixel(2099, 599, [System.Drawing.Color]::FromArgb(255, 0, 0, 250))
         $snapshot.SetPixel(1099, 100, [System.Drawing.Color]::FromArgb(255, 0, 250, 0))
         $fixture.State.Snapshot = $snapshot
-        $result = Show-SmartOverlay -Services $fixture.Services -TestAction {
+        $result = Show-SmartOverlaySet -Services $fixture.Services -TestAction {
             param($kit)
             $fixture.State.CursorX = -500
             $fixture.State.CursorY = 100
@@ -3716,7 +3716,7 @@ Describe 'Per-monitor Smart overlay set' {
     It 'cancels the whole capture when any one overlay closes (Alt+F4 on a secondary)' {
         $fixture = New-SnipOverlayTestFixture
         $observed = @{ Closing=$null; Closed=$null }
-        $result = Show-SmartOverlay -Services $fixture.Services -TestAction {
+        $result = Show-SmartOverlaySet -Services $fixture.Services -TestAction {
             param($kit)
             $secondary = Get-SnipOverlayTestWindow $kit 'left-125'
             [void][SnipTestNative]::SendMessage($secondary.Hwnd, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)
@@ -3807,7 +3807,7 @@ Describe 'Per-monitor Smart overlay set' {
     It 'clamps the loupe inside every monitor at all four physical edges' {
         $fixture = New-SnipOverlayTestFixture
         $checks = [System.Collections.ArrayList]::new()
-        $result = Show-SmartOverlay -Services $fixture.Services -TestAction {
+        $result = Show-SmartOverlaySet -Services $fixture.Services -TestAction {
             param($kit)
             foreach ($window in $kit.Session.Windows) {
                 $bounds = $window.Bounds
@@ -3843,7 +3843,7 @@ Describe 'Per-monitor Smart overlay set' {
     It 'moves the loupe away from the active physical selection when space exists' {
         $fixture = New-SnipOverlayTestFixture
         $observed = @{ Selection=$null; Loupe=$null }
-        $result = Show-SmartOverlay -Services $fixture.Services -TestAction {
+        $result = Show-SmartOverlaySet -Services $fixture.Services -TestAction {
             param($kit)
             $primary = Get-SnipOverlayTestWindow $kit 'primary-100'
             $fixture.State.CursorX = 1000
@@ -3876,7 +3876,7 @@ Describe 'Per-monitor Smart overlay set' {
         }
         $fixture.State.Snapshot = $snapshot
         $observed = @{ Bitmap=$null; Loupe=$null }
-        $result = Show-SmartOverlay -Services $fixture.Services -TestAction {
+        $result = Show-SmartOverlaySet -Services $fixture.Services -TestAction {
             param($kit)
             $primary = Get-SnipOverlayTestWindow $kit 'primary-100'
             $fixture.State.CursorX = 900
@@ -3924,7 +3924,7 @@ Describe 'Per-monitor Smart overlay set' {
         $fixture.State.CursorX = 100
         $fixture.State.CursorY = 100
         $observed = @{}
-        $result = Show-SmartOverlay -Services $fixture.Services -TestAction {
+        $result = Show-SmartOverlaySet -Services $fixture.Services -TestAction {
             param($kit)
             $primary = Get-SnipOverlayTestWindow $kit 'primary-100'
             $left = Get-SnipOverlayTestWindow $kit 'left-125'
@@ -4029,7 +4029,7 @@ Describe 'Per-monitor Smart overlay set' {
         $fixture = New-SnipOverlayTestFixture
         $fixture.State.CursorX = 100
         $fixture.State.CursorY = 100
-        $result = Show-SmartOverlay -Services $fixture.Services -TestAction {
+        $result = Show-SmartOverlaySet -Services $fixture.Services -TestAction {
             param($kit)
             $left = Get-SnipOverlayTestWindow $kit 'left-125'
             $primary = Get-SnipOverlayTestWindow $kit 'primary-100'
@@ -4056,7 +4056,7 @@ Describe 'Per-monitor Smart overlay set' {
         $fixture = New-SnipOverlayTestFixture
         $fixture.State.CursorX = 100
         $fixture.State.CursorY = 100
-        $result = Show-SmartOverlay -Services $fixture.Services -TestAction {
+        $result = Show-SmartOverlaySet -Services $fixture.Services -TestAction {
             param($kit)
             $left = Get-SnipOverlayTestWindow $kit 'left-125'
             $primary = Get-SnipOverlayTestWindow $kit 'primary-100'
@@ -4084,7 +4084,7 @@ Describe 'Per-monitor Smart overlay set' {
         $snapshot.SetPixel(2500, 600, [System.Drawing.Color]::FromArgb(255, 0x3B, 0x42, 0x52))
         $fixture.State.Snapshot = $snapshot
         $observed = @{}
-        $result = Show-SmartOverlay -Services $fixture.Services -TestAction {
+        $result = Show-SmartOverlaySet -Services $fixture.Services -TestAction {
             param($kit)
             $primary = Get-SnipOverlayTestWindow $kit 'primary-100'
             $fixture.State.CursorX = 900
@@ -4125,7 +4125,7 @@ Describe 'Per-monitor Smart overlay set' {
         $fixture.State.CursorX = 100
         $fixture.State.CursorY = 100
         $observed = @{}
-        $result = Show-SmartOverlay -Services $fixture.Services -TestAction {
+        $result = Show-SmartOverlaySet -Services $fixture.Services -TestAction {
             param($kit)
             $primary = Get-SnipOverlayTestWindow $kit 'primary-100'
             & $kit.QueuePointer
@@ -4152,7 +4152,7 @@ Describe 'Per-monitor Smart overlay set' {
     It 'keeps the loupe off the hint pill near the bottom centre' {
         $fixture = New-SnipOverlayTestFixture
         $observed = @{ Loupe=$null; Hint=$null }
-        $result = Show-SmartOverlay -Services $fixture.Services -TestAction {
+        $result = Show-SmartOverlaySet -Services $fixture.Services -TestAction {
             param($kit)
             $primary = Get-SnipOverlayTestWindow $kit 'primary-100'
             # Just left of the pill and low: the loupe's first choice (right
@@ -4175,7 +4175,7 @@ Describe 'Per-monitor Smart overlay set' {
         $fixture = New-SnipOverlayTestFixture
         $fixture.State.Snapshot = New-SnipOverlayTestSnapshot
         $observed = @{}
-        $result = Show-SmartOverlay -Services $fixture.Services -TestAction {
+        $result = Show-SmartOverlaySet -Services $fixture.Services -TestAction {
             param($kit)
             $left = Get-SnipOverlayTestWindow $kit 'left-125'
             $primary = Get-SnipOverlayTestWindow $kit 'primary-100'
@@ -4215,7 +4215,7 @@ Describe 'Per-monitor Smart overlay set' {
         $fixture.State.CursorX = 100
         $fixture.State.CursorY = 100
         $observed = @{}
-        $result = Show-SmartOverlay -Services $fixture.Services -TestAction {
+        $result = Show-SmartOverlaySet -Services $fixture.Services -TestAction {
             param($kit)
             $primary = Get-SnipOverlayTestWindow $kit 'primary-100'
             $observed.Remote = $kit.Context.RemoteSession
@@ -4244,7 +4244,7 @@ Describe 'Per-monitor Smart overlay set' {
         $fixture.State.CursorX = 100
         $fixture.State.CursorY = 100
         $observed = @{}
-        $result = Show-SmartOverlay -Services $fixture.Services -TestAction {
+        $result = Show-SmartOverlaySet -Services $fixture.Services -TestAction {
             param($kit)
             $session = $kit.Session
             $primary = Get-SnipOverlayTestWindow $kit 'primary-100'
@@ -4310,7 +4310,7 @@ Describe 'Per-monitor Smart overlay set' {
         $fixture.Services.RemoteSession = $true
         $fixture.State.CursorX = -700
         $fixture.State.CursorY = 600
-        $result = Show-SmartOverlay -Services $fixture.Services -TestAction {
+        $result = Show-SmartOverlaySet -Services $fixture.Services -TestAction {
             param($kit)
             # The overlay opened off the window; the pointer then moves onto
             # it and presses with no frame in between.
@@ -4330,7 +4330,7 @@ Describe 'Per-monitor Smart overlay set' {
     It 'self-cancels an idle overlay set that has lost the foreground' {
         $fixture = New-SnipOverlayTestFixture
         $observed = @{ Context=$null }
-        $result = Show-SmartOverlay -Services $fixture.Services `
+        $result = Show-SmartOverlaySet -Services $fixture.Services `
             -IdleTimeout ([timespan]::FromMilliseconds(50)) -TestAction {
                 param($kit)
                 $observed.Context = $kit.Context
@@ -4352,7 +4352,7 @@ Describe 'Per-monitor Smart overlay set' {
     It 'leaves an idle overlay alone while one of its windows holds the foreground' {
         $fixture = New-SnipOverlayTestFixture
         $observed = @{ Context=$null }
-        $result = Show-SmartOverlay -Services $fixture.Services `
+        $result = Show-SmartOverlaySet -Services $fixture.Services `
             -IdleTimeout ([timespan]::FromMilliseconds(50)) -TestAction {
                 param($kit)
                 $observed.Context = $kit.Context
@@ -4373,7 +4373,7 @@ Describe 'Per-monitor Smart overlay set' {
         $fixture.State.CursorX = 100
         $fixture.State.CursorY = 100
         $observed = @{ Context=$null }
-        $result = Show-SmartOverlay -Services $fixture.Services `
+        $result = Show-SmartOverlaySet -Services $fixture.Services `
             -IdleTimeout ([timespan]::FromMilliseconds(50)) -TestAction {
                 param($kit)
                 $observed.Context = $kit.Context
@@ -4392,7 +4392,7 @@ Describe 'Per-monitor Smart overlay set' {
     It 'refreshes the idle clock on pointer, key and drag input' {
         $fixture = New-SnipOverlayTestFixture
         $observed = @{}
-        $result = Show-SmartOverlay -Services $fixture.Services -TestAction {
+        $result = Show-SmartOverlaySet -Services $fixture.Services -TestAction {
             param($kit)
             $session = $kit.Session
             $stale = [datetime]::UtcNow.AddHours(-1)
@@ -4425,7 +4425,7 @@ Describe 'Per-monitor Smart overlay set' {
         $fixture.State.CursorX = 300
         $fixture.State.CursorY = 300
         $observed = @{}
-        $result = Show-SmartOverlay -Services $fixture.Services -TestAction {
+        $result = Show-SmartOverlaySet -Services $fixture.Services -TestAction {
             param($kit)
             $primary = Get-SnipOverlayTestWindow $kit 'primary-100'
             & $kit.BeginDrag
@@ -4452,7 +4452,7 @@ Describe 'Per-monitor Smart overlay set' {
         foreach ($surfaceResult in 'Completed','UserCancelled','Preempted','Failed','Shutdown') {
             $fixture = New-SnipOverlayTestFixture
             $observed = @{ Session=$null }
-            $result = Show-SmartOverlay -Services $fixture.Services -TestAction {
+            $result = Show-SmartOverlaySet -Services $fixture.Services -TestAction {
                 param($kit)
                 $observed.Session = $kit.Session
                 if ($surfaceResult -eq 'Completed') {
@@ -4478,7 +4478,7 @@ Describe 'Per-monitor Smart overlay set' {
     It 'closes a readiness-declined overlay set before any HWND exists' {
         $fixture = New-SnipOverlayTestFixture
         $observed = @{ Session=$null }
-        $result = Show-SmartOverlay -Services $fixture.Services -OnSurfaceReady {
+        $result = Show-SmartOverlaySet -Services $fixture.Services -OnSurfaceReady {
             param($surface)
             $observed.Session = $surface.Session
             & $surface.Close 'Preempted'
@@ -4502,7 +4502,7 @@ Describe 'Per-monitor Smart overlay set' {
             throw 'registry rejected the overlay'
         }.GetNewClosure()
         $observed = @{ Session=$null }
-        $result = Show-SmartOverlay -Services $fixture.Services `
+        $result = Show-SmartOverlaySet -Services $fixture.Services `
             -OnSurfaceReady { param($surface) $observed.Session = $surface.Session; $true }.GetNewClosure() `
             -TestAction { throw 'test action must not run' }
 
@@ -4516,7 +4516,7 @@ Describe 'Per-monitor Smart overlay set' {
 
     It 'fails the capture with the fault when a native overlay callback throws' {
         $fixture = New-SnipOverlayTestFixture
-        $result = Show-SmartOverlay -Services $fixture.Services -TestAction {
+        $result = Show-SmartOverlaySet -Services $fixture.Services -TestAction {
             param($kit)
             $kit.Session.PointerSource = [Func[System.Drawing.Point]]{ throw 'pointer probe exploded' }
             # The window procedure catches it and fails the whole set.
@@ -4903,7 +4903,7 @@ Describe 'Injected coordinator surface integration' {
                     $context.State.PhaseAfterReadiness = $context.Coordinator.Phase
                     $accepted
                 }.GetNewClosure()
-                $overlayResult = Show-SmartOverlay -OnSurfaceReady $readiness `
+                $overlayResult = Show-SmartOverlaySet -OnSurfaceReady $readiness `
                     -HideWindows $hide -RestoreWindows { param($hidden) } `
                     -CaptureFactory $capture
                 $context.State.OverlayResult = $overlayResult.Result
@@ -4971,7 +4971,7 @@ Describe 'Injected coordinator surface integration' {
                     if ($context.State.Boundary -eq 'Readiness') { & $stop }
                     & ([scriptblock]$context.Ready) $surface
                 }.GetNewClosure()
-                $overlayResult = Show-SmartOverlay -OnSurfaceReady $readiness `
+                $overlayResult = Show-SmartOverlaySet -OnSurfaceReady $readiness `
                     -HideWindows $hide -RestoreWindows { param($hidden) } `
                     -CaptureFactory $capture
                 $context.State.OverlayResult = $overlayResult.Result
@@ -5034,7 +5034,6 @@ Describe 'Runtime Window capture services' {
         $state = @{ Reads=0; Seen=[System.Collections.ArrayList]::new() }
         $services = New-SnipRuntimeCaptureServices `
             -GetTopology { $state.Reads++; $topology }.GetNewClosure() `
-            -GetVirtualBounds { throw 'separate virtual-bounds seam must not run' } `
             -HideWindows { @() } `
             -RestoreWindows { param($hidden) } `
             -CaptureRectangle {
@@ -5078,7 +5077,6 @@ Describe 'Runtime Window capture services' {
         }
         $services = New-SnipRuntimeCaptureServices `
             -GetTopology { $topology }.GetNewClosure() `
-            -GetVirtualBounds { throw 'full fallback must not run' } `
             -ResolveWindow {
                 $descriptor = $state.Descriptors[$state.ResolveCount]
                 $state.ResolveCount++
@@ -5113,10 +5111,6 @@ Describe 'Runtime Window capture services' {
     }
 
     It 'fails visibly for invalid Window targets and never invokes Full capture' {
-        $parameters = (Get-Command New-SnipRuntimeCaptureServices).Parameters
-        foreach ($name in 'GetVirtualBounds','ResolveWindow','HideWindows','RestoreWindows','CaptureRectangle') {
-            Should-BeTrue $parameters.ContainsKey($name)
-        }
         $state = @{
             ResolveCount = 0
             TopologyCount = 0
@@ -5138,7 +5132,6 @@ Describe 'Runtime Window capture services' {
                     [pscustomobject]@{ Id='only'; X=-1920; Y=-100; Width=3840; Height=1200; WorkX=-1920; WorkY=-100; WorkWidth=3840; WorkHeight=1160; DpiX=96; DpiY=96; IsPrimary=$true }
                 )
             }.GetNewClosure() `
-            -GetVirtualBounds { throw 'Full fallback must not run' } `
             -HideWindows { @() } `
             -RestoreWindows { param($hidden) } `
             -CaptureRectangle {
