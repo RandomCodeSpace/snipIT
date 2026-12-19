@@ -6442,11 +6442,6 @@ $script:SnipEmbeddedXaml = [ordered]@{
       </StatusBar>
     </Border>
 
-    <Grid x:Name="HiddenLegacyControls" Visibility="Collapsed">
-      <Button x:Name="NewBtn"/>
-      <ToggleButton x:Name="RectBtn"/>
-      <ToggleButton x:Name="ArrowBtn"/>
-    </Grid>
   </Grid>
 </Window>
 
@@ -12919,11 +12914,7 @@ function New-SnipPreviewWindow {
     $pin.Margin = [System.Windows.Thickness]::new(0,0,3,0)
     [System.Windows.Input.AccessKeyManager]::Register('P', $pin)
     $close = & $newButton 'CloseBtn' 'C_lose' 'Close preview' 0xE711
-    $newSnip = $window.FindName('NewBtn')
-    $window.FindName('HiddenLegacyControls').Children.Remove($newSnip)
-    $newSnip.Content = & $newGlyphContent 0xE710 '_New snip'
-    $newSnip.Padding = [System.Windows.Thickness]::new(9,4,10,5)
-    [System.Windows.Automation.AutomationProperties]::SetName($newSnip, 'New snip')
+    $newSnip = & $newButton 'NewBtn' '_New snip' 'New snip' 0xE710
     $duplicate = & $newButton 'DuplicateBtn' '_Duplicate' 'Duplicate selection' 0xE7C4
     $delete = & $newButton 'DeleteBtn' 'De_lete' 'Delete selection' 0xE74D
     $pin.ToolTip = 'Keep preview on top (Alt+P)'
@@ -13346,8 +13337,6 @@ function Show-PreviewWindow {
     # a drag moves the same shapes instead of building new ones per sample.
     $interactionVisuals = @{}
     $highlightBtn   = $win.FindName('HighlightBtn')
-    $rectBtn        = $win.FindName('RectBtn')
-    $arrowBtn       = $win.FindName('ArrowBtn')
     $textBtn        = $win.FindName('TextBtn')
     $imageHost      = $win.FindName('ImageHost')
     $scroller       = $win.FindName('Scroller')
@@ -14095,34 +14084,18 @@ function Show-PreviewWindow {
 
     $previewContext.PickColor = $pickColor
 
-    # Tool toggle interlock — at most one tool active. No tool = pan (Hand) mode.
-    $tools = @($highlightBtn, $rectBtn, $arrowBtn, $textBtn)
-    foreach ($t in $tools) {
-        $t.Add_Checked({
-            $me = $this
-            foreach ($other in $tools) { if ($other -ne $me) { $other.IsChecked = $false } }
-        }.GetNewClosure())
-    }
-    # No tool checked by default → pan mode is active.
-    # Note: $scroller is resolved later (XAML lookup). We bind the cursor
-    # refresh to tool-button state changes so it stays in sync as the
-    # user toggles tools on/off.
+    # Every drawing tool shows the Cross cursor; Select and pan mode (no
+    # active tool) show the Hand.
     $updateCursor = {
-        $anyTool = $highlightBtn.IsChecked -or $rectBtn.IsChecked -or
-                   $arrowBtn.IsChecked     -or $textBtn.IsChecked -or
-                   ([string]$previewContext.ActiveTool -in
-                       @('Pen','Steps','BlurPixelate','Crop'))
-        $highlightLayer.Cursor = if ($anyTool) {
+        $highlightLayer.Cursor = if ([string]$previewContext.ActiveTool -in @(
+                'Highlight','RectangleEllipse','ArrowLine','Text',
+                'Pen','Steps','BlurPixelate','Crop')) {
             [System.Windows.Input.Cursors]::Cross
         } else {
             [System.Windows.Input.Cursors]::Hand
         }
     }.GetNewClosure()
-    foreach ($t in $tools) {
-        $t.Add_Checked($updateCursor)
-        $t.Add_Unchecked($updateCursor)
-    }
-    & $updateCursor   # initial: Hand (no tool)
+    & $updateCursor
 
     $invokeCopy = $null
     $invokeSave = $null
@@ -14140,7 +14113,7 @@ function Show-PreviewWindow {
                 $activeTool = [string]$previewContext.PresentationState.ActiveTool
                 # The active tool's own button is never cleared on the way
                 # through, so it raises no Unchecked/Checked churn.
-                foreach ($buttonName in @('Select','Crop','Pen','Steps')) {
+                foreach ($buttonName in @('Select','Highlight','Text','Crop','Pen','Steps')) {
                     if ($buttonName -eq $activeTool) { continue }
                     Set-SnipPreviewActiveChrome `
                         -Control $previewContext.ToolControls[$buttonName] -Active $false | Out-Null
@@ -14151,17 +14124,10 @@ function Show-PreviewWindow {
                         -Control $previewContext.SplitControls[$splitName].PrimaryButton `
                         -Active $false | Out-Null
                 }
-                switch ($activeTool) {
-                    'Highlight' { $highlightBtn.IsChecked = $true }
-                    'RectangleEllipse' { $rectBtn.IsChecked = $true }
-                    'ArrowLine' { $arrowBtn.IsChecked = $true }
-                    'Text' { $textBtn.IsChecked = $true }
-                    default {
-                        foreach ($legacyTool in $tools) { $legacyTool.IsChecked = $false }
-                    }
-                }
                 $activeButton = switch ($activeTool) {
                     'Select' { $previewContext.ToolControls.Select }
+                    'Highlight' { $previewContext.ToolControls.Highlight }
+                    'Text' { $previewContext.ToolControls.Text }
                     'Crop' { $previewContext.ToolControls.Crop }
                     'Pen' { $previewContext.ToolControls.Pen }
                     'Steps' { $previewContext.ToolControls.Steps }
@@ -14184,54 +14150,39 @@ function Show-PreviewWindow {
             'NewSnip' { & $platformActions.NewSnip }
         }
     }.GetNewClosure()
-    $toolActivation = @{ Busy = $false; Tool = $null }
     $setStudioTool = {
         param([string]$Tool)
-        # Checking a legacy tool toggle below raises its Checked handler, which
-        # asks for this same tool again while the outer call is still applying
-        # it; the outer call goes on to do all of that work anyway.
-        if ($toolActivation.Busy -and $toolActivation.Tool -eq $Tool) { return }
-        $outerActivation = @{ Busy = $toolActivation.Busy; Tool = $toolActivation.Tool }
-        $toolActivation.Busy = $true; $toolActivation.Tool = $Tool
-        try {
-            $result = Invoke-SnipPresentationIntent `
-                -State $previewContext.PresentationState `
-                -Intent ([pscustomobject]@{ Type='ActivateTool'; Tool=$Tool })
-            foreach ($effect in $result.Effects) {
-                if ([string]$effect.Name -eq 'CancelDraft') { & $applyPresentationEffect $effect }
-            }
-            $previewContext.PresentationState = $result.State
-            $previewContext.ActiveTool = [string]$result.State.ActiveTool
-            $state.ActiveStudioTool = [string]$result.State.ActiveTool
-            foreach ($effect in $result.Effects) {
-                if ([string]$effect.Name -ne 'CancelDraft') { & $applyPresentationEffect $effect }
-            }
-            # Pen/Steps/Blur/Crop are not in the legacy interlock, so their Checked
-            # events never reach the cursor updater; drive it from the one place
-            # every tool change lands.
-            & $updateCursor
-        } finally {
-            $toolActivation.Busy = $outerActivation.Busy
-            $toolActivation.Tool = $outerActivation.Tool
+        $result = Invoke-SnipPresentationIntent `
+            -State $previewContext.PresentationState `
+            -Intent ([pscustomobject]@{ Type='ActivateTool'; Tool=$Tool })
+        foreach ($effect in $result.Effects) {
+            if ([string]$effect.Name -eq 'CancelDraft') { & $applyPresentationEffect $effect }
         }
+        $previewContext.PresentationState = $result.State
+        $previewContext.ActiveTool = [string]$result.State.ActiveTool
+        $state.ActiveStudioTool = [string]$result.State.ActiveTool
+        foreach ($effect in $result.Effects) {
+            if ([string]$effect.Name -ne 'CancelDraft') { & $applyPresentationEffect $effect }
+        }
+        & $updateCursor
     }.GetNewClosure()
-    $highlightBtn.Add_Checked({ & $setStudioTool 'Highlight' }.GetNewClosure())
-    $textBtn.Add_Checked({ & $setStudioTool 'Text' }.GetNewClosure())
-    $arrowBtn.Add_Checked({ & $setStudioTool 'ArrowLine' }.GetNewClosure())
-    $rectBtn.Add_Checked({ & $setStudioTool 'RectangleEllipse' }.GetNewClosure())
-    foreach ($legacySpec in @(
-        [pscustomobject]@{ Button=$highlightBtn; Tool='Highlight' },
-        [pscustomobject]@{ Button=$textBtn; Tool='Text' },
-        [pscustomobject]@{ Button=$arrowBtn; Tool='ArrowLine' },
-        [pscustomobject]@{ Button=$rectBtn; Tool='RectangleEllipse' })) {
-        $legacyToolName=$legacySpec.Tool
-        $legacySpec.Button.Add_Unchecked({
-            $anyLegacy=$highlightBtn.IsChecked -or $rectBtn.IsChecked -or
-                $arrowBtn.IsChecked -or $textBtn.IsChecked
-            if(-not $anyLegacy -and $previewContext.ActiveTool -eq $legacyToolName){
-                $previewContext.PresentationState.ActiveTool=''
-                $previewContext.ActiveTool=$null
-                $state.ActiveStudioTool=$null
+    # Highlight and Text toggle off: unchecking the active one (a second
+    # click, or Enter committing a text label) leaves no tool active, which
+    # is pan mode.
+    foreach ($offToolName in @('Highlight','Text')) {
+        $offTool = $offToolName
+        $offControl = $previewContext.ToolControls[$offTool]
+        $offControl.Add_Checked({
+            if ([string]$previewContext.ActiveTool -ne $offTool) {
+                & $setStudioTool $offTool
+            }
+        }.GetNewClosure())
+        $offControl.Add_Unchecked({
+            if ([string]$previewContext.ActiveTool -eq $offTool) {
+                $previewContext.PresentationState.ActiveTool = ''
+                $previewContext.ActiveTool = $null
+                $state.ActiveStudioTool = $null
+                & $updateCursor
             }
         }.GetNewClosure())
     }
@@ -15238,32 +15189,26 @@ function Show-PreviewWindow {
             'Steps' { & $placeStep $p | Out-Null; return }
         }
 
-        $tool = $null
-        if     ($highlightBtn.IsChecked) { $tool = 'highlight' }
-        elseif ($rectBtn.IsChecked)      {
-            # The split's DefaultCommand decides which of the two shapes the
-            # shared toggle draws; the toggle itself only says "this pair".
-            $tool = if ($previewContext.SplitControls.RectangleEllipse.DefaultCommand -eq
-                'Ellipse') { 'ellipse' } else { 'rect' }
+        # A split's DefaultCommand decides which of its two shapes is drawn.
+        $tool = switch ([string]$previewContext.ActiveTool) {
+            'Highlight' { 'highlight' }
+            'RectangleEllipse' {
+                if ($previewContext.SplitControls.RectangleEllipse.DefaultCommand -eq
+                    'Ellipse') { 'ellipse' } else { 'rect' }
+            }
+            'ArrowLine' {
+                if ($previewContext.SplitControls.ArrowLine.DefaultCommand -eq
+                    'Line') { 'line' } else { 'arrow' }
+            }
+            'Pen' { 'pen' }
+            'BlurPixelate' {
+                if ($previewContext.SplitControls.BlurPixelate.DefaultCommand -eq
+                    'Pixelate') { 'pixelate' } else { 'blur' }
+            }
+            'Text' { & $openText $p; return }
+            '' { & $beginPan $SvPoint; return }
         }
-        elseif ($arrowBtn.IsChecked)     {
-            $tool = if ($previewContext.SplitControls.ArrowLine.DefaultCommand -eq
-                'Line') { 'line' } else { 'arrow' }
-        }
-        elseif ($previewContext.ActiveTool -eq 'Pen') { $tool = 'pen' }
-        elseif ($previewContext.ActiveTool -eq 'BlurPixelate') {
-            $tool = if ($previewContext.SplitControls.BlurPixelate.DefaultCommand -eq
-                'Pixelate') { 'pixelate' } else { 'blur' }
-        }
-
-        if ($tool) {
-            & $beginDraw $tool $p
-        }
-        elseif ($textBtn.IsChecked) {
-            & $openText $p
-        } elseif ([string]::IsNullOrWhiteSpace([string]$previewContext.ActiveTool)) {
-            & $beginPan $SvPoint
-        }
+        if ($tool) { & $beginDraw $tool $p }
     }.GetNewClosure()
 
     $handleMouseMove = {
@@ -16260,8 +16205,6 @@ function Show-PreviewWindow {
             ClearStatus     = $previewContext.ClearStatus
             ZoomText       = $zoomText
             HighlightBtn   = $highlightBtn
-            RectBtn        = $rectBtn
-            ArrowBtn       = $arrowBtn
             TextBtn        = $textBtn
             Bitmap         = $Bitmap
             Palette        = $palette

@@ -8667,9 +8667,7 @@ $null = Show-PreviewWindow -Bitmap $bmp -TestAction {
                 & $clearCanvasContent
                 & $activateTool 'Select'
             }
-            # The size readout lives in the title block, not a parked legacy slot.
-            $legacy = $kit.Win.FindName('HiddenLegacyControls')
-            Should-Be ($legacy.Children.Contains($readout)) $false
+            # The size readout lives in the title block, not the action bar.
             $actionBar = $kit.Win.FindName('PreviewActionToolBar')
             Should-BeFalse ($actionBar.Items.Contains($readout))
         }
@@ -10150,8 +10148,8 @@ $null = Show-PreviewWindow -Bitmap $bmp -TestAction {
     Describe 'Pan (Hand) mode' {
         It 'is default: no tool checked on startup' {
             Should-BeFalse $kit.HighlightBtn.IsChecked
-            Should-BeFalse $kit.RectBtn.IsChecked
-            Should-BeFalse $kit.ArrowBtn.IsChecked
+            Should-BeFalse $kit.SplitControls.RectangleEllipse.PrimaryButton.IsChecked
+            Should-BeFalse $kit.SplitControls.ArrowLine.PrimaryButton.IsChecked
             Should-BeFalse $kit.TextBtn.IsChecked
         }
         It 'cursor is Hand when no tool is active' {
@@ -10194,23 +10192,27 @@ $null = Show-PreviewWindow -Bitmap $bmp -TestAction {
             $kit.HighlightBtn.IsChecked = $true
             Should-Be $kit.HighlightLayer.Cursor ([System.Windows.Input.Cursors]::Cross)
         }
-        It 'checking Rect unchecks Highlight (interlock)' {
+        It 'choosing Rectangle unchecks Highlight (interlock)' {
             $kit.HighlightBtn.IsChecked = $true
-            $kit.RectBtn.IsChecked      = $true
+            & $activateTool 'RectangleEllipse'
             Should-BeFalse $kit.HighlightBtn.IsChecked
-            Should-BeTrue  $kit.RectBtn.IsChecked
+            Should-BeTrue  $kit.SplitControls.RectangleEllipse.PrimaryButton.IsChecked
+            Should-Be $kit.Context.ActiveTool 'RectangleEllipse'
         }
         It 'checking Text unchecks others' {
-            $kit.RectBtn.IsChecked = $true
+            & $activateTool 'RectangleEllipse'
             $kit.TextBtn.IsChecked = $true
-            Should-BeFalse $kit.RectBtn.IsChecked
+            Should-BeFalse $kit.SplitControls.RectangleEllipse.PrimaryButton.IsChecked
             Should-BeTrue  $kit.TextBtn.IsChecked
+            Should-Be $kit.Context.ActiveTool 'Text'
             Should-Be $kit.HighlightLayer.Cursor ([System.Windows.Input.Cursors]::Cross)
             $kit.TextBtn.IsChecked = $false
         }
         It 'unchecking the only active tool returns cursor to Hand' {
-            $kit.RectBtn.IsChecked = $true
-            $kit.RectBtn.IsChecked = $false
+            $kit.HighlightBtn.IsChecked = $true
+            Should-Be $kit.HighlightLayer.Cursor ([System.Windows.Input.Cursors]::Cross)
+            $kit.HighlightBtn.IsChecked = $false
+            Should-Be $kit.Context.ActiveTool $null
             Should-Be $kit.HighlightLayer.Cursor ([System.Windows.Input.Cursors]::Hand)
         }
     }
@@ -10221,15 +10223,15 @@ $null = Show-PreviewWindow -Bitmap $bmp -TestAction {
         # image pixels 1:1 at any zoom.
         It 'records highlight, rect and arrow drags at 1x and 2x zoom' {
             foreach ($case in @(
-                    @{ Tool='highlight'; Button='HighlightBtn'; Zoom=1.0; Color='Yellow'; From=@(100,150); To=@(300,350); Kind='Highlight'; Rect='100,150,200,200' },
-                    @{ Tool='rect'; Button='RectBtn'; Zoom=1.0; Color='Coral'; From=@(50,60); To=@(200,260); Kind='Rectangle'; Rect='50,60,150,200' },
-                    @{ Tool='arrow'; Button='ArrowBtn'; Zoom=1.0; Color='Blue'; From=@(100,100); To=@(400,300); Kind='Arrow'; Line='100,100>400,300' },
-                    @{ Tool='highlight'; Button='HighlightBtn'; Zoom=2.0; Color='Yellow'; From=@(10,20); To=@(110,120); Kind='Highlight'; Rect='10,20,100,100' })) {
+                    @{ Tool='highlight'; Studio='Highlight'; Zoom=1.0; Color='Yellow'; From=@(100,150); To=@(300,350); Kind='Highlight'; Rect='100,150,200,200' },
+                    @{ Tool='rect'; Studio='RectangleEllipse'; Zoom=1.0; Color='Coral'; From=@(50,60); To=@(200,260); Kind='Rectangle'; Rect='50,60,150,200' },
+                    @{ Tool='arrow'; Studio='ArrowLine'; Zoom=1.0; Color='Blue'; From=@(100,100); To=@(400,300); Kind='Arrow'; Line='100,100>400,300' },
+                    @{ Tool='highlight'; Studio='Highlight'; Zoom=2.0; Color='Yellow'; From=@(10,20); To=@(110,120); Kind='Highlight'; Rect='10,20,100,100' })) {
                 $label = "$($case.Tool) at $($case.Zoom)x"
                 try {
                     $kit.State.Annotations.Clear()
                     & $kit.SetZoom $case.Zoom
-                    $kit.($case.Button).IsChecked = $true
+                    & $kit.SetStudioTool $case.Studio
                     $kit.State.ActiveColor = $case.Color
                     & $kit.BeginDraw $case.Tool ([System.Windows.Point]::new($case.From[0], $case.From[1]))
                     & $kit.UpdateDraw ([System.Windows.Point]::new($case.To[0], $case.To[1]))
@@ -10243,18 +10245,18 @@ $null = Show-PreviewWindow -Bitmap $bmp -TestAction {
                         Should-Be "$($a.Geometry.Start.X),$($a.Geometry.Start.Y)>$($a.Geometry.End.X),$($a.Geometry.End.Y)" $case.Line
                     }
                 } catch { throw "[$label] $($_.Exception.Message)" }
-                finally { $kit.($case.Button).IsChecked = $false }
+                finally { & $activateTool 'Select' }
             }
         }
         It 'discards arrows shorter than 6 canvas units' {
             $kit.State.Annotations.Clear()
             & $kit.SetZoom 1.0
-            $kit.ArrowBtn.IsChecked = $true
+            & $activateTool 'ArrowLine'
             & $kit.BeginDraw 'arrow' ([System.Windows.Point]::new(100, 100))
             & $kit.UpdateDraw          ([System.Windows.Point]::new(102, 101))
             & $kit.FinishDraw
             Should-Be $kit.State.Annotations.Count 0
-            $kit.ArrowBtn.IsChecked = $false
+            & $activateTool 'Select'
         }
     }
 
@@ -10262,7 +10264,7 @@ $null = Show-PreviewWindow -Bitmap $bmp -TestAction {
         It 'State.ActiveColor switching affects new annotations' {
             $kit.State.Annotations.Clear()
             & $kit.SetZoom 1.0
-            $kit.RectBtn.IsChecked = $true
+            & $activateTool 'RectangleEllipse'
             foreach ($c in 'Yellow','Green','Violet','Cyan','Orange','Coral') {
                 $kit.State.ActiveColor = $c
                 & $kit.BeginDraw 'rect' ([System.Windows.Point]::new(10, 10))
@@ -10273,7 +10275,7 @@ $null = Show-PreviewWindow -Bitmap $bmp -TestAction {
             $colors = $kit.State.Annotations | ForEach-Object { $_.Color }
             $expected = @('Yellow','Green','Violet','Cyan','Orange','Coral')
             for ($i=0;$i -lt 6;$i++) { Should-Be $colors[$i] $expected[$i] }
-            $kit.RectBtn.IsChecked = $false
+            & $activateTool 'Select'
         }
     }
 
@@ -10609,14 +10611,14 @@ $null = Show-PreviewWindow -Bitmap $bmp -TestAction {
             $kit.State.Annotations.Clear()
             & $kit.SetZoom 1.0
             # Draw two rects: one at (10,10)-(100,100), one at (200,200)-(300,300).
-            $kit.RectBtn.IsChecked = $true
+            & $activateTool 'RectangleEllipse'
             & $kit.BeginDraw 'rect' ([System.Windows.Point]::new(10,10))
             & $kit.UpdateDraw         ([System.Windows.Point]::new(100,100))
             & $kit.FinishDraw
             & $kit.BeginDraw 'rect' ([System.Windows.Point]::new(200,200))
             & $kit.UpdateDraw         ([System.Windows.Point]::new(300,300))
             & $kit.FinishDraw
-            $kit.RectBtn.IsChecked = $false
+            & $activateTool 'Select'
 
             # Coords in canvas space == image space at 1x zoom
             $idx = & $kit.FindAt 50 50
@@ -10819,10 +10821,10 @@ $null = Show-PreviewWindow -Bitmap $bmp -TestAction {
             & $kit.BeginDraw 'highlight' ([System.Windows.Point]::new(10,10))
             & $kit.UpdateDraw              ([System.Windows.Point]::new(60,60))
             & $kit.FinishDraw
-            $kit.RectBtn.IsChecked = $true
+            & $activateTool 'RectangleEllipse'
             Should-Be $kit.State.Annotations.Count 1
             Should-Be $kit.State.Annotations[0].Kind 'Highlight'
-            $kit.RectBtn.IsChecked = $false
+            & $activateTool 'Select'
         }
     }
 
@@ -11007,14 +11009,14 @@ $null = Show-PreviewWindow -Bitmap $bmp -TestAction {
     Describe 'Pan does not fire when a tool is active (integration logic)' {
         It 'BeginDraw while tool active, no pan state set' {
             $kit.State.Annotations.Clear()
-            $kit.RectBtn.IsChecked = $true
+            & $activateTool 'RectangleEllipse'
             Should-BeFalse $kit.State.Panning
             & $kit.BeginDraw 'rect' ([System.Windows.Point]::new(10,10))
             & $kit.UpdateDraw         ([System.Windows.Point]::new(50,50))
             & $kit.FinishDraw
             Should-BeFalse $kit.State.Panning
             Should-Be $kit.State.Annotations.Count 1
-            $kit.RectBtn.IsChecked = $false
+            & $activateTool 'Select'
         }
     }
 
