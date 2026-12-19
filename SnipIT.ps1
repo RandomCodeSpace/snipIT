@@ -8415,6 +8415,44 @@ function New-ScreenBitmap {
     return $bmp
 }
 
+function Initialize-SnipCaptureWarmup {
+    # Pays the one-time costs of the capture path ahead of the first capture,
+    # so it is as fast as the fifth: compiling SnipCaptureNative, the display
+    # topology with its WMI monitor names, the remote-session probes, the
+    # first DWM wait, and a first full-size grab and conversion (GDI+, WPF
+    # imaging and the large allocations; about 100 ms of work). Meant
+    # for an idle moment after start-up; never throws, and returns the time
+    # each step took.
+    [CmdletBinding()]
+    param()
+
+    $timings = [ordered]@{}
+    $steps = [ordered]@{
+        Native = {
+            Initialize-SnipCaptureNative
+            [void][SnipCaptureNative]::DwmFlush()
+            Show-OwnSnipITWindowsForCapture -Hidden @()
+        }
+        Topology = { [void](Get-SnipDisplayTopology) }
+        RemoteSession = { [void](Test-SnipRemoteSession) }
+        Grab = {
+            $bounds = (Get-SnipDisplayTopology -SkipNameLookup).VirtualPhysicalBounds
+            $bitmap = New-ScreenBitmap -X $bounds.X -Y $bounds.Y `
+                -Width $bounds.Width -Height $bounds.Height
+            try { [void](Convert-BitmapToBitmapSource $bitmap) }
+            finally { $bitmap.Dispose() }
+        }
+    }
+    $stopwatch = [Diagnostics.Stopwatch]::new()
+    foreach ($step in $steps.GetEnumerator()) {
+        $stopwatch.Restart()
+        try { & $step.Value }
+        catch { Write-SnipDiag -Message "Capture warm-up step '$($step.Key)' failed" -ErrorRecord $_ }
+        $timings[$step.Key] = [math]::Round($stopwatch.Elapsed.TotalMilliseconds, 1)
+    }
+    [pscustomobject]$timings
+}
+
 function New-SnipSnapshotCrop {
     # Copies one rectangle (snapshot-local pixels) out of the frozen overlay
     # snapshot into a new bitmap the caller owns. Nearest-neighbour, half-pixel

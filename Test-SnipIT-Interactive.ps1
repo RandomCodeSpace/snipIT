@@ -2517,6 +2517,16 @@ Describe 'Display topology cache' {
         }
     }
 
+    It 'warms the capture path without throwing and leaves a named topology cached' {
+        $script:SnipDisplayTopologyCache = $null
+        $timings = Initialize-SnipCaptureWarmup
+        Should-Be (@($timings.PSObject.Properties.Name) -join ',') 'Native,Topology,RemoteSession,Grab'
+        foreach ($property in $timings.PSObject.Properties) { Should-BeTrue ($property.Value -ge 0) }
+        Should-BeTrue $script:SnipDisplayTopologyCache.NamesResolved
+        $cached = $script:SnipDisplayTopologyCache.Topology
+        Should-BeTrue ([object]::ReferenceEquals($cached, (Get-SnipDisplayTopology -SkipNameLookup)))
+    }
+
     It 'resolves the Smart capture topology from the cache with one read' {
         $script:SnipDisplayTopologyCache = $null
         $cached = Get-SnipDisplayTopology -SkipNameLookup
