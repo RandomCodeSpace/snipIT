@@ -10900,6 +10900,7 @@ function New-SnipPreviewContext {
         EditorState = $null
         PropertyControls = [ordered]@{}
         PropertyBindings = [System.Collections.ArrayList]::new()
+        PropertySections = @{}
         SelectCropPreset = $null
         ApplySplitSubtype = $null
         PlaceStep = $null
@@ -11591,18 +11592,7 @@ function Set-SnipPropertyIsland {
     }
     $Context.ActivePropertyTool = $Tool
     foreach ($binding in @($Context.PropertyBindings)) {
-        $bindingEvent = if ($null -ne $binding.PSObject.Properties['Event']) {
-            [string]$binding.Event
-        } else { 'Click' }
-        switch ($bindingEvent) {
-            'GotKeyboardFocus' { $binding.Target.Remove_GotKeyboardFocus($binding.Handler) }
-            'LostKeyboardFocus' { $binding.Target.Remove_LostKeyboardFocus($binding.Handler) }
-            'KeyDown' { $binding.Target.Remove_KeyDown($binding.Handler) }
-            'PreviewMouseLeftButtonDown' {
-                $binding.Target.Remove_PreviewMouseLeftButtonDown($binding.Handler)
-            }
-            default { $binding.Target.Remove_Click($binding.Handler) }
-        }
+        Set-SnipPropertyBinding -Binding $binding -Attached $false
     }
     $Context.PropertyBindings.Clear()
     $Context.PropertyControls.Clear()
@@ -11628,6 +11618,34 @@ function Set-SnipPropertyIsland {
     }
     $panel.Children.Clear()
     $toolState = $Context.ToolProperties[$Tool]
+    $split = if ($Context.SplitControls.Contains($Tool)) {
+        $Context.SplitControls[$Tool]
+    } else { $null }
+    # Each section is built once per window and kept: switching back to a tool
+    # re-attaches its controls and handlers and refreshes the values they show.
+    $sections = if ($null -ne $Context.PSObject.Properties['PropertySections']) {
+        $Context.PropertySections
+    } else { $null }
+    $sectionKey = if ($Tool -ne 'Select') { $Tool }
+        elseif ($hasSelection) { 'Select:Selected' } else { 'Select:Empty' }
+    if ($null -ne $sections -and $sections.ContainsKey($sectionKey)) {
+        $section = $sections[$sectionKey]
+        if ([object]::ReferenceEquals($section.ToolState, $toolState) -and
+            [object]::ReferenceEquals($section.Split, $split)) {
+            foreach ($child in $section.Children) { $panel.Children.Add($child) | Out-Null }
+            foreach ($entry in $section.Controls.GetEnumerator()) {
+                $Context.PropertyControls[$entry.Key] = $entry.Value
+            }
+            foreach ($binding in $section.Bindings) {
+                Set-SnipPropertyBinding -Binding $binding -Attached $true
+                $Context.PropertyBindings.Add($binding) | Out-Null
+            }
+            Update-SnipPropertySection -Context $Context -Tool $Tool -Section $section
+            return $Context.PropertyState
+        }
+    }
+    $sectionSliders = [System.Collections.Generic.List[object]]::new()
+    $selectionKindText = $null
     $register = {
         param([string]$Name,$Element,$Button = $null,$Extra = @{})
         $entry = [ordered]@{
@@ -11639,16 +11657,9 @@ function Set-SnipPropertyIsland {
     }
     $bind = {
         param($Target,[string]$Event,$Handler)
-        switch ($Event) {
-            'GotKeyboardFocus' { $Target.Add_GotKeyboardFocus($Handler) }
-            'LostKeyboardFocus' { $Target.Add_LostKeyboardFocus($Handler) }
-            'KeyDown' { $Target.Add_KeyDown($Handler) }
-            'PreviewMouseLeftButtonDown' { $Target.Add_PreviewMouseLeftButtonDown($Handler) }
-            default { $Target.Add_Click($Handler) }
-        }
-        $Context.PropertyBindings.Add([pscustomobject]@{
-            Target=$Target; Event=$Event; Handler=$Handler
-        }) | Out-Null
+        $binding = [pscustomobject]@{ Target=$Target; Event=$Event; Handler=$Handler }
+        Set-SnipPropertyBinding -Binding $binding -Attached $true
+        $Context.PropertyBindings.Add($binding) | Out-Null
     }
     $newText = {
         param([string]$Text,[string]$Brush = 'SnipInk2Brush',[double]$Size = 12)
@@ -11737,8 +11748,11 @@ function Set-SnipPropertyIsland {
         [System.Windows.Automation.AutomationProperties]::SetHelpText($box, $AccessibleName)
         [System.Windows.Controls.Grid]::SetColumn($box, 1)
         $grid.Children.Add($box) | Out-Null
-        # Slider has no Click to unhook and the section is rebuilt from scratch
-        # on every tool change, so this handler dies with the control.
+        # Slider has no Click to unhook; the handler lives as long as the
+        # cached section, and a refresh sets the value with $sync.Busy held.
+        $sectionSliders.Add([pscustomobject]@{
+            Slider=$slider; Box=$box; Get=$Get; Sync=$sync; Format=$format
+        })
         $slider.Add_ValueChanged({
             if ($sync.Busy) { return }
             $sync.Busy = $true
@@ -11797,14 +11811,7 @@ function Set-SnipPropertyIsland {
     }
 
     # Header: what the section edits, and the keys that reach it.
-    $split = if ($Context.SplitControls.Contains($Tool)) {
-        $Context.SplitControls[$Tool]
-    } else { $null }
-    $headerName = if ($null -ne $split -and $null -ne $split.PSObject.Properties['DefaultCommand']) {
-        [string]$split.DefaultCommand
-    } elseif ($null -ne $Context.ToolMetadata[$Tool]) {
-        [string]$Context.ToolMetadata[$Tool].DisplayName
-    } else { $Tool }
+    $headerName = Get-SnipInspectorHeaderName -Context $Context -Tool $Tool
     $header = [System.Windows.Controls.DockPanel]::new()
     $header.Name = 'InspectorHeader'
     $header.LastChildFill = $false
@@ -11845,17 +11852,7 @@ function Set-SnipPropertyIsland {
                 }
             }
             { $_ -in @('Color','StrokeColor') } {
-                # Colour shown is what the next mark will draw: the highlighter
-                # starts on its own default until the user picks a colour.
-                $colorName = [string]$Context.ActiveColor
-                $editorState = $Context.EditorState
-                $colorPicked = $null -ne $editorState -and
-                    $null -ne $editorState.PSObject.Properties['ColorPicked'] -and
-                    [bool]$editorState.ColorPicked
-                if ($Tool -eq 'Highlight' -and -not $colorPicked -and
-                    $colorName -eq $script:SnipMarkDefaultColor) {
-                    $colorName = $script:SnipHighlightDefaultColor
-                }
+                $colorName = Get-SnipInspectorColorName -Context $Context -Tool $Tool
                 $hex = if ($allSwatches.Contains($colorName)) {
                     ([string]$allSwatches[$colorName]).ToUpperInvariant()
                 } else { '' }
@@ -11878,21 +11875,10 @@ function Set-SnipPropertyIsland {
                     $swatch.ToolTip = $swatchName
                     [System.Windows.Automation.AutomationProperties]::SetName(
                         $swatch, "Colour $swatchName")
-                    $pickedName = [string]$swatchName
-                    # Picked on press, before the swatch takes focus: a text
-                    # label still being typed commits on losing focus, and must
-                    # commit in the colour just chosen.
-                    $pick = {
-                        if ($null -ne $Context.PickColor) {
-                            & $Context.PickColor $pickedName
-                        }
-                    }.GetNewClosure()
-                    $pickOnClick = {
-                        & $pick
-                        $this.IsChecked = $true
-                    }.GetNewClosure()
-                    & $bind $swatch 'PreviewMouseLeftButtonDown' $pick
-                    & $bind $swatch 'Click' $pickOnClick
+                    $pickHandlers = New-SnipSwatchPickHandlers -Context $Context `
+                        -ColorName ([string]$swatchName)
+                    & $bind $swatch 'PreviewMouseLeftButtonDown' $pickHandlers.Pick
+                    & $bind $swatch 'Click' $pickHandlers.PickOnClick
                     $grid.Children.Add($swatch) | Out-Null
                     $swatches[$swatchName] = $swatch
                 }
@@ -12114,37 +12100,10 @@ function Set-SnipPropertyIsland {
     }
 
     if ($Tool -eq 'Select' -and $hasSelection) {
-        $selectedRecords = @($Context.Annotations | Where-Object {
-            [string]$_.Id -eq [string]$Context.SelectedAnnotationId
-        } | Select-Object -First 1)
-        $selectedRecord = if ($selectedRecords.Count -gt 0) { $selectedRecords[0] } else { $null }
-        $kindText = & $newText $(if ($null -ne $selectedRecord) {
-            "Selected: $([string]$selectedRecord.Kind)"
-        } else { 'Selected' })
+        $readout = Get-SnipSelectionReadout -Context $Context
+        $kindText = & $newText $readout.Kind
         $panel.Children.Add($kindText) | Out-Null
-        $geometry = if ($null -ne $selectedRecord) {
-            $sourceGeometry = $selectedRecord.Geometry
-            if ($sourceGeometry.Type -in @('Bounds','TextBounds','StepBounds')) {
-                $sourceGeometry
-            } elseif ($sourceGeometry.Type -eq 'Line') {
-                [pscustomobject]@{
-                    X=[math]::Min($sourceGeometry.Start.X,$sourceGeometry.End.X)
-                    Y=[math]::Min($sourceGeometry.Start.Y,$sourceGeometry.End.Y)
-                    Width=[math]::Max(1,[math]::Abs($sourceGeometry.End.X-$sourceGeometry.Start.X))
-                    Height=[math]::Max(1,[math]::Abs($sourceGeometry.End.Y-$sourceGeometry.Start.Y))
-                }
-            } elseif ($sourceGeometry.Type -eq 'Points' -and @($sourceGeometry.Points).Count -gt 0) {
-                $xs = @($sourceGeometry.Points | ForEach-Object X)
-                $ys = @($sourceGeometry.Points | ForEach-Object Y)
-                $minimumX = ($xs | Measure-Object -Minimum).Minimum
-                $minimumY = ($ys | Measure-Object -Minimum).Minimum
-                [pscustomobject]@{
-                    X=$minimumX; Y=$minimumY
-                    Width=[math]::Max(1,($xs | Measure-Object -Maximum).Maximum-$minimumX)
-                    Height=[math]::Max(1,($ys | Measure-Object -Maximum).Maximum-$minimumY)
-                }
-            } else { $null }
-        } else { $null }
+        $selectionKindText = $kindText
         $selectionGrid = [System.Windows.Controls.Grid]::new()
         $selectionGrid.Margin = [System.Windows.Thickness]::new(0,12,0,0)
         foreach ($columnIndex in 0..2) {
@@ -12167,9 +12126,9 @@ function Set-SnipPropertyIsland {
             $selectionGrid.Children.Add($caption) | Out-Null
             $editor = & $newNumberBox '' 0
             $editor.Width = [double]::NaN
-            $editor.Text = if ($null -eq $geometry) { '' } elseif ($propertyName -eq 'Position') {
-                "$([int]$geometry.X), $([int]$geometry.Y)"
-            } else { "$([int]$geometry.Width) $([char]0x00D7) $([int]$geometry.Height)" }
+            $editor.Text = if ($propertyName -eq 'Position') {
+                $readout.Position
+            } else { $readout.Size }
             $editor.ToolTip = if ($propertyName -eq 'Position') {
                 'Position in image pixels: x, y'
             } else { 'Size in image pixels: width x height' }
@@ -12213,7 +12172,237 @@ function Set-SnipPropertyIsland {
         }
         $panel.Children.Add($selectionGrid) | Out-Null
     }
+    if ($null -ne $sections) {
+        $controlsCopy = [ordered]@{}
+        foreach ($entry in $Context.PropertyControls.GetEnumerator()) {
+            $controlsCopy[$entry.Key] = $entry.Value
+        }
+        $sections[$sectionKey] = [pscustomobject]@{
+            ToolState = $toolState
+            Split = $split
+            Children = [object[]]@($panel.Children)
+            Controls = $controlsCopy
+            Bindings = [object[]]$Context.PropertyBindings.ToArray()
+            Sliders = [object[]]$sectionSliders.ToArray()
+            KindText = $selectionKindText
+        }
+    }
     $Context.PropertyState
+}
+
+# Attaches or detaches one recorded inspector handler.
+function Set-SnipPropertyBinding {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] $Binding, [bool]$Attached)
+
+    $target = $Binding.Target
+    $handler = $Binding.Handler
+    $bindingEvent = if ($null -ne $Binding.PSObject.Properties['Event']) {
+        [string]$Binding.Event
+    } else { 'Click' }
+    switch ($bindingEvent) {
+        'GotKeyboardFocus' {
+            if ($Attached) { $target.Add_GotKeyboardFocus($handler) }
+            else { $target.Remove_GotKeyboardFocus($handler) }
+        }
+        'LostKeyboardFocus' {
+            if ($Attached) { $target.Add_LostKeyboardFocus($handler) }
+            else { $target.Remove_LostKeyboardFocus($handler) }
+        }
+        'KeyDown' {
+            if ($Attached) { $target.Add_KeyDown($handler) }
+            else { $target.Remove_KeyDown($handler) }
+        }
+        'PreviewMouseLeftButtonDown' {
+            if ($Attached) { $target.Add_PreviewMouseLeftButtonDown($handler) }
+            else { $target.Remove_PreviewMouseLeftButtonDown($handler) }
+        }
+        default {
+            if ($Attached) { $target.Add_Click($handler) }
+            else { $target.Remove_Click($handler) }
+        }
+    }
+}
+
+# The swatch handlers close over only the context and the colour name.
+function New-SnipSwatchPickHandlers {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] $Context, [Parameter(Mandatory)] [string]$ColorName)
+
+    # Picked on press, before the swatch takes focus: a text label still being
+    # typed commits on losing focus, and must commit in the colour just chosen.
+    $pick = {
+        if ($null -ne $Context.PickColor) {
+            & $Context.PickColor $ColorName
+        }
+    }.GetNewClosure()
+    $pickOnClick = {
+        & $pick
+        $this.IsChecked = $true
+    }.GetNewClosure()
+    [pscustomobject]@{ Pick=$pick; PickOnClick=$pickOnClick }
+}
+
+function Get-SnipInspectorHeaderName {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] $Context, [Parameter(Mandatory)] [string]$Tool)
+
+    $split = if ($Context.SplitControls.Contains($Tool)) {
+        $Context.SplitControls[$Tool]
+    } else { $null }
+    if ($null -ne $split -and $null -ne $split.PSObject.Properties['DefaultCommand']) {
+        [string]$split.DefaultCommand
+    } elseif ($null -ne $Context.ToolMetadata[$Tool]) {
+        [string]$Context.ToolMetadata[$Tool].DisplayName
+    } else { $Tool }
+}
+
+# Colour shown is what the next mark will draw: the highlighter starts on its
+# own default until the user picks a colour.
+function Get-SnipInspectorColorName {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] $Context, [Parameter(Mandatory)] [string]$Tool)
+
+    $colorName = [string]$Context.ActiveColor
+    $editorState = $Context.EditorState
+    $colorPicked = $null -ne $editorState -and
+        $null -ne $editorState.PSObject.Properties['ColorPicked'] -and
+        [bool]$editorState.ColorPicked
+    if ($Tool -eq 'Highlight' -and -not $colorPicked -and
+        $colorName -eq $script:SnipMarkDefaultColor) {
+        $colorName = $script:SnipHighlightDefaultColor
+    }
+    $colorName
+}
+
+# Kind, position and size text for the selected annotation's inspector.
+function Get-SnipSelectionReadout {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] $Context)
+
+    $selectedId = [string]$Context.SelectedAnnotationId
+    $selectedRecord = $null
+    foreach ($annotation in $Context.Annotations) {
+        if ([string]$annotation.Id -eq $selectedId) { $selectedRecord = $annotation; break }
+    }
+    $geometry = $null
+    if ($null -ne $selectedRecord) {
+        $sourceGeometry = $selectedRecord.Geometry
+        if ($sourceGeometry.Type -in @('Bounds','TextBounds','StepBounds')) {
+            $geometry = $sourceGeometry
+        } elseif ($sourceGeometry.Type -eq 'Line') {
+            $geometry = [pscustomobject]@{
+                X=[math]::Min($sourceGeometry.Start.X,$sourceGeometry.End.X)
+                Y=[math]::Min($sourceGeometry.Start.Y,$sourceGeometry.End.Y)
+                Width=[math]::Max(1,[math]::Abs($sourceGeometry.End.X-$sourceGeometry.Start.X))
+                Height=[math]::Max(1,[math]::Abs($sourceGeometry.End.Y-$sourceGeometry.Start.Y))
+            }
+        } elseif ($sourceGeometry.Type -eq 'Points' -and @($sourceGeometry.Points).Count -gt 0) {
+            $minimumX = [double]::PositiveInfinity; $maximumX = [double]::NegativeInfinity
+            $minimumY = [double]::PositiveInfinity; $maximumY = [double]::NegativeInfinity
+            foreach ($point in $sourceGeometry.Points) {
+                $pointX = [double]$point.X; $pointY = [double]$point.Y
+                if ($pointX -lt $minimumX) { $minimumX = $pointX }
+                if ($pointX -gt $maximumX) { $maximumX = $pointX }
+                if ($pointY -lt $minimumY) { $minimumY = $pointY }
+                if ($pointY -gt $maximumY) { $maximumY = $pointY }
+            }
+            $geometry = [pscustomobject]@{
+                X=$minimumX; Y=$minimumY
+                Width=[math]::Max(1,$maximumX-$minimumX)
+                Height=[math]::Max(1,$maximumY-$minimumY)
+            }
+        }
+    }
+    [pscustomobject]@{
+        Kind = if ($null -ne $selectedRecord) {
+            "Selected: $([string]$selectedRecord.Kind)"
+        } else { 'Selected' }
+        Position = if ($null -eq $geometry) { '' } else {
+            "$([int]$geometry.X), $([int]$geometry.Y)"
+        }
+        Size = if ($null -eq $geometry) { '' } else {
+            "$([int]$geometry.Width) $([char]0x00D7) $([int]$geometry.Height)"
+        }
+    }
+}
+
+# Brings a cached inspector section's controls up to date with the context:
+# the same values a fresh build would have shown.
+function Update-SnipPropertySection {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)] $Context,
+        [Parameter(Mandatory)] [string]$Tool,
+        [Parameter(Mandatory)] $Section
+    )
+
+    $controls = $Context.PropertyControls
+    $toolState = $Section.ToolState
+    $header = $controls['Header']
+    if ($null -ne $header) {
+        $headerName = Get-SnipInspectorHeaderName -Context $Context -Tool $Tool
+        $header.Title.Text = $headerName
+        [System.Windows.Automation.AutomationProperties]::SetName(
+            $header.Title, "$headerName properties")
+    }
+    foreach ($colorKey in @('Color','StrokeColor')) {
+        $colorEntry = $controls[$colorKey]
+        if ($null -eq $colorEntry) { continue }
+        $colorName = Get-SnipInspectorColorName -Context $Context -Tool $Tool
+        $allSwatches = Get-SnipMarkSwatches -IncludeAliases
+        $colorEntry.ValueText.Text = if ($allSwatches.Contains($colorName)) {
+            ([string]$allSwatches[$colorName]).ToUpperInvariant()
+        } else { '' }
+        $colorEntry.ValueText.ToolTip = $colorName
+        foreach ($swatchEntry in $colorEntry.Swatches.GetEnumerator()) {
+            $swatchEntry.Value.IsChecked = $swatchEntry.Key -eq $colorName
+        }
+    }
+    foreach ($sliderField in $Section.Sliders) {
+        $value = [double](& $sliderField.Get)
+        $slider = $sliderField.Slider
+        $sliderField.Sync.Busy = $true
+        try {
+            $slider.Value = [math]::Max($slider.Minimum, [math]::Min($slider.Maximum, $value))
+        } finally { $sliderField.Sync.Busy = $false }
+        $sliderField.Box.Text = $sliderField.Format -f $value
+    }
+    if ($null -ne $controls['Fill']) { $controls['Fill'].Element.IsChecked = [bool]$toolState.Fill }
+    if ($null -ne $controls['Background']) {
+        $controls['Background'].Element.IsChecked = [bool]$toolState.Background
+    }
+    if ($null -ne $controls['Weight']) {
+        $weight = [string]$toolState.Weight
+        if ([string]::IsNullOrWhiteSpace($weight)) { $weight = 'Semibold' }
+        foreach ($weightEntry in $controls['Weight'].MenuItems.GetEnumerator()) {
+            $weightEntry.Value.IsChecked = [string]$weightEntry.Key -eq $weight
+        }
+    }
+    if ($null -ne $controls['Aspect']) {
+        $preset = [string]$Context.ToolProperties.Crop.Preset
+        if ([string]::IsNullOrWhiteSpace($preset)) { $preset = 'Free' }
+        foreach ($aspectEntry in $controls['Aspect'].MenuItems.GetEnumerator()) {
+            $aspectEntry.Value.IsChecked = [string]$aspectEntry.Key -eq $preset
+        }
+    }
+    if ($null -ne $controls['Apply'] -and $null -ne $Context.Window) {
+        # Showing the window replaces the Fluent style instances.
+        $accentStyle = $Context.Window.TryFindResource('AccentButtonStyle')
+        if ($null -ne $accentStyle) { $controls['Apply'].Element.Style = $accentStyle }
+    }
+    Update-SnipInspectorReadouts -Context $Context
+    if ($null -ne $Section.KindText) {
+        $readout = Get-SnipSelectionReadout -Context $Context
+        $Section.KindText.Text = $readout.Kind
+        foreach ($propertyName in @('Position','Size')) {
+            $editorEntry = $controls[$propertyName]
+            if ($null -eq $editorEntry) { continue }
+            $editor = $editorEntry.Element
+            $editor.Text = if ($propertyName -eq 'Position') { $readout.Position } else { $readout.Size }
+            $editor.Tag.OriginalText = $editor.Text
+        }
+    }
 }
 
 # Readouts in the inspector that follow the document rather than the tool:
