@@ -1027,98 +1027,6 @@ function Test-IsClickVsDrag {
     if ($dx -lt $Threshold -and $dy -lt $Threshold) { 'click' } else { 'drag' }
 }
 
-# Loupe geometry. The sampled patch is deliberately odd-sized so one pixel sits
-# dead centre under the centre-cell marker, and the viewport is a whole multiple
-# of it so nearest-neighbour scaling paints square pixels of equal size instead
-# of duplicating some rows and not others: 15 source pixels at 8x fill the
-# 120 DIP viewport. Both numbers are mirrored in the SmartOverlay XAML
-# (LoupeViewport, LoupeCentreCell) and asserted by the suite.
-$script:SnipLoupeSourceSize   = 15
-$script:SnipLoupeViewportSize = 120
-
-function Get-LoupeMagnification {
-    # Pure: how many device-independent pixels one captured pixel occupies in
-    # the loupe, plus the two invariants the loupe depends on being true.
-    param(
-        [int]$ViewportSize = $script:SnipLoupeViewportSize,
-        [int]$SourceSize   = $script:SnipLoupeSourceSize
-    )
-    if ($SourceSize -le 0) {
-        throw "Loupe source size must be positive (got $SourceSize)."
-    }
-    [pscustomobject][ordered]@{
-        Factor     = $ViewportSize / $SourceSize
-        IsIntegral = (($ViewportSize % $SourceSize) -eq 0)
-        IsCentred  = (($SourceSize % 2) -eq 1)
-    }
-}
-
-function Get-SnipLoupeGridData {
-    # Pure: path markup for the loupe's faint pixel grid, one hairline at the
-    # leading edge of every magnified pixel except the viewport's own edges.
-    # Lines sit on the half DIP so a 1 DIP stroke covers one whole device pixel
-    # at 100 % instead of smearing across two.
-    [CmdletBinding()]
-    [OutputType([string])]
-    param(
-        [int]$ViewportSize = $script:SnipLoupeViewportSize,
-        [int]$SourceSize   = $script:SnipLoupeSourceSize
-    )
-    $magnification = Get-LoupeMagnification -ViewportSize $ViewportSize -SourceSize $SourceSize
-    $culture = [Globalization.CultureInfo]::InvariantCulture
-    $parts = [System.Collections.Generic.List[string]]::new()
-    for ($index = 1; $index -lt $SourceSize; $index++) {
-        $offset = ($index * $magnification.Factor + 0.5).ToString($culture)
-        $parts.Add("M$offset,0V$ViewportSize")
-        $parts.Add("M0,$($offset)H$ViewportSize")
-    }
-    $parts -join ' '
-}
-
-function Get-LoupeSourceRect {
-    param(
-        [Parameter(Mandatory)] [int]$MouseX,
-        [Parameter(Mandatory)] [int]$MouseY,
-        [Parameter(Mandatory)] [int]$VsX,
-        [Parameter(Mandatory)] [int]$VsY,
-        [Parameter(Mandatory)] [int]$VsWidth,
-        [Parameter(Mandatory)] [int]$VsHeight,
-        [int]$Size = $script:SnipLoupeSourceSize
-    )
-    $half = [math]::Floor($Size / 2)
-    $sx = $MouseX - $VsX - $half
-    $sy = $MouseY - $VsY - $half
-    $sx = [math]::Max(0, [math]::Min($VsWidth  - $Size, $sx))
-    $sy = [math]::Max(0, [math]::Min($VsHeight - $Size, $sy))
-    [pscustomobject]@{ X = [int]$sx; Y = [int]$sy; Size = $Size }
-}
-
-function Get-LoupePosition {
-    # Position the magnifier loupe near the cursor, flipping to the opposite side
-    # when it would spill off the virtual screen.
-    #   $Offset            — gap below/right of the cursor in the default position
-    #   $FlipMarginX/Y     — gap above/left of the cursor after a flip (smaller than
-    #                         $Offset so the flipped loupe sits tighter to the cursor)
-    param(
-        [Parameter(Mandatory)] [int]$MouseX,
-        [Parameter(Mandatory)] [int]$MouseY,
-        [Parameter(Mandatory)] [int]$VsX,
-        [Parameter(Mandatory)] [int]$VsY,
-        [Parameter(Mandatory)] [int]$VsWidth,
-        [Parameter(Mandatory)] [int]$VsHeight,
-        [int]$LoupeWidth  = 170,
-        [int]$LoupeHeight = 190,
-        [int]$Offset      = 24,
-        [int]$FlipMarginX = 14,
-        [int]$FlipMarginY = 10
-    )
-    $lx = $MouseX - $VsX + $Offset
-    $ly = $MouseY - $VsY + $Offset
-    if ($lx + $LoupeWidth  -gt $VsWidth)  { $lx = $MouseX - $VsX - $LoupeWidth  - $FlipMarginX }
-    if ($ly + $LoupeHeight -gt $VsHeight) { $ly = $MouseY - $VsY - $LoupeHeight - $FlipMarginY }
-    [pscustomobject]@{ X = [int]$lx; Y = [int]$ly }
-}
-
 function Get-DefaultSnipFilename {
     param(
         [datetime]$Timestamp = (Get-Date),
@@ -3780,51 +3688,6 @@ function Sort-SnipMonitorDescriptors {
     }
 }
 
-function Get-SnipSizeChipPlacement {
-    # Places the live "W x H px" chip against the bottom-right corner of the drag
-    # rectangle, which is the corner the pointer is dragging, and flips it inside
-    # the monitor when the chip would otherwise be clipped. Everything is in the
-    # owning overlay's local DIPs.
-    #
-    # Preference order: just below the rectangle, then just above it, then tucked
-    # inside its bottom edge for a selection that already fills the monitor.
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory)] [double]$RectX,
-        [Parameter(Mandatory)] [double]$RectY,
-        [Parameter(Mandatory)] [double]$RectWidth,
-        [Parameter(Mandatory)] [double]$RectHeight,
-        [Parameter(Mandatory)] [double]$ChipWidth,
-        [Parameter(Mandatory)] [double]$ChipHeight,
-        [Parameter(Mandatory)] [double]$MonitorWidth,
-        [Parameter(Mandatory)] [double]$MonitorHeight,
-        [double]$Gap = 8
-    )
-
-    $rectBottom = $RectY + $RectHeight
-    $below = $rectBottom + $Gap
-    $above = $RectY - $ChipHeight - $Gap
-    $edge = 'Below'
-    $y = $below
-    if ($below + $ChipHeight -gt $MonitorHeight) {
-        if ($above -ge 0) {
-            $y = $above
-            $edge = 'Above'
-        } else {
-            $y = $rectBottom - $ChipHeight - $Gap
-            $edge = 'Inside'
-        }
-    }
-    $x = $RectX + $RectWidth - $ChipWidth
-    $maxX = [math]::Max(0.0, $MonitorWidth - $ChipWidth)
-    $maxY = [math]::Max(0.0, $MonitorHeight - $ChipHeight)
-    [pscustomobject][ordered]@{
-        X = [double][math]::Max(0.0, [math]::Min($maxX, $x))
-        Y = [double][math]::Max(0.0, [math]::Min($maxY, $y))
-        Edge = $edge
-    }
-}
-
 function Test-SnipOverlayIdleTimeout {
     # The Smart overlay is a modal, always-on-top, full-desktop surface. If
     # something steals the foreground away from it — a UAC prompt, a session
@@ -3849,11 +3712,10 @@ function Test-SnipOverlayIdleTimeout {
     ($NowUtc - $LastInputUtc) -ge $Timeout
 }
 
-# Remote sessions (RDP, Citrix ICA/HDX) ship every repaint over the wire, so
-# the overlay runs a leaner mode there: no guides, and redraws capped at about
-# 30 Hz and only when the pointer reaches a different pixel. See
-# Get-SnipOverlayRedrawDecision.
-$script:SnipRemoteRedrawInterval = [timespan]::FromMilliseconds(33)
+# Remote sessions (RDP, Citrix ICA/HDX) ship every changed pixel over the
+# wire, so the overlay runs leaner there: no guides, a loupe that waits for
+# the pointer to rest, and a dimmer left whole during a drag. Frames are
+# capped at 30 a second in every session (SnipFrameGate).
 $script:SnipOverlayLoggedMode = $null
 
 function Test-SnipRemoteSession {
@@ -3896,38 +3758,6 @@ function Test-SnipRemoteSession {
     $null -ne $tier -and [int]$tier -eq 0
 }
 
-function Get-SnipOverlayRedrawDecision {
-    # Pure: what a render tick with pointer work queued should do.
-    #   Render  draw now
-    #   Skip    nothing visible would change; drop the queued work
-    #   Defer   too soon after the last frame; keep the work for a later tick
-    # Locally every tick renders, exactly as before. In a remote session a tick
-    # renders only when the pointer is on a different physical pixel from the
-    # last frame and at least -MinInterval has passed. A state change (a drag
-    # starting or ending) always renders, so the marquee never lags the button.
-    [CmdletBinding()]
-    [OutputType([string])]
-    param(
-        [bool]$RemoteSession = $false,
-        $Point,
-        $LastPoint,
-        [bool]$StateChanged = $false,
-        [datetime]$NowUtc = [datetime]::UtcNow,
-        [datetime]$LastRenderUtc = [datetime]::MinValue,
-        [timespan]$MinInterval = $script:SnipRemoteRedrawInterval
-    )
-
-    if (-not $RemoteSession -or $StateChanged -or
-        $null -eq $Point -or $null -eq $LastPoint) {
-        return 'Render'
-    }
-    if ([int]$Point.X -eq [int]$LastPoint.X -and [int]$Point.Y -eq [int]$LastPoint.Y) {
-        return 'Skip'
-    }
-    if (($NowUtc - $LastRenderUtc) -lt $MinInterval) { return 'Defer' }
-    'Render'
-}
-
 function Write-SnipOverlaySessionMode {
     # Logs which overlay mode is in force, once per process and again only if
     # the session flips (a console session reconnected over RDP, say).
@@ -3938,66 +3768,12 @@ function Write-SnipOverlaySessionMode {
     if ($script:SnipOverlayLoggedMode -eq $mode) { return $false }
     $script:SnipOverlayLoggedMode = $mode
     $message = if ($RemoteSession) {
-        'Smart overlay: remote session mode (guides off, redraw at most ~30 Hz on pixel change).'
+        'Smart overlay: remote session mode (guides off, loupe on pause, dimmer whole while dragging).'
     } else {
         'Smart overlay: local session mode.'
     }
     try { Write-SnipDiag -Message $message } catch {}
     $true
-}
-
-function Get-SnipSizeChipText {
-    # Pure: the size chip's label, whole physical pixels, e.g. "572 × 224".
-    [CmdletBinding()]
-    [OutputType([string])]
-    param(
-        [Parameter(Mandatory)] [double]$Width,
-        [Parameter(Mandatory)] [double]$Height
-    )
-    '{0} {1} {2}' -f [int]$Width, [char]0x00D7, [int]$Height
-}
-
-function Get-SnipPixelHex {
-    # Pure: '#RRGGBB' for the loupe readout.
-    [CmdletBinding()]
-    [OutputType([string])]
-    param(
-        [Parameter(Mandatory)] [int]$R,
-        [Parameter(Mandatory)] [int]$G,
-        [Parameter(Mandatory)] [int]$B
-    )
-    '#{0:X2}{1:X2}{2:X2}' -f ($R -band 0xFF), ($G -band 0xFF), ($B -band 0xFF)
-}
-
-function Get-SnipBitmapSourcePixel {
-    # Reads one pixel of a WPF BitmapSource as R, G, B and '#RRGGBB'. Formats
-    # other than the 32 bpp BGR family are converted first. Returns $null when
-    # the point is outside the source.
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory)] [System.Windows.Media.Imaging.BitmapSource]$Source,
-        [Parameter(Mandatory)] [int]$X,
-        [Parameter(Mandatory)] [int]$Y
-    )
-
-    if ($X -lt 0 -or $Y -lt 0 -or $X -ge $Source.PixelWidth -or $Y -ge $Source.PixelHeight) {
-        return $null
-    }
-    $formats = [System.Windows.Media.PixelFormats]
-    $readable = $Source
-    if ($Source.Format -ne $formats::Bgra32 -and $Source.Format -ne $formats::Pbgra32 -and
-        $Source.Format -ne $formats::Bgr32) {
-        $readable = [System.Windows.Media.Imaging.FormatConvertedBitmap]::new(
-            $Source, $formats::Bgra32, $null, 0)
-    }
-    $pixel = [byte[]]::new(4)
-    $readable.CopyPixels([System.Windows.Int32Rect]::new($X, $Y, 1, 1), $pixel, 4, 0)
-    [pscustomobject][ordered]@{
-        R = [int]$pixel[2]
-        G = [int]$pixel[1]
-        B = [int]$pixel[0]
-        Hex = Get-SnipPixelHex -R $pixel[2] -G $pixel[1] -B $pixel[0]
-    }
 }
 
 function Get-SnipMonitorLayouts {
@@ -4110,84 +3886,6 @@ function Get-SnipMonitorLayouts {
     }
 
     $layouts
-}
-
-function Get-SnipOverlayIntersections {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory)] $Rectangle,
-        [Parameter(Mandatory)] [object[]]$MonitorLayouts
-    )
-
-    if ($null -eq $Rectangle) {
-        throw [ArgumentNullException]::new('Rectangle')
-    }
-    foreach ($propertyName in 'X','Y','Width','Height') {
-        if ($null -eq $Rectangle.PSObject.Properties[$propertyName]) {
-            throw [ArgumentException]::new(
-                "Selection rectangle is missing '$propertyName'.", 'Rectangle')
-        }
-    }
-    try {
-        $rectangleX = [double]$Rectangle.X
-        $rectangleY = [double]$Rectangle.Y
-        $rectangleWidth = [double]$Rectangle.Width
-        $rectangleHeight = [double]$Rectangle.Height
-    } catch {
-        throw [ArgumentException]::new(
-            'Selection rectangle contains a non-numeric coordinate or size.',
-            'Rectangle', $_.Exception)
-    }
-    if (-not [double]::IsFinite($rectangleX) -or
-        -not [double]::IsFinite($rectangleY) -or
-        -not [double]::IsFinite($rectangleWidth) -or
-        -not [double]::IsFinite($rectangleHeight)) {
-        throw [ArgumentException]::new(
-            'Selection rectangle coordinates and size must be finite.', 'Rectangle')
-    }
-    if ($rectangleWidth -le 0 -or $rectangleHeight -le 0) { return }
-
-    $rectangleRight = $rectangleX + $rectangleWidth
-    $rectangleBottom = $rectangleY + $rectangleHeight
-    foreach ($layout in @($MonitorLayouts)) {
-        if ($null -eq $layout) { continue }
-        foreach ($propertyName in 'Id','Index','PhysicalX','PhysicalY',
-            'PhysicalWidth','PhysicalHeight','ScaleX','ScaleY') {
-            if ($null -eq $layout.PSObject.Properties[$propertyName]) {
-                throw [ArgumentException]::new(
-                    "Monitor layout is missing '$propertyName'.", 'MonitorLayouts')
-            }
-        }
-
-        $left = [math]::Max($rectangleX, [double]$layout.PhysicalX)
-        $top = [math]::Max($rectangleY, [double]$layout.PhysicalY)
-        $right = [math]::Min(
-            $rectangleRight,
-            [double]$layout.PhysicalX + [double]$layout.PhysicalWidth)
-        $bottom = [math]::Min(
-            $rectangleBottom,
-            [double]$layout.PhysicalY + [double]$layout.PhysicalHeight)
-        if ($right -le $left -or $bottom -le $top) { continue }
-
-        $localPhysicalX = $left - [double]$layout.PhysicalX
-        $localPhysicalY = $top - [double]$layout.PhysicalY
-        $physicalWidth = $right - $left
-        $physicalHeight = $bottom - $top
-        [pscustomobject][ordered]@{
-            MonitorId = [string]$layout.Id
-            MonitorIndex = [int]$layout.Index
-            PhysicalX = $left
-            PhysicalY = $top
-            PhysicalWidth = $physicalWidth
-            PhysicalHeight = $physicalHeight
-            LocalPhysicalX = $localPhysicalX
-            LocalPhysicalY = $localPhysicalY
-            DipX = $localPhysicalX / [double]$layout.ScaleX
-            DipY = $localPhysicalY / [double]$layout.ScaleY
-            DipWidth = $physicalWidth / [double]$layout.ScaleX
-            DipHeight = $physicalHeight / [double]$layout.ScaleY
-        }
-    }
 }
 
 function Get-SnipExportRectangle {
@@ -5337,159 +5035,6 @@ $script:SnipEmbeddedXaml = [ordered]@{
       <ToggleButton x:Name="RectBtn"/>
       <ToggleButton x:Name="ArrowBtn"/>
     </Grid>
-  </Grid>
-</Window>
-
-'@
-    SmartOverlay = @'
-<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
-        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        WindowStyle="None" AllowsTransparency="True" Background="Transparent"
-        Topmost="True" ShowInTaskbar="False" ResizeMode="NoResize"
-        ShowActivated="True" Cursor="Cross" UseLayoutRounding="True"
-        SnapsToDevicePixels="True">
-  <!-- The overlay is deliberately the one chromeless window: it has to cover the
-       desktop edge to edge. Everything on it is opaque Darkroom chrome on the
-       Snip* tokens, with no effects, shadows or animations, so it survives a
-       Citrix or RDP session that repaints by the rectangle. -->
-  <Grid ClipToBounds="True">
-    <Image x:Name="BgImage" Stretch="Fill"
-           RenderOptions.BitmapScalingMode="NearestNeighbor"/>
-    <Rectangle x:Name="Dimmer" Fill="#66000000"/>
-    <Canvas x:Name="OverlayCanvas">
-      <!-- Guides: 1 DIP cyan hairlines through the pointer, the corner being
-           dragged. Partly transparent so they read as an aid, not a glare line.
-           Off in a remote session. -->
-      <Rectangle x:Name="GuideH" Height="1" Opacity="0.55"
-                 Fill="{DynamicResource SnipAccentBrush}"
-                 SnapsToDevicePixels="True" IsHitTestVisible="False"
-                 Visibility="Collapsed"/>
-      <Rectangle x:Name="GuideV" Width="1" Opacity="0.55"
-                 Fill="{DynamicResource SnipAccentBrush}"
-                 SnapsToDevicePixels="True" IsHitTestVisible="False"
-                 Visibility="Collapsed"/>
-      <!-- 1 px dark keyline just outside each cyan marquee: cyan alone is
-           1.8:1 on white content, the keyline keeps the edge >= 3:1 on any. -->
-      <Rectangle x:Name="HoverOutline" StrokeThickness="1" Stroke="#CC000000"
-                 SnapsToDevicePixels="True" IsHitTestVisible="False"
-                 Visibility="Collapsed"/>
-      <Rectangle x:Name="DragOutline" StrokeThickness="1" Stroke="#CC000000"
-                 SnapsToDevicePixels="True" IsHitTestVisible="False"
-                 Visibility="Collapsed"/>
-      <!-- The marquees are unfilled: the dimmer is cut out under them, so the
-           pixels inside are exactly the ones that will be captured. -->
-      <Rectangle x:Name="HoverRect" StrokeThickness="2"
-                 Stroke="{DynamicResource SnipAccentBrush}"
-                 SnapsToDevicePixels="True" IsHitTestVisible="False"
-                 Visibility="Collapsed"/>
-      <Rectangle x:Name="DragRect" StrokeThickness="2"
-                 Stroke="{DynamicResource SnipAccentBrush}"
-                 SnapsToDevicePixels="True" IsHitTestVisible="False"
-                 Visibility="Collapsed"/>
-      <!-- Live selection size, "572 x 224" in bold tabular figures on a solid
-           cyan chip. Lives on the Canvas because it tracks the drag corner. -->
-      <Border x:Name="SizeChip" Height="22" Padding="7,0" CornerRadius="4"
-              Background="{DynamicResource SnipAccentBrush}"
-              SnapsToDevicePixels="True" IsHitTestVisible="False"
-              Visibility="Collapsed" AutomationProperties.Name="Selection size">
-        <TextBlock x:Name="SizeChipText" FontSize="12" FontWeight="Bold"
-                   Typography.NumeralAlignment="Tabular"
-                   VerticalAlignment="Center"
-                   Foreground="{DynamicResource SnipOnAccentBrush}"
-                   Text="0 &#215; 0"/>
-      </Border>
-      <!-- Pixel loupe: 15 source pixels at 8x, nearest neighbour, in a 120 DIP
-           viewport (see Get-LoupeMagnification), with a readout strip under it.
-           The centre source pixel covers 56..64; its cyan outline sits just
-           outside that cell with a dark keyline outside the cyan, the same
-           treatment as the marquee, so it holds >= 3:1 on any pixel. -->
-      <Border x:Name="LoupeBorder" Width="122" Height="144" CornerRadius="6"
-              Background="{DynamicResource SnipChromeBrush}"
-              BorderBrush="{DynamicResource SnipLineBrush}"
-              BorderThickness="1" SnapsToDevicePixels="True"
-              IsHitTestVisible="False" Visibility="Collapsed"
-              AutomationProperties.Name="Pixel loupe">
-        <Grid>
-          <Grid.Clip>
-            <RectangleGeometry Rect="0,0,120,142" RadiusX="5" RadiusY="5"/>
-          </Grid.Clip>
-          <Grid.RowDefinitions>
-            <RowDefinition Height="120"/>
-            <RowDefinition Height="22"/>
-          </Grid.RowDefinitions>
-          <Grid x:Name="LoupeViewport" Width="120" Height="120" ClipToBounds="True">
-            <Image x:Name="LoupeImage" Stretch="Fill"
-                   RenderOptions.BitmapScalingMode="NearestNeighbor"/>
-            <Path x:Name="LoupeGrid" StrokeThickness="1" Opacity="0.22"
-                  Stroke="{DynamicResource SnipMatBrush}"/>
-            <Rectangle x:Name="LoupeCentreHalo" Width="14" Height="14"
-                       Margin="53,53,0,0" Stroke="#CC000000" StrokeThickness="1"
-                       HorizontalAlignment="Left" VerticalAlignment="Top"/>
-            <Rectangle x:Name="LoupeCentreCell" Width="12" Height="12"
-                       Margin="54,54,0,0" StrokeThickness="2"
-                       Stroke="{DynamicResource SnipAccentBrush}"
-                       HorizontalAlignment="Left" VerticalAlignment="Top"/>
-          </Grid>
-          <!-- Coordinates left, swatch and hex right, never closer than the
-               6 DIP gap column. MinWidth is the strip less its 6 DIP margins,
-               so a short readout spreads to both edges; a long one (-3440, 1440
-               beside a wide hex) is scaled down by the Viewbox to fit instead of
-               overlapping or running past the clip. -->
-          <Grid x:Name="LoupeReadout" Grid.Row="1"
-                Background="{DynamicResource SnipChromeBrush}">
-            <Viewbox Margin="6,0,6,0" Stretch="Uniform" StretchDirection="DownOnly"
-                     HorizontalAlignment="Left" VerticalAlignment="Center">
-              <Grid MinWidth="108">
-                <Grid.ColumnDefinitions>
-                  <ColumnDefinition Width="Auto"/>
-                  <ColumnDefinition Width="*" MinWidth="6"/>
-                  <ColumnDefinition Width="Auto"/>
-                  <ColumnDefinition Width="Auto"/>
-                </Grid.ColumnDefinitions>
-                <TextBlock x:Name="LoupeText" FontSize="11"
-                           FontWeight="SemiBold" Typography.NumeralAlignment="Tabular"
-                           HorizontalAlignment="Left" VerticalAlignment="Center"
-                           Foreground="{DynamicResource SnipInkBrush}"/>
-                <Border x:Name="LoupeSwatch" Grid.Column="2" Width="10" Height="10"
-                        CornerRadius="2" Margin="0,0,6,0" BorderThickness="1"
-                        BorderBrush="{DynamicResource SnipInk3Brush}"
-                        VerticalAlignment="Center"/>
-                <TextBlock x:Name="LoupeHexText" Grid.Column="3" FontSize="11"
-                           FontWeight="SemiBold"
-                           Typography.NumeralAlignment="Tabular"
-                           VerticalAlignment="Center"
-                           Foreground="{DynamicResource SnipInkBrush}"/>
-              </Grid>
-            </Viewbox>
-          </Grid>
-        </Grid>
-      </Border>
-    </Canvas>
-    <!-- Instruction pill, bottom centre of the pointer's monitor, before a drag.
-         Only keys that do something are named: Esc cancels (so do right-click
-         and Alt+F4). -->
-    <Border x:Name="HintBorder" HorizontalAlignment="Center"
-            VerticalAlignment="Bottom" Margin="0,0,0,24" Height="32"
-            Padding="12,0" CornerRadius="6" SnapsToDevicePixels="True"
-            Background="{DynamicResource SnipChromeBrush}"
-            BorderBrush="{DynamicResource SnipLineBrush}"
-            BorderThickness="1" IsHitTestVisible="False"
-            AutomationProperties.Name="Smart capture hint: drag a region or click a window, Esc to cancel">
-      <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-        <TextBlock x:Name="HintText" FontSize="12" VerticalAlignment="Center"
-                   Foreground="{DynamicResource SnipInkBrush}"
-                   Text="Drag a region or click a window"/>
-        <Border x:Name="HintCancelKey" Margin="12,0,6,0" Padding="5,0,5,1"
-                CornerRadius="3" BorderThickness="1" VerticalAlignment="Center"
-                Background="{DynamicResource SnipRaisedBrush}"
-                BorderBrush="{DynamicResource SnipLineBrush}">
-          <TextBlock x:Name="HintCancelKeyText" FontSize="11" FontWeight="SemiBold"
-                     Foreground="{DynamicResource SnipInkBrush}" Text="Esc"/>
-        </Border>
-        <TextBlock x:Name="HintCancelText" FontSize="12" VerticalAlignment="Center"
-                   Foreground="{DynamicResource SnipInk2Brush}" Text="cancel"/>
-      </StackPanel>
-    </Border>
   </Grid>
 </Window>
 
@@ -8890,65 +8435,6 @@ function Get-SnipDisplayTopology {
     $topology
 }
 
-function Get-SnipWindowAtPhysicalPoint {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory)] $Point,
-        [object[]]$OwnHandles = @()
-    )
-
-    $nativePoint = [Native+POINT]::new()
-    $nativePoint.X = [int]$Point.X
-    $nativePoint.Y = [int]$Point.Y
-    $candidate = [Native]::WindowFromPoint($nativePoint)
-    if ($candidate -eq [IntPtr]::Zero) { return [IntPtr]::Zero }
-    $candidate = [Native]::GetAncestor($candidate, [Native]::GA_ROOT)
-    $own = [System.Collections.Generic.HashSet[Int64]]::new()
-    foreach ($handle in @($OwnHandles)) {
-        if ($null -ne $handle -and [IntPtr]$handle -ne [IntPtr]::Zero) {
-            [void]$own.Add(([IntPtr]$handle).ToInt64())
-        }
-    }
-
-    for ($attempt = 0; $attempt -lt 256 -and
-        $candidate -ne [IntPtr]::Zero; $attempt++) {
-        if (-not $own.Contains($candidate.ToInt64())) { return $candidate }
-        $candidate = [Native]::GetWindow($candidate, [Native]::GW_HWNDNEXT)
-        while ($candidate -ne [IntPtr]::Zero) {
-            if ([Native]::IsWindowVisible($candidate)) {
-                $bounds = [Native+RECT]::new()
-                if ([Native]::GetWindowRect($candidate, [ref]$bounds) -and
-                    $nativePoint.X -ge $bounds.Left -and $nativePoint.X -lt $bounds.Right -and
-                    $nativePoint.Y -ge $bounds.Top -and $nativePoint.Y -lt $bounds.Bottom) {
-                    break
-                }
-            }
-            $candidate = [Native]::GetWindow($candidate, [Native]::GW_HWNDNEXT)
-        }
-    }
-    [IntPtr]::Zero
-}
-
-function Get-SnipWindowBounds {
-    [CmdletBinding()]
-    param([Parameter(Mandatory)] [IntPtr]$Hwnd)
-
-    if ($Hwnd -eq [IntPtr]::Zero) { return $null }
-    $bounds = [Native+RECT]::new()
-    $ok = ([Native]::DwmGetWindowAttribute(
-        $Hwnd, [Native]::DWMWA_EXTENDED_FRAME_BOUNDS, [ref]$bounds, 16) -eq 0)
-    if (-not $ok) { $ok = [Native]::GetWindowRect($Hwnd, [ref]$bounds) }
-    $width = $bounds.Right - $bounds.Left
-    $height = $bounds.Bottom - $bounds.Top
-    if (-not $ok -or $width -le 0 -or $height -le 0) { return $null }
-    [pscustomobject][ordered]@{
-        X = [int]$bounds.Left
-        Y = [int]$bounds.Top
-        Width = [int]$width
-        Height = [int]$height
-    }
-}
-
 function Register-SelfWindowHandle {
     # Tracks an HWND we own (widget, preview, hotkey form, console) so the
     # capture path can exclude it via Resolve-WindowCaptureTarget and the
@@ -9111,36 +8597,1530 @@ function Initialize-SnipCaptureWarmup {
     [pscustomobject]$timings
 }
 
-function New-SnipSnapshotCrop {
-    # Copies one rectangle (snapshot-local pixels) out of the frozen overlay
-    # snapshot into a new bitmap the caller owns. Nearest-neighbour, half-pixel
-    # offset and SourceCopy keep the blit pixel-exact.
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory)] [System.Drawing.Bitmap]$Snapshot,
-        [Parameter(Mandatory)] $Rectangle
-    )
-    $crop = $null
-    $graphics = $null
-    $succeeded = $false
-    try {
-        $crop = [System.Drawing.Bitmap]::new([int]$Rectangle.Width, [int]$Rectangle.Height,
-            [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
-        $graphics = [System.Drawing.Graphics]::FromImage($crop)
-        $graphics.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::NearestNeighbor
-        $graphics.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::Half
-        $graphics.CompositingMode = [System.Drawing.Drawing2D.CompositingMode]::SourceCopy
-        $graphics.DrawImage($Snapshot,
-            [System.Drawing.Rectangle]::new(0, 0, [int]$Rectangle.Width, [int]$Rectangle.Height),
-            [System.Drawing.Rectangle]::new([int]$Rectangle.X, [int]$Rectangle.Y,
-                [int]$Rectangle.Width, [int]$Rectangle.Height),
-            [System.Drawing.GraphicsUnit]::Pixel)
-        $succeeded = $true
-    } finally {
-        if ($null -ne $graphics) { try { $graphics.Dispose() } catch {} }
-        if (-not $succeeded -and $null -ne $crop) { try { $crop.Dispose() } catch {} }
+# The Smart capture overlay's native half: window, input coalescing, hover,
+# dirty-region painting. Compiled on first use by Initialize-SnipOverlayNative.
+$script:SnipOverlayNativeSource = @'
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
+using System.Drawing.Text;
+using System.Runtime.InteropServices;
+using System.Threading.Tasks;
+
+// The Smart capture overlay, drawn with GDI. One opaque, borderless, topmost
+// window per monitor paints from two copies of the frozen snapshot -- one
+// darkened once per capture, one bright -- and repaints only what a move
+// changed. Everything here works in physical pixels.
+
+// Pure geometry: no window, no GDI. The suite drives these directly.
+public static class SnipOverlayGeometry
+{
+    // The loupe magnifies an odd-sized patch so one pixel sits dead centre,
+    // at a whole-number zoom so every magnified pixel is the same size.
+    public const int LoupeSource = 15;
+    public const int LoupeZoomDip = 8;
+    public const int LoupeBorderDip = 1;
+    public const int LoupeStripDip = 22;
+    public const int LoupeOffset = 24;
+    public const int LoupeFlipX = 14;
+    public const int LoupeFlipY = 10;
+    public const int ChipGapDip = 8;
+
+    // DIPs to whole physical pixels; anything visible keeps at least one pixel.
+    public static int Px(double dip, double scale)
+    {
+        int value = (int)Math.Round(dip * scale, MidpointRounding.AwayFromZero);
+        return (value < 1 && dip > 0) ? 1 : value;
     }
-    $crop
+
+    public static Rectangle DragRectangle(Point anchor, Point current)
+    {
+        return Rectangle.FromLTRB(Math.Min(anchor.X, current.X), Math.Min(anchor.Y, current.Y),
+            Math.Max(anchor.X, current.X), Math.Max(anchor.Y, current.Y));
+    }
+
+    // Top-left of the magnified patch in snapshot pixels: centred on the
+    // pointer, clamped inside the snapshot.
+    public static Point LoupeSourceOrigin(Point pointer, Rectangle snapshot, int size)
+    {
+        int half = size / 2;
+        int x = Math.Max(0, Math.Min(snapshot.Width - size, pointer.X - snapshot.X - half));
+        int y = Math.Max(0, Math.Min(snapshot.Height - size, pointer.Y - snapshot.Y - half));
+        return new Point(x, y);
+    }
+
+    // The loupe's first choice, monitor-local: below right of the pointer,
+    // flipped to the other side of it on whichever axis would spill.
+    public static Point LoupeDefault(Point local, Size monitor, Size loupe)
+    {
+        int x = local.X + LoupeOffset;
+        int y = local.Y + LoupeOffset;
+        if (x + loupe.Width > monitor.Width) x = local.X - loupe.Width - LoupeFlipX;
+        if (y + loupe.Height > monitor.Height) y = local.Y - loupe.Height - LoupeFlipY;
+        return new Point(x, y);
+    }
+
+    // Places the loupe on its monitor (monitor-local pixels): the first of five
+    // spots around the pointer that overlaps nothing in -avoid, else the one
+    // that overlaps least, always clamped fully on the monitor.
+    public static Rectangle PlaceLoupe(Point local, Size monitor, Size loupe, Rectangle[] avoid, int avoidCount)
+    {
+        Point first = LoupeDefault(local, monitor, loupe);
+        Rectangle best = Rectangle.Empty;
+        long bestOverlap = long.MaxValue;
+        for (int i = 0; i < 5; i++)
+        {
+            int x, y;
+            switch (i)
+            {
+                case 0: x = first.X; y = first.Y; break;
+                case 1: x = local.X - loupe.Width - LoupeFlipX; y = local.Y - loupe.Height - LoupeFlipY; break;
+                case 2: x = local.X + LoupeOffset; y = local.Y - loupe.Height - LoupeFlipY; break;
+                case 3: x = local.X - loupe.Width - LoupeFlipX; y = local.Y + LoupeOffset; break;
+                default: x = local.X + LoupeOffset; y = local.Y + LoupeOffset; break;
+            }
+            x = Math.Max(0, Math.Min(monitor.Width - loupe.Width, x));
+            y = Math.Max(0, Math.Min(monitor.Height - loupe.Height, y));
+            var candidate = new Rectangle(x, y, loupe.Width, loupe.Height);
+            long overlap = 0;
+            for (int j = 0; j < avoidCount; j++)
+            {
+                Rectangle hit = Rectangle.Intersect(candidate, avoid[j]);
+                if (hit.Width > 0 && hit.Height > 0) overlap += (long)hit.Width * hit.Height;
+            }
+            if (overlap < bestOverlap)
+            {
+                bestOverlap = overlap;
+                best = candidate;
+                if (overlap == 0) break;
+            }
+        }
+        return best;
+    }
+
+    // The live size chip against the bottom-right corner of the selection on
+    // its monitor: below it, else above it, else tucked inside its bottom
+    // edge, right-aligned and always fully on the monitor. Edge: 0 below,
+    // 1 above, 2 inside.
+    public static Rectangle PlaceChip(Rectangle part, Size chip, Size monitor, int gap, out int edge)
+    {
+        int bottom = part.Bottom;
+        int below = bottom + gap;
+        int above = part.Y - chip.Height - gap;
+        int y = below;
+        edge = 0;
+        if (below + chip.Height > monitor.Height)
+        {
+            if (above >= 0) { y = above; edge = 1; }
+            else { y = bottom - chip.Height - gap; edge = 2; }
+        }
+        int x = part.Right - chip.Width;
+        int maxX = Math.Max(0, monitor.Width - chip.Width);
+        int maxY = Math.Max(0, monitor.Height - chip.Height);
+        return new Rectangle(Math.Max(0, Math.Min(maxX, x)), Math.Max(0, Math.Min(maxY, y)), chip.Width, chip.Height);
+    }
+
+    public static string ChipText(int width, int height)
+    {
+        return width.ToString(System.Globalization.CultureInfo.InvariantCulture) + " \u00D7 " +
+            height.ToString(System.Globalization.CultureInfo.InvariantCulture);
+    }
+
+    public static string Hex(int r, int g, int b)
+    {
+        return "#" + (r & 0xFF).ToString("X2") + (g & 0xFF).ToString("X2") + (b & 0xFF).ToString("X2");
+    }
+
+    // Appends the parts of a not covered by b (at most four) to buffer.
+    public static int Subtract(Rectangle a, Rectangle b, Rectangle[] buffer, int count)
+    {
+        if (a.Width <= 0 || a.Height <= 0) return count;
+        Rectangle hit = Rectangle.Intersect(a, b);
+        if (hit.Width <= 0 || hit.Height <= 0) { buffer[count++] = a; return count; }
+        if (hit.Top > a.Top) buffer[count++] = Rectangle.FromLTRB(a.Left, a.Top, a.Right, hit.Top);
+        if (hit.Bottom < a.Bottom) buffer[count++] = Rectangle.FromLTRB(a.Left, hit.Bottom, a.Right, a.Bottom);
+        if (hit.Left > a.Left) buffer[count++] = Rectangle.FromLTRB(a.Left, hit.Top, hit.Left, hit.Bottom);
+        if (hit.Right < a.Right) buffer[count++] = Rectangle.FromLTRB(hit.Right, hit.Top, a.Right, hit.Bottom);
+        return count;
+    }
+
+    // Appends the four strips of the band from -outside pixels outside r to
+    // -inside pixels inside it: what a marquee on r paints.
+    public static int Ring(Rectangle r, int outside, int inside, Rectangle[] buffer, int count)
+    {
+        if (r.Width <= 0 || r.Height <= 0) return count;
+        Rectangle o = Rectangle.Inflate(r, outside, outside);
+        int top = Math.Min(o.Bottom, r.Top + inside);
+        int bottom = Math.Max(top, r.Bottom - inside);
+        buffer[count++] = Rectangle.FromLTRB(o.Left, o.Top, o.Right, top);
+        if (bottom < o.Bottom) buffer[count++] = Rectangle.FromLTRB(o.Left, bottom, o.Right, o.Bottom);
+        if (bottom > top)
+        {
+            int left = Math.Min(o.Right, r.Left + inside);
+            int right = Math.Max(left, r.Right - inside);
+            buffer[count++] = Rectangle.FromLTRB(o.Left, top, left, bottom);
+            if (right < o.Right) buffer[count++] = Rectangle.FromLTRB(right, top, o.Right, bottom);
+        }
+        return count;
+    }
+
+    // What one move invalidates on one monitor, monitor-local pixels: the old
+    // and new marquee bands, the cut-out that appeared or vanished, the old
+    // and new guides, chip, loupe and hint wherever each changed.
+    public static int Dirty(SnipOverlayVisual old, SnipOverlayVisual now, int outside, int inside, Rectangle[] buffer)
+    {
+        int count = 0;
+        if (old.Marquee != now.Marquee)
+        {
+            count = Ring(old.Marquee, outside, inside, buffer, count);
+            count = Ring(now.Marquee, outside, inside, buffer, count);
+        }
+        if (old.Cutout != now.Cutout || old.Fill != now.Fill)
+        {
+            count = Subtract(old.Cutout, now.Cutout, buffer, count);
+            count = Subtract(now.Cutout, old.Cutout, buffer, count);
+            if (old.Fill != now.Fill) { if (!old.Marquee.IsEmpty) buffer[count++] = old.Marquee; if (!now.Marquee.IsEmpty) buffer[count++] = now.Marquee; }
+        }
+        if (old.GuideH != now.GuideH) { count = Add(old.GuideH, buffer, count); count = Add(now.GuideH, buffer, count); }
+        if (old.GuideV != now.GuideV) { count = Add(old.GuideV, buffer, count); count = Add(now.GuideV, buffer, count); }
+        if (old.Chip != now.Chip || old.ChipVersion != now.ChipVersion) { count = Add(old.Chip, buffer, count); count = Add(now.Chip, buffer, count); }
+        if (old.Loupe != now.Loupe || old.LoupeVersion != now.LoupeVersion) { count = Add(old.Loupe, buffer, count); count = Add(now.Loupe, buffer, count); }
+        if (old.Hint != now.Hint) { count = Add(old.Hint, buffer, count); count = Add(now.Hint, buffer, count); }
+        return count;
+    }
+
+    static int Add(Rectangle r, Rectangle[] buffer, int count)
+    {
+        if (r.Width > 0 && r.Height > 0) buffer[count++] = r;
+        return count;
+    }
+}
+
+// What one monitor shows, monitor-local pixels. Empty means not shown.
+public struct SnipOverlayVisual
+{
+    public bool Focused;
+    public bool Fill;          // High Contrast: the selection is a solid highlight
+    public Rectangle Marquee;  // the outlined region (hovered window or selection)
+    public Rectangle Cutout;   // undimmed region
+    public Rectangle GuideH, GuideV;
+    public Rectangle Chip, Loupe, Hint;
+    public int ChipVersion, LoupeVersion;
+}
+
+// Coalesces pointer input onto a fixed 30 Hz grid. A frame is due once the
+// next slot has come; each frame moves the slot one interval on, so steady
+// input renders exactly every interval rather than interval-plus-latency, and
+// a pause restarts the grid at the next input.
+public sealed class SnipFrameGate
+{
+    public double IntervalMs = 1000.0 / 30.0;
+    public bool Pending;
+    double nextSlot = double.NegativeInfinity;
+
+    // Milliseconds until the pending frame is due: 0 now, -1 nothing pending.
+    public double Due(double nowMs)
+    {
+        if (!Pending) return -1;
+        return nowMs >= nextSlot ? 0 : nextSlot - nowMs;
+    }
+
+    public double Input(double nowMs)
+    {
+        Pending = true;
+        return Due(nowMs);
+    }
+
+    public void Rendered(double nowMs)
+    {
+        Pending = false;
+        nextSlot = (double.IsNegativeInfinity(nextSlot) || nowMs - nextSlot >= IntervalMs)
+            ? nowMs + IntervalMs : nextSlot + IntervalMs;
+    }
+}
+
+public sealed class SnipOverlayWindowEntry
+{
+    public IntPtr Hwnd;
+    public Rectangle Bounds;
+}
+
+// One 32 bpp top-down DIB section with a memory DC and a GDI+ view of the
+// same memory, so GDI blits and GDI+ text share one buffer with no copy.
+sealed class SnipDib : IDisposable
+{
+    public int Width, Height;
+    public IntPtr Bits, Hbitmap, Dc, Old;
+    public Bitmap View;
+    public Graphics Graphics;
+
+    public SnipDib(int width, int height, bool premultiplied)
+    {
+        Width = Math.Max(1, width);
+        Height = Math.Max(1, height);
+        var info = new SnipOverlayNative.BITMAPINFOHEADER();
+        info.biSize = Marshal.SizeOf(typeof(SnipOverlayNative.BITMAPINFOHEADER));
+        info.biWidth = Width;
+        info.biHeight = -Height;
+        info.biPlanes = 1;
+        info.biBitCount = 32;
+        Hbitmap = SnipOverlayNative.CreateDIBSection(IntPtr.Zero, ref info, 0, out Bits, IntPtr.Zero, 0);
+        if (Hbitmap == IntPtr.Zero) throw SnipOverlayNative.Failure(Marshal.GetLastWin32Error(), "CreateDIBSection failed");
+        Dc = SnipOverlayNative.CreateCompatibleDC(IntPtr.Zero);
+        Old = SnipOverlayNative.SelectObject(Dc, Hbitmap);
+        View = new Bitmap(Width, Height, Width * 4,
+            premultiplied ? PixelFormat.Format32bppPArgb : PixelFormat.Format32bppRgb, Bits);
+    }
+
+    public Graphics Draw()
+    {
+        if (Graphics == null) Graphics = Graphics.FromImage(View);
+        return Graphics;
+    }
+
+    public void Dispose()
+    {
+        if (Graphics != null) { Graphics.Dispose(); Graphics = null; }
+        if (View != null) { View.Dispose(); View = null; }
+        if (Dc != IntPtr.Zero) { SnipOverlayNative.SelectObject(Dc, Old); SnipOverlayNative.DeleteDC(Dc); Dc = IntPtr.Zero; }
+        if (Hbitmap != IntPtr.Zero) { SnipOverlayNative.DeleteObject(Hbitmap); Hbitmap = IntPtr.Zero; }
+    }
+}
+
+// One monitor's overlay window and what it currently shows.
+public sealed class SnipOverlayWindow
+{
+    public int Index;
+    public string Id;
+    public Rectangle Bounds;   // global physical pixels
+    public double Scale;
+    public IntPtr Hwnd;
+    public bool Created, Closed, Painted;
+    public SnipOverlayVisual Visual;
+    public Rectangle SelectionPart, HoverPart;  // monitor-local
+    public string ChipText = "";
+    public int ChipEdge = -1;
+    public int PaintCount;
+    public long PaintedPixels;
+    internal SnipDib HintDib;
+    internal int Keyline, Stroke, Guide;
+}
+
+public sealed class SnipOverlaySession : IDisposable
+{
+    public const int FocusedLevel = 154;    // x 0.6: the #66000000 scrim
+    public const int UnfocusedLevel = 128;  // x 0.5: the #80000000 scrim
+    const int GuideAlpha = 140;             // 0.55
+    const int KeylineAlpha = 204;           // #CC000000
+    const int GridAlpha = 56;               // 0.22
+    public const int FrameTimer = 1, LoupeTimer = 2;  // WM_TIMER ids on the first window
+    public const string HintMessage = "Drag a region or click a window", HintKey = "Esc", HintAction = "cancel";
+
+    public readonly Rectangle Virtual;
+    public readonly bool Remote, HighContrast, HasPixels;
+    public readonly SnipOverlayWindow[] Windows;
+    public int LoupePauseMs = 150;
+
+    // Darkroom colours as ARGB: Accent, OnAccent, Chrome, Line, Ink, Ink2,
+    // Ink3, Raised, Mat; High Contrast window and highlight fills.
+    readonly Color accent, onAccent, chrome, line, ink, ink2, ink3, raised, mat, hcWindow, hcHighlight;
+
+    SnipDib bright, dark, chipDib, loupeDib, black1, accent1;
+    IntPtr accentBrush, windowBrush, highlightBrush;
+    IntPtr[] hitHandles = new IntPtr[0];
+    Rectangle[] hitRects = new Rectangle[0];
+    readonly Stopwatch clock = Stopwatch.StartNew();
+    readonly Rectangle[] dirty = new Rectangle[64];
+    readonly Rectangle[] avoid = new Rectangle[4];
+    byte[] regionBuffer = new byte[4096];
+    double loupeScale, chipScale;
+    int chipVersion, loupeVersion;
+    bool loupeHeld, frameTimerArmed;
+    IntPtr timerHwnd;
+    Point lastFramePointer = new Point(int.MinValue, int.MinValue);
+    bool lastFrameDragging;
+    bool darkened;
+    int painted;
+
+    // Pointer and selection state, global physical pixels.
+    public Point Pointer;
+    public bool Dragging;
+    public Point Anchor;
+    public Rectangle Selection;
+    public IntPtr HoverHwnd;
+    public Rectangle Hover;
+    public int FocusIndex = -1;
+    public int ChipIndex = -1;
+    public string LoupeCoordinates = "";
+    public string LoupeHex = "";
+    public Color LoupePixel = Color.Empty;
+    public bool Closing;
+    public DateTime LastInputUtc = DateTime.UtcNow;
+    public readonly SnipFrameGate Gate = new SnipFrameGate();
+
+    // Measurements for the suite and the benchmarks.
+    public int FrameCount;
+    public long FrameTicks, PaintTicks;
+    public long ScanPixels;
+
+    // Seams. PointerSource replaces GetCursorPos; the actions run the
+    // PowerShell side of a click, a cancel and a window close.
+    public Func<Point> PointerSource;
+    public Action<int> MouseDown;
+    public Action MouseUp;
+    public Action Cancel;
+    public Action CloseRequested;
+    public Action<Exception> Faulted;
+    public event Action FirstPaintCompleted;
+    public Exception Fault;
+
+    public SnipOverlaySession(Bitmap snapshot, Rectangle virtualBounds, string[] ids, Rectangle[] bounds,
+        double[] scales, bool remote, bool highContrast, int[] palette)
+    {
+        Virtual = virtualBounds;
+        Remote = remote;
+        HighContrast = highContrast;
+        accent = Color.FromArgb(palette[0]); onAccent = Color.FromArgb(palette[1]);
+        chrome = Color.FromArgb(palette[2]); line = Color.FromArgb(palette[3]);
+        ink = Color.FromArgb(palette[4]); ink2 = Color.FromArgb(palette[5]);
+        ink3 = Color.FromArgb(palette[6]); raised = Color.FromArgb(palette[7]);
+        mat = Color.FromArgb(palette[8]); hcWindow = Color.FromArgb(palette[9]);
+        hcHighlight = Color.FromArgb(palette[10]);
+        Windows = new SnipOverlayWindow[bounds.Length];
+        for (int i = 0; i < bounds.Length; i++)
+        {
+            double scale = scales[i] > 0 ? scales[i] : 1.0;
+            Windows[i] = new SnipOverlayWindow
+            {
+                Index = i, Id = ids[i], Bounds = bounds[i], Scale = scale,
+                Keyline = SnipOverlayGeometry.Px(1, scale),
+                Stroke = SnipOverlayGeometry.Px(2, scale),
+                Guide = SnipOverlayGeometry.Px(1, scale)
+            };
+        }
+        try
+        {
+            bright = new SnipDib(virtualBounds.Width, virtualBounds.Height, false);
+            dark = new SnipDib(virtualBounds.Width, virtualBounds.Height, false);
+            if (snapshot != null) { CopySnapshot(snapshot); HasPixels = true; }
+            black1 = Solid(Color.Black);
+            accent1 = Solid(accent);
+            accentBrush = SnipOverlayNative.CreateSolidBrush(ColorRef(accent));
+            windowBrush = SnipOverlayNative.CreateSolidBrush(ColorRef(hcWindow));
+            highlightBrush = SnipOverlayNative.CreateSolidBrush(ColorRef(hcHighlight));
+        }
+        catch { Dispose(); throw; }
+    }
+
+    static int ColorRef(Color c) { return c.R | (c.G << 8) | (c.B << 16); }
+
+    static SnipDib Solid(Color c)
+    {
+        var dib = new SnipDib(1, 1, false);
+        Marshal.WriteInt32(dib.Bits, c.ToArgb());
+        return dib;
+    }
+
+    public double NowMs { get { return clock.Elapsed.TotalMilliseconds; } }
+
+    // ---- snapshot -----------------------------------------------------------
+
+    unsafe void CopySnapshot(Bitmap snapshot)
+    {
+        int width = Math.Min(snapshot.Width, Virtual.Width);
+        int height = Math.Min(snapshot.Height, Virtual.Height);
+        BitmapData data = snapshot.LockBits(new Rectangle(0, 0, width, height),
+            ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+        try
+        {
+            byte* source = (byte*)data.Scan0;
+            int sourceStride = data.Stride;
+            uint* target = (uint*)bright.Bits;
+            int stride = Virtual.Width;
+            Parallel.For(0, height, y =>
+            {
+                uint* from = (uint*)(source + (long)y * sourceStride);
+                uint* to = target + (long)y * stride;
+                for (int x = 0; x < width; x++) to[x] = from[x] | 0xFF000000u;
+            });
+        }
+        finally { snapshot.UnlockBits(data); }
+    }
+
+    // Writes the dimmed copy of one monitor's part of the snapshot.
+    unsafe void Darken(SnipOverlayWindow window, int level)
+    {
+        if (!HasPixels || HighContrast) return;
+        Rectangle area = Rectangle.Intersect(new Rectangle(window.Bounds.X - Virtual.X,
+            window.Bounds.Y - Virtual.Y, window.Bounds.Width, window.Bounds.Height),
+            new Rectangle(0, 0, Virtual.Width, Virtual.Height));
+        if (area.Width <= 0 || area.Height <= 0) return;
+        uint* source = (uint*)bright.Bits;
+        uint* target = (uint*)dark.Bits;
+        int stride = Virtual.Width;
+        uint factor = (uint)level;
+        SnipOverlayNative.GdiFlush();
+        Parallel.For(area.Top, area.Bottom, y =>
+        {
+            uint* from = source + (long)y * stride;
+            uint* to = target + (long)y * stride;
+            for (int x = area.Left; x < area.Right; x++)
+            {
+                uint p = from[x];
+                to[x] = 0xFF000000u | ((((p & 0x00FF00FFu) * factor) >> 8) & 0x00FF00FFu) |
+                    ((((p & 0x0000FF00u) * factor) >> 8) & 0x0000FF00u);
+            }
+        });
+    }
+
+    public unsafe bool TryGetPixel(Point point, out Color color)
+    {
+        int x = point.X - Virtual.X, y = point.Y - Virtual.Y;
+        if (!HasPixels || x < 0 || y < 0 || x >= Virtual.Width || y >= Virtual.Height)
+        {
+            color = Color.Empty;
+            return false;
+        }
+        uint p = ((uint*)bright.Bits)[(long)y * Virtual.Width + x];
+        color = Color.FromArgb(255, (int)((p >> 16) & 0xFF), (int)((p >> 8) & 0xFF), (int)(p & 0xFF));
+        return true;
+    }
+
+    // A copy of one rectangle of the frozen snapshot (snapshot-local pixels).
+    public unsafe Bitmap Crop(Rectangle area)
+    {
+        area = Rectangle.Intersect(area, new Rectangle(0, 0, Virtual.Width, Virtual.Height));
+        if (area.Width <= 0 || area.Height <= 0) throw new ArgumentException("Crop is outside the snapshot.");
+        var crop = new Bitmap(area.Width, area.Height, PixelFormat.Format32bppArgb);
+        BitmapData data = crop.LockBits(new Rectangle(0, 0, area.Width, area.Height),
+            ImageLockMode.WriteOnly, PixelFormat.Format32bppArgb);
+        try
+        {
+            uint* source = (uint*)bright.Bits;
+            for (int y = 0; y < area.Height; y++)
+            {
+                Buffer.MemoryCopy(source + (long)(area.Y + y) * Virtual.Width + area.X,
+                    (byte*)data.Scan0 + (long)y * data.Stride, data.Stride, area.Width * 4L);
+            }
+        }
+        finally { crop.UnlockBits(data); }
+        return crop;
+    }
+
+    // ---- hit-testing ----------------------------------------------------------
+
+    // The top-level windows under the overlay, front to back, as they stood
+    // when the snapshot was taken: the hover highlight then matches the frozen
+    // picture, and each lookup is a scan of a short array.
+    public void SetWindowSnapshot(SnipOverlayWindowEntry[] entries)
+    {
+        int count = entries == null ? 0 : entries.Length;
+        hitHandles = new IntPtr[count];
+        hitRects = new Rectangle[count];
+        for (int i = 0; i < count; i++) { hitHandles[i] = entries[i].Hwnd; hitRects[i] = entries[i].Bounds; }
+    }
+
+    public int WindowSnapshotCount { get { return hitHandles.Length; } }
+
+    public int HitTest(Point point)
+    {
+        for (int i = 0; i < hitRects.Length; i++)
+            if (hitRects[i].Contains(point)) return i;
+        return -1;
+    }
+
+    public static SnipOverlayWindowEntry[] SnapshotWindows(IntPtr[] exclude)
+    {
+        var excluded = new HashSet<IntPtr>(exclude ?? new IntPtr[0]);
+        var list = new List<SnipOverlayWindowEntry>();
+        SnipOverlayNative.EnumWindows((hwnd, lParam) =>
+        {
+            if (excluded.Contains(hwnd) || !SnipOverlayNative.IsWindowVisible(hwnd) || SnipOverlayNative.IsIconic(hwnd)) return true;
+            int cloaked = 0;
+            if (SnipOverlayNative.DwmGetWindowAttribute(hwnd, 14, out cloaked, 4) == 0 && cloaked != 0) return true;
+            long exStyle = SnipOverlayNative.GetWindowLongPtr(hwnd, -20).ToInt64();
+            if ((exStyle & 0x20) != 0) return true;  // WS_EX_TRANSPARENT: clicks fall through it
+            SnipOverlayNative.RECT r;
+            if (SnipOverlayNative.DwmGetWindowAttribute(hwnd, 9, out r, 16) != 0 && !SnipOverlayNative.GetWindowRect(hwnd, out r)) return true;
+            if (r.Right <= r.Left || r.Bottom <= r.Top) return true;
+            list.Add(new SnipOverlayWindowEntry { Hwnd = hwnd, Bounds = Rectangle.FromLTRB(r.Left, r.Top, r.Right, r.Bottom) });
+            return true;
+        }, IntPtr.Zero);
+        return list.ToArray();
+    }
+
+    // ---- windows --------------------------------------------------------------
+
+    public void CreateWindows()
+    {
+        SnipOverlayNative.EnsureClass();
+        foreach (var w in Windows)
+        {
+            if (w.Created) continue;
+            w.Hwnd = SnipOverlayNative.CreateWindowEx(0x00000008 | 0x00000080,  // TOPMOST | TOOLWINDOW
+                SnipOverlayNative.ClassName, "Smart capture overlay on " + w.Id,
+                unchecked((int)0x80000000),  // WS_POPUP
+                w.Bounds.X, w.Bounds.Y, w.Bounds.Width, w.Bounds.Height,
+                IntPtr.Zero, IntPtr.Zero, SnipOverlayNative.Instance, IntPtr.Zero);
+            if (w.Hwnd == IntPtr.Zero)
+                throw SnipOverlayNative.Failure(Marshal.GetLastWin32Error(), "CreateWindowEx failed for monitor '" + w.Id + "'.");
+            w.Created = true;
+            SnipOverlayNative.Register(w.Hwnd, this, w);
+            if (timerHwnd == IntPtr.Zero) timerHwnd = w.Hwnd;
+            if (w.HintDib == null) RenderHint(w);
+        }
+    }
+
+    // Shows every window without activating it, then activates one so Esc
+    // reaches the overlay, and paints each one synchronously.
+    public void Show(int activate)
+    {
+        foreach (var w in Windows)
+            if (w.Created && !w.Closed && w.Index != activate) SnipOverlayNative.ShowWindow(w.Hwnd, 8);  // SW_SHOWNA
+        if (activate >= 0 && activate < Windows.Length && Windows[activate].Created)
+        {
+            SnipOverlayNative.ShowWindow(Windows[activate].Hwnd, 5);  // SW_SHOW
+            SnipOverlayNative.SetForegroundWindow(Windows[activate].Hwnd);
+        }
+        foreach (var w in Windows)
+            if (w.Created && !w.Closed) SnipOverlayNative.UpdateWindow(w.Hwnd);
+    }
+
+    public void Close()
+    {
+        Closing = true;
+        if (timerHwnd != IntPtr.Zero)
+        {
+            SnipOverlayNative.KillTimer(timerHwnd, (IntPtr)FrameTimer);
+            SnipOverlayNative.KillTimer(timerHwnd, (IntPtr)LoupeTimer);
+        }
+        ReleasePointer();
+        foreach (var w in Windows)
+            if (w.Created && !w.Closed) SnipOverlayNative.DestroyWindow(w.Hwnd);
+    }
+
+    internal void Destroyed(SnipOverlayWindow w)
+    {
+        w.Closed = true;
+        SnipOverlayNative.Unregister(w.Hwnd);
+        // A window destroyed by anyone but Close still ends the whole set.
+        if (!Closing && CloseRequested != null) CloseRequested();
+    }
+
+    public void Dispose()
+    {
+        if (!Closing) Close();
+        foreach (var w in Windows) if (w.HintDib != null) { w.HintDib.Dispose(); w.HintDib = null; }
+        foreach (var d in new[] { bright, dark, chipDib, loupeDib, black1, accent1 }) if (d != null) d.Dispose();
+        bright = dark = chipDib = loupeDib = black1 = accent1 = null;
+        foreach (var b in new[] { accentBrush, windowBrush, highlightBrush }) if (b != IntPtr.Zero) SnipOverlayNative.DeleteObject(b);
+        accentBrush = windowBrush = highlightBrush = IntPtr.Zero;
+    }
+
+    // ---- input ----------------------------------------------------------------
+
+    public Point ReadPointer()
+    {
+        if (PointerSource != null) return PointerSource();
+        SnipOverlayNative.POINT p;
+        if (!SnipOverlayNative.GetCursorPos(out p)) throw SnipOverlayNative.Failure(Marshal.GetLastWin32Error(), "GetCursorPos failed.");
+        return new Point(p.X, p.Y);
+    }
+
+    // Records pointer input. Nothing is drawn here: a frame is due at most
+    // once per gate interval, now or from a one-shot timer.
+    public void QueueInput()
+    {
+        LastInputUtc = DateTime.UtcNow;
+        Gate.Pending = true;
+    }
+
+    public void PointerMoved()
+    {
+        LastInputUtc = DateTime.UtcNow;
+        double due = Gate.Input(NowMs);
+        if (due == 0) Frame();
+        else if (due > 0) ArmFrameTimer(due);
+    }
+
+    void ArmFrameTimer(double due)
+    {
+        if (frameTimerArmed || timerHwnd == IntPtr.Zero) return;
+        frameTimerArmed = true;
+        SnipOverlayNative.SetTimer(timerHwnd, (IntPtr)FrameTimer, (uint)Math.Max(1, Math.Ceiling(due)), IntPtr.Zero);
+    }
+
+    internal void Timer(int id)
+    {
+        SnipOverlayNative.KillTimer(timerHwnd, (IntPtr)id);
+        if (Closing) return;
+        if (id == FrameTimer)
+        {
+            frameTimerArmed = false;
+            double due = Gate.Due(NowMs);
+            if (due == 0) Frame();
+            else if (due > 0) ArmFrameTimer(due);
+        }
+        else if (id == LoupeTimer && loupeHeld)
+        {
+            loupeHeld = false;
+            Apply(true);
+        }
+    }
+
+    // Renders a pending frame now, whatever the gate says (the suite's tick).
+    public bool Flush()
+    {
+        if (!Gate.Pending) return false;
+        Frame();
+        return true;
+    }
+
+    // One frame: read the pointer, work out what every monitor shows, and
+    // invalidate only what changed. A frame on the same pixel and in the same
+    // drag state changes nothing and is dropped.
+    public void Frame()
+    {
+        long start = Stopwatch.GetTimestamp();
+        Gate.Rendered(NowMs);
+        if (Closing) return;
+        Point point = ReadPointer();
+        if (point == lastFramePointer && Dragging == lastFrameDragging) return;
+        bool moved = point != lastFramePointer;
+        lastFramePointer = point;
+        lastFrameDragging = Dragging;
+        Pointer = point;
+        if (Remote && moved)
+        {
+            // Remote sessions send every changed pixel: the loupe waits until
+            // the pointer rests instead of following it across the screen.
+            loupeHeld = true;
+            if (timerHwnd != IntPtr.Zero)
+                SnipOverlayNative.SetTimer(timerHwnd, (IntPtr)LoupeTimer, (uint)LoupePauseMs, IntPtr.Zero);
+        }
+        Apply(moved);
+        FrameCount++;
+        FrameTicks += Stopwatch.GetTimestamp() - start;
+    }
+
+    // Starts a drag at -point: settles the hover there first so a fast press
+    // commits the window actually under the pointer, and returns that window's
+    // bounds as the click candidate (empty when there is none).
+    public Rectangle BeginDrag(Point point)
+    {
+        LastInputUtc = DateTime.UtcNow;
+        Pointer = point;
+        int hit = HitTest(point);
+        Rectangle candidate = hit >= 0 ? hitRects[hit] : Rectangle.Empty;
+        Anchor = point;
+        Selection = new Rectangle(point, Size.Empty);
+        Dragging = true;
+        lastFramePointer = point;
+        lastFrameDragging = true;
+        Gate.Pending = false;
+        Apply(true);
+        FrameCount++;
+        return candidate;
+    }
+
+    public void EndDrag()
+    {
+        Dragging = false;
+        lastFrameDragging = false;
+        ReleasePointer();
+    }
+
+    // Gives up mouse capture only when one of this session's windows holds it.
+    void ReleasePointer()
+    {
+        IntPtr holder = SnipOverlayNative.GetCapture();
+        if (holder == IntPtr.Zero) return;
+        foreach (var w in Windows)
+            if (w.Created && w.Hwnd == holder) { SnipOverlayNative.ReleaseCapture(); return; }
+    }
+
+    // The first frame, before the windows are shown.
+    public void Start(Point point)
+    {
+        foreach (var w in Windows) if (w.HintDib == null) RenderHint(w);
+        Pointer = point;
+        lastFramePointer = point;
+        Apply(true);
+    }
+
+    int MonitorAt(Point point)
+    {
+        for (int i = 0; i < Windows.Length; i++) if (Windows[i].Bounds.Contains(point)) return i;
+        return -1;
+    }
+
+    // ---- state ------------------------------------------------------------------
+
+    void Apply(bool pointerChanged)
+    {
+        Point p = Pointer;
+        if (Dragging)
+        {
+            Selection = SnipOverlayGeometry.DragRectangle(Anchor, p);
+            HoverHwnd = IntPtr.Zero;
+            Hover = Rectangle.Empty;
+        }
+        else
+        {
+            int hit = HitTest(p);
+            HoverHwnd = hit >= 0 ? hitHandles[hit] : IntPtr.Zero;
+            Hover = hit >= 0 ? hitRects[hit] : Rectangle.Empty;
+        }
+
+        int focus = MonitorAt(p);
+        if (!darkened)
+        {
+            foreach (var w in Windows) Darken(w, w.Index == focus ? FocusedLevel : UnfocusedLevel);
+            darkened = true;
+            FocusIndex = focus;
+        }
+        else if (focus != FocusIndex)
+        {
+            if (FocusIndex >= 0) Darken(Windows[FocusIndex], UnfocusedLevel);
+            if (focus >= 0) Darken(Windows[focus], FocusedLevel);
+            FocusIndex = focus;
+        }
+
+        // The chip belongs to the monitor under the pointer while that monitor
+        // holds part of the selection, else to the one holding the most of it.
+        ChipIndex = -1;
+        if (Dragging && Selection.Width > 0 && Selection.Height > 0)
+        {
+            long largest = 0;
+            foreach (var w in Windows)
+            {
+                Rectangle part = Rectangle.Intersect(Selection, w.Bounds);
+                if (part.Width <= 0 || part.Height <= 0) continue;
+                if (w.Index == focus) { ChipIndex = w.Index; break; }
+                long area = (long)part.Width * part.Height;
+                if (area > largest) { largest = area; ChipIndex = w.Index; }
+            }
+        }
+
+        foreach (var w in Windows)
+        {
+            var now = new SnipOverlayVisual();
+            Point origin = w.Bounds.Location;
+            now.Focused = w.Index == focus;
+            Rectangle sel = Dragging ? Local(Rectangle.Intersect(Selection, w.Bounds), origin) : Rectangle.Empty;
+            Rectangle hov = !Dragging && !Hover.IsEmpty ? Local(Rectangle.Intersect(Hover, w.Bounds), origin) : Rectangle.Empty;
+            w.SelectionPart = sel;
+            w.HoverPart = hov;
+            now.Marquee = Dragging ? sel : hov;
+            now.Cutout = Dragging ? (Remote ? Rectangle.Empty : sel) : hov;
+            now.Fill = HighContrast && Dragging && !sel.IsEmpty;
+            if (!Remote)
+            {
+                if (p.Y >= w.Bounds.Top && p.Y < w.Bounds.Bottom)
+                    now.GuideH = new Rectangle(0, p.Y - origin.Y, w.Bounds.Width, w.Guide);
+                if (p.X >= w.Bounds.Left && p.X < w.Bounds.Right)
+                    now.GuideV = new Rectangle(p.X - origin.X, 0, w.Guide, w.Bounds.Height);
+            }
+            if (!Dragging && now.Focused && w.HintDib != null)
+                now.Hint = new Rectangle((w.Bounds.Width - w.HintDib.Width) / 2,
+                    w.Bounds.Height - SnipOverlayGeometry.Px(24, w.Scale) - w.HintDib.Height,
+                    w.HintDib.Width, w.HintDib.Height);
+
+            if (w.Index == ChipIndex)
+            {
+                string text = SnipOverlayGeometry.ChipText(Selection.Width, Selection.Height);
+                if (text != w.ChipText || chipScale != w.Scale || chipDib == null)
+                {
+                    RenderChip(w, text);
+                    w.ChipText = text;
+                    chipVersion++;
+                }
+                int edge;
+                now.Chip = SnipOverlayGeometry.PlaceChip(sel, chipSize, w.Bounds.Size,
+                    SnipOverlayGeometry.Px(SnipOverlayGeometry.ChipGapDip, w.Scale), out edge);
+                now.ChipVersion = chipVersion;
+                w.ChipEdge = edge;
+            }
+            else { w.ChipText = ""; w.ChipEdge = -1; }
+
+            if (now.Focused && !(Remote && loupeHeld))
+            {
+                int avoidCount = 0;
+                if (Dragging && Selection.Width > 0 && Selection.Height > 0) avoid[avoidCount++] = Local(Selection, origin);
+                if (!now.Chip.IsEmpty) avoid[avoidCount++] = now.Chip;
+                if (!now.Hint.IsEmpty) avoid[avoidCount++] = now.Hint;
+                Size size = LoupeSize(w.Scale);
+                now.Loupe = SnipOverlayGeometry.PlaceLoupe(new Point(p.X - origin.X, p.Y - origin.Y),
+                    w.Bounds.Size, size, avoid, avoidCount);
+                if (pointerChanged || loupeScale != w.Scale || w.Visual.Loupe.IsEmpty)
+                {
+                    RenderLoupe(w);
+                    loupeVersion++;
+                }
+                now.LoupeVersion = loupeVersion;
+            }
+
+            Invalidate(w, now);
+            w.Visual = now;
+        }
+    }
+
+    static Rectangle Local(Rectangle r, Point origin)
+    {
+        if (r.Width <= 0 || r.Height <= 0) return Rectangle.Empty;
+        r.Offset(-origin.X, -origin.Y);
+        return r;
+    }
+
+    void Invalidate(SnipOverlayWindow w, SnipOverlayVisual now)
+    {
+        if (!w.Created || w.Closed) return;
+        if (w.Visual.Focused != now.Focused && !HighContrast)
+        {
+            SnipOverlayNative.InvalidateRect(w.Hwnd, IntPtr.Zero, false);
+            return;
+        }
+        int count = SnipOverlayGeometry.Dirty(w.Visual, now, w.Keyline, w.Stroke, dirty);
+        for (int i = 0; i < count; i++)
+        {
+            var r = new SnipOverlayNative.RECT { Left = dirty[i].Left, Top = dirty[i].Top, Right = dirty[i].Right, Bottom = dirty[i].Bottom };
+            SnipOverlayNative.InvalidateRect(w.Hwnd, ref r, false);
+        }
+    }
+
+    // ---- painting ---------------------------------------------------------------
+
+    internal void Paint(SnipOverlayWindow w)
+    {
+        long start = Stopwatch.GetTimestamp();
+        IntPtr region = SnipOverlayNative.CreateRectRgn(0, 0, 0, 0);
+        try
+        {
+            SnipOverlayNative.GetUpdateRgn(w.Hwnd, region, false);
+            SnipOverlayNative.PAINTSTRUCT ps;
+            IntPtr hdc = SnipOverlayNative.BeginPaint(w.Hwnd, out ps);
+            try
+            {
+                int size = SnipOverlayNative.GetRegionData(region, 0, null);
+                if (size > regionBuffer.Length) regionBuffer = new byte[size];
+                int count = 0;
+                if (size > 32 && SnipOverlayNative.GetRegionData(region, size, regionBuffer) != 0)
+                    count = BitConverter.ToInt32(regionBuffer, 8);
+                if (count == 0)
+                {
+                    PaintArea(w, hdc, Rectangle.FromLTRB(ps.rcPaint.Left, ps.rcPaint.Top, ps.rcPaint.Right, ps.rcPaint.Bottom));
+                }
+                for (int i = 0; i < count; i++)
+                {
+                    int at = 32 + i * 16;
+                    PaintArea(w, hdc, Rectangle.FromLTRB(BitConverter.ToInt32(regionBuffer, at),
+                        BitConverter.ToInt32(regionBuffer, at + 4), BitConverter.ToInt32(regionBuffer, at + 8),
+                        BitConverter.ToInt32(regionBuffer, at + 12)));
+                }
+            }
+            finally { SnipOverlayNative.EndPaint(w.Hwnd, ref ps); }
+        }
+        finally { SnipOverlayNative.DeleteObject(region); }
+        w.PaintCount++;
+        PaintTicks += Stopwatch.GetTimestamp() - start;
+        if (!w.Painted)
+        {
+            w.Painted = true;
+            if (++painted == Windows.Length)
+            {
+                var handler = FirstPaintCompleted;
+                if (handler != null) handler();
+            }
+        }
+    }
+
+    // Draws one monitor whole into a bitmap, exactly as its window paints.
+    public Bitmap Render(int index)
+    {
+        var w = Windows[index];
+        using (var target = new SnipDib(w.Bounds.Width, w.Bounds.Height, false))
+        {
+            PaintArea(w, target.Dc, new Rectangle(0, 0, w.Bounds.Width, w.Bounds.Height));
+            SnipOverlayNative.GdiFlush();
+            var copy = new Bitmap(w.Bounds.Width, w.Bounds.Height, PixelFormat.Format32bppArgb);
+            using (var g = Graphics.FromImage(copy))
+            {
+                g.CompositingMode = CompositingMode.SourceCopy;
+                g.DrawImageUnscaled(target.View, 0, 0);
+            }
+            return copy;
+        }
+    }
+
+    void PaintArea(SnipOverlayWindow w, IntPtr hdc, Rectangle r)
+    {
+        if (r.Width <= 0 || r.Height <= 0) return;
+        w.PaintedPixels += (long)r.Width * r.Height;
+        int ox = w.Bounds.X - Virtual.X, oy = w.Bounds.Y - Virtual.Y;
+        var v = w.Visual;
+        if (HighContrast) Fill(hdc, r, windowBrush);
+        else SnipOverlayNative.BitBlt(hdc, r.X, r.Y, r.Width, r.Height, dark.Dc, r.X + ox, r.Y + oy, 0x00CC0020);
+        Rectangle cut = Rectangle.Intersect(r, v.Cutout);
+        if (cut.Width > 0 && cut.Height > 0)
+            SnipOverlayNative.BitBlt(hdc, cut.X, cut.Y, cut.Width, cut.Height, bright.Dc, cut.X + ox, cut.Y + oy, 0x00CC0020);
+        if (v.Fill) Fill(hdc, Rectangle.Intersect(r, v.Marquee), highlightBrush);
+        Blend(hdc, r, v.GuideH, accent1, GuideAlpha);
+        Blend(hdc, r, v.GuideV, accent1, GuideAlpha);
+        if (!v.Marquee.IsEmpty)
+        {
+            int count = SnipOverlayGeometry.Ring(v.Marquee, w.Keyline, 0, dirty, 0);
+            for (int i = 0; i < count; i++) Blend(hdc, r, dirty[i], black1, KeylineAlpha);
+            count = SnipOverlayGeometry.Ring(v.Marquee, 0, w.Stroke, dirty, 0);
+            for (int i = 0; i < count; i++) Fill(hdc, Rectangle.Intersect(r, dirty[i]), accentBrush);
+        }
+        Overlay(hdc, r, v.Chip, chipDib);
+        Overlay(hdc, r, v.Loupe, loupeDib);
+        Overlay(hdc, r, v.Hint, w.HintDib);
+    }
+
+    static void Fill(IntPtr hdc, Rectangle r, IntPtr brush)
+    {
+        if (r.Width <= 0 || r.Height <= 0) return;
+        var rect = new SnipOverlayNative.RECT { Left = r.Left, Top = r.Top, Right = r.Right, Bottom = r.Bottom };
+        SnipOverlayNative.FillRect(hdc, ref rect, brush);
+    }
+
+    static void Blend(IntPtr hdc, Rectangle clip, Rectangle area, SnipDib colour, int alpha)
+    {
+        Rectangle r = Rectangle.Intersect(clip, area);
+        if (r.Width <= 0 || r.Height <= 0) return;
+        SnipOverlayNative.AlphaBlend(hdc, r.X, r.Y, r.Width, r.Height, colour.Dc, 0, 0, 1, 1, alpha << 16);
+    }
+
+    static void Overlay(IntPtr hdc, Rectangle clip, Rectangle area, SnipDib image)
+    {
+        if (image == null) return;
+        Rectangle r = Rectangle.Intersect(clip, area);
+        if (r.Width <= 0 || r.Height <= 0) return;
+        SnipOverlayNative.AlphaBlend(hdc, r.X, r.Y, r.Width, r.Height, image.Dc, r.X - area.X, r.Y - area.Y,
+            r.Width, r.Height, (255 << 16) | (1 << 24));
+    }
+
+    // ---- chrome: chip, loupe, hint ----------------------------------------------
+
+    Size chipSize;
+    readonly Dictionary<string, Font> fonts = new Dictionary<string, Font>();
+    readonly Dictionary<int, SolidBrush> brushes = new Dictionary<int, SolidBrush>();
+    readonly StringFormat typographic = MakeFormat();
+    Graphics measure;
+
+    static StringFormat MakeFormat()
+    {
+        var format = (StringFormat)StringFormat.GenericTypographic.Clone();
+        format.FormatFlags |= StringFormatFlags.MeasureTrailingSpaces | StringFormatFlags.NoWrap;
+        return format;
+    }
+
+    Font FontFor(string family, double pixels, FontStyle style)
+    {
+        string key = family + "|" + pixels.ToString("0.###") + "|" + (int)style;
+        Font font;
+        if (!fonts.TryGetValue(key, out font))
+        {
+            font = new Font(family, (float)pixels, style, GraphicsUnit.Pixel);
+            fonts[key] = font;
+        }
+        return font;
+    }
+
+    SolidBrush BrushFor(Color c)
+    {
+        SolidBrush brush;
+        if (!brushes.TryGetValue(c.ToArgb(), out brush)) { brush = new SolidBrush(c); brushes[c.ToArgb()] = brush; }
+        return brush;
+    }
+
+    float TextWidth(string text, Font font)
+    {
+        if (measure == null) measure = Graphics.FromImage(new Bitmap(1, 1));
+        measure.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+        return measure.MeasureString(text, font, PointF.Empty, typographic).Width;
+    }
+
+    static GraphicsPath Rounded(float x, float y, float w, float h, float radius)
+    {
+        var path = new GraphicsPath();
+        float d = Math.Min(radius * 2, Math.Min(w, h));
+        if (d <= 0) { path.AddRectangle(new RectangleF(x, y, w, h)); return path; }
+        path.AddArc(x, y, d, d, 180, 90);
+        path.AddArc(x + w - d, y, d, d, 270, 90);
+        path.AddArc(x + w - d, y + h - d, d, d, 0, 90);
+        path.AddArc(x, y + h - d, d, d, 90, 90);
+        path.CloseFigure();
+        return path;
+    }
+
+    void FillRounded(Graphics g, Color c, float x, float y, float w, float h, float radius)
+    {
+        using (var path = Rounded(x, y, w, h, radius)) g.FillPath(BrushFor(c), path);
+    }
+
+    void Text(Graphics g, string text, Font font, Color c, float x, float top, float height)
+    {
+        float y = top + (height - font.GetHeight(g)) / 2f;
+        g.DrawString(text, font, BrushFor(c), x, y, typographic);
+    }
+
+    static SnipDib Ensure(SnipDib dib, int width, int height)
+    {
+        if (dib != null && dib.Width >= width && dib.Height >= height) return dib;
+        if (dib != null) dib.Dispose();
+        return new SnipDib(width, height, true);
+    }
+
+    static void Prepare(Graphics g, int width, int height)
+    {
+        g.ResetClip();
+        g.CompositingMode = CompositingMode.SourceCopy;
+        g.FillRectangle(Brushes.Transparent, 0, 0, width, height);
+        g.CompositingMode = CompositingMode.SourceOver;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+        g.PixelOffsetMode = PixelOffsetMode.Half;
+    }
+
+    // "572 x 224" in bold on a solid accent chip, 22 DIP tall, 7 DIP padding.
+    void RenderChip(SnipOverlayWindow w, string text)
+    {
+        double s = w.Scale;
+        Font font = FontFor("Segoe UI", 12 * s, FontStyle.Bold);
+        int height = SnipOverlayGeometry.Px(22, s);
+        int pad = SnipOverlayGeometry.Px(7, s);
+        int width = (int)Math.Ceiling(TextWidth(text, font)) + 2 * pad;
+        chipDib = Ensure(chipDib, Math.Max(width, SnipOverlayGeometry.Px(160, s)), height);
+        chipSize = new Size(width, height);
+        chipScale = s;
+        Graphics g = chipDib.Draw();
+        Prepare(g, chipDib.Width, chipDib.Height);
+        FillRounded(g, accent, 0, 0, width, height, (float)(4 * s));
+        Text(g, text, font, onAccent, pad, 0, height);
+        g.Flush(FlushIntention.Sync);
+    }
+
+    public Size LoupeSize(double s)
+    {
+        int border = SnipOverlayGeometry.Px(SnipOverlayGeometry.LoupeBorderDip, s);
+        int viewport = SnipOverlayGeometry.LoupeSource * SnipOverlayGeometry.Px(SnipOverlayGeometry.LoupeZoomDip, s);
+        return new Size(viewport + 2 * border, viewport + SnipOverlayGeometry.Px(SnipOverlayGeometry.LoupeStripDip, s) + 2 * border);
+    }
+
+    // The pixel loupe: 15 source pixels at 8x, nearest neighbour, a faint grid,
+    // the centre pixel ringed in accent over a dark keyline, and a readout
+    // strip with the coordinates, a swatch and the hex colour.
+    void RenderLoupe(SnipOverlayWindow w)
+    {
+        double s = w.Scale;
+        Size size = LoupeSize(s);
+        int border = SnipOverlayGeometry.Px(1, s);
+        int zoom = SnipOverlayGeometry.Px(SnipOverlayGeometry.LoupeZoomDip, s);
+        int viewport = SnipOverlayGeometry.LoupeSource * zoom;
+        int strip = SnipOverlayGeometry.Px(SnipOverlayGeometry.LoupeStripDip, s);
+        int t1 = SnipOverlayGeometry.Px(1, s), t2 = SnipOverlayGeometry.Px(2, s);
+        if (loupeScale != s && loupeDib != null) { loupeDib.Dispose(); loupeDib = null; }
+        loupeDib = Ensure(loupeDib, size.Width, size.Height);
+        loupeScale = s;
+        Graphics g = loupeDib.Draw();
+        Prepare(g, loupeDib.Width, loupeDib.Height);
+        FillRounded(g, line, 0, 0, size.Width, size.Height, (float)(6 * s));
+        FillRounded(g, chrome, border, border, size.Width - 2 * border, size.Height - 2 * border, (float)(5 * s));
+        using (var inner = Rounded(border, border, size.Width - 2 * border, size.Height - 2 * border, (float)(5 * s)))
+        {
+            g.SetClip(inner);
+            g.SmoothingMode = SmoothingMode.None;
+            Point source = SnipOverlayGeometry.LoupeSourceOrigin(Pointer,
+                new Rectangle(Virtual.X, Virtual.Y, Virtual.Width, Virtual.Height), SnipOverlayGeometry.LoupeSource);
+            g.InterpolationMode = InterpolationMode.NearestNeighbor;
+            g.CompositingMode = CompositingMode.SourceCopy;
+            g.DrawImage(bright.View, new Rectangle(border, border, viewport, viewport),
+                source.X, source.Y, SnipOverlayGeometry.LoupeSource, SnipOverlayGeometry.LoupeSource, GraphicsUnit.Pixel);
+            g.CompositingMode = CompositingMode.SourceOver;
+            g.PixelOffsetMode = PixelOffsetMode.None;
+            SolidBrush grid = BrushFor(Color.FromArgb(GridAlpha, mat));
+            for (int i = 1; i < SnipOverlayGeometry.LoupeSource; i++)
+            {
+                g.FillRectangle(grid, border + i * zoom, border, t1, viewport);
+                g.FillRectangle(grid, border, border + i * zoom, viewport, t1);
+            }
+            int centre = border + (SnipOverlayGeometry.LoupeSource / 2) * zoom;
+            var cell = new Rectangle(centre - t2, centre - t2, zoom + 2 * t2, zoom + 2 * t2);
+            FillRing(g, Rectangle.Inflate(cell, t1, t1), t1, Color.FromArgb(KeylineAlpha, 0, 0, 0));
+            FillRing(g, cell, t2, accent);
+
+            // Readout: coordinates left; swatch and hex right.
+            LoupeCoordinates = Pointer.X.ToString(System.Globalization.CultureInfo.InvariantCulture) + ", " +
+                Pointer.Y.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            Color pixel;
+            bool hasPixel = TryGetPixel(Pointer, out pixel);
+            LoupePixel = hasPixel ? pixel : Color.Empty;
+            LoupeHex = hasPixel ? SnipOverlayGeometry.Hex(pixel.R, pixel.G, pixel.B) : "";
+            Font font;
+            RectangleF[] layout = ReadoutLayout(LoupeCoordinates, LoupeHex, s, out font);
+            float top = border + viewport;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            Text(g, LoupeCoordinates, font, ink, layout[0].X, top, strip);
+            if (hasPixel)
+            {
+                RectangleF sw = layout[1];
+                float radius = (float)(2 * s * sw.Width / (10 * s));
+                FillRounded(g, ink3, sw.X, top + sw.Y, sw.Width, sw.Height, radius);
+                FillRounded(g, pixel, sw.X + t1, top + sw.Y + t1, sw.Width - 2 * t1, sw.Height - 2 * t1, Math.Max(0, radius - t1));
+                Text(g, LoupeHex, font, ink, layout[2].X, top, strip);
+            }
+            g.ResetClip();
+        }
+        g.Flush(FlushIntention.Sync);
+    }
+
+    // Where the readout strip puts its three parts, loupe-local X and
+    // strip-local Y: the coordinates 6 DIP in from the left, the hex 6 DIP in
+    // from the right, the 10 DIP swatch 6 DIP before the hex. A line too wide
+    // for the strip is scaled down whole, gaps included, as a Viewbox would.
+    // [0] coordinates, [1] swatch, [2] hex (the last two empty without -hex).
+    public RectangleF[] ReadoutLayout(string coordinates, string hex, double s, out Font font)
+    {
+        Size size = LoupeSize(s);
+        int border = SnipOverlayGeometry.Px(1, s);
+        float strip = SnipOverlayGeometry.Px(SnipOverlayGeometry.LoupeStripDip, s);
+        bool hasHex = !string.IsNullOrEmpty(hex);
+        double margin = 6 * s, gap = 6 * s, swatch = 10 * s;
+        double available = size.Width - 2 * border - 2 * margin;
+        double fontPx = 11 * s;
+        font = FontFor("Segoe UI Semibold", fontPx, FontStyle.Regular);
+        double coordsWidth = TextWidth(coordinates, font);
+        double hexWidth = hasHex ? TextWidth(hex, font) : 0;
+        double need = coordsWidth + (hasHex ? gap + swatch + gap + hexWidth : 0);
+        if (need > available)
+        {
+            double k = available / need;
+            font = FontFor("Segoe UI Semibold", fontPx * k, FontStyle.Regular);
+            coordsWidth = TextWidth(coordinates, font);
+            hexWidth = hasHex ? TextWidth(hex, font) : 0;
+            gap *= k; swatch *= k;
+        }
+        float textHeight = font.GetHeight();
+        var result = new RectangleF[3];
+        result[0] = new RectangleF((float)(border + margin), (strip - textHeight) / 2f, (float)coordsWidth, textHeight);
+        if (hasHex)
+        {
+            float right = (float)(size.Width - border - margin);
+            float hexX = right - (float)hexWidth;
+            float swatchX = hexX - (float)gap - (float)swatch;
+            result[1] = new RectangleF(swatchX, (strip - (float)swatch) / 2f, (float)swatch, (float)swatch);
+            result[2] = new RectangleF(hexX, (strip - textHeight) / 2f, (float)hexWidth, textHeight);
+        }
+        return result;
+    }
+
+    void FillRing(Graphics g, Rectangle r, int thickness, Color c)
+    {
+        SolidBrush brush = BrushFor(c);
+        g.FillRectangle(brush, r.X, r.Y, r.Width, thickness);
+        g.FillRectangle(brush, r.X, r.Bottom - thickness, r.Width, thickness);
+        g.FillRectangle(brush, r.X, r.Y + thickness, thickness, r.Height - 2 * thickness);
+        g.FillRectangle(brush, r.Right - thickness, r.Y + thickness, thickness, r.Height - 2 * thickness);
+    }
+
+    // The instruction pill: "Drag a region or click a window  [Esc] cancel",
+    // 32 DIP tall on the chrome with a line border, drawn once per window.
+    void RenderHint(SnipOverlayWindow w)
+    {
+        double s = w.Scale;
+        Font text = FontFor("Segoe UI", 12 * s, FontStyle.Regular);
+        Font key = FontFor("Segoe UI Semibold", 11 * s, FontStyle.Regular);
+        const string message = HintMessage, keyText = HintKey, cancel = HintAction;
+        int border = SnipOverlayGeometry.Px(1, s);
+        int height = SnipOverlayGeometry.Px(32, s);
+        double pad = 12 * s;
+        double messageWidth = TextWidth(message, text), keyWidth = TextWidth(keyText, key), cancelWidth = TextWidth(cancel, text);
+        double keyPadX = 5 * s;
+        double keyBoxWidth = keyWidth + 2 * keyPadX + 2 * border;
+        double keyBoxHeight = key.GetHeight() + 1 * s + 2 * border;
+        double width = 2 * border + pad + messageWidth + 12 * s + keyBoxWidth + 6 * s + cancelWidth + pad;
+        int pixelWidth = (int)Math.Ceiling(width);
+        var dib = new SnipDib(pixelWidth, height, true);
+        Graphics g = dib.Draw();
+        Prepare(g, dib.Width, dib.Height);
+        FillRounded(g, line, 0, 0, pixelWidth, height, (float)(6 * s));
+        FillRounded(g, chrome, border, border, pixelWidth - 2 * border, height - 2 * border, (float)(5 * s));
+        float x = (float)(border + pad);
+        Text(g, message, text, ink, x, 0, height);
+        x += (float)(messageWidth + 12 * s);
+        float keyTop = (float)((height - keyBoxHeight) / 2);
+        FillRounded(g, line, x, keyTop, (float)keyBoxWidth, (float)keyBoxHeight, (float)(3 * s));
+        FillRounded(g, raised, x + border, keyTop + border, (float)keyBoxWidth - 2 * border, (float)keyBoxHeight - 2 * border, (float)(2 * s));
+        Text(g, keyText, key, ink, x + border + (float)keyPadX, keyTop, (float)(keyBoxHeight - 1 * s));
+        x += (float)(keyBoxWidth + 6 * s);
+        Text(g, cancel, text, ink2, x, 0, height);
+        g.Flush(FlushIntention.Sync);
+        if (w.HintDib != null) w.HintDib.Dispose();
+        w.HintDib = dib;
+    }
+}
+
+public static class SnipOverlayNative
+{
+    public const string ClassName = "SnipIT.SmartOverlay";
+    public static readonly IntPtr Instance = GetModuleHandle(null);
+    static WndProcDelegate wndProc;
+    static bool registered;
+    static readonly Dictionary<IntPtr, KeyValuePair<SnipOverlaySession, SnipOverlayWindow>> map =
+        new Dictionary<IntPtr, KeyValuePair<SnipOverlaySession, SnipOverlayWindow>>();
+
+    internal static Exception Failure(int error, string message)
+    {
+        return new InvalidOperationException(message + " (Win32 error " + error + ")");
+    }
+
+    public static void EnsureClass()
+    {
+        if (registered) return;
+        wndProc = WndProc;
+        var wc = new WNDCLASSEX
+        {
+            cbSize = Marshal.SizeOf(typeof(WNDCLASSEX)),
+            lpfnWndProc = Marshal.GetFunctionPointerForDelegate(wndProc),
+            hInstance = Instance,
+            hCursor = LoadCursor(IntPtr.Zero, (IntPtr)32515),  // IDC_CROSS
+            lpszClassName = ClassName
+        };
+        if (RegisterClassEx(ref wc) == 0)
+        {
+            int error = Marshal.GetLastWin32Error();
+            if (error != 1410) throw SnipOverlayNative.Failure(error, "RegisterClassEx failed.");  // already registered
+        }
+        registered = true;
+    }
+
+    internal static void Register(IntPtr hwnd, SnipOverlaySession session, SnipOverlayWindow window)
+    {
+        map[hwnd] = new KeyValuePair<SnipOverlaySession, SnipOverlayWindow>(session, window);
+    }
+
+    internal static void Unregister(IntPtr hwnd) { map.Remove(hwnd); }
+
+    static IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam)
+    {
+        KeyValuePair<SnipOverlaySession, SnipOverlayWindow> entry;
+        if (!map.TryGetValue(hwnd, out entry)) return DefWindowProc(hwnd, msg, wParam, lParam);
+        SnipOverlaySession session = entry.Key;
+        SnipOverlayWindow window = entry.Value;
+        try
+        {
+            switch (msg)
+            {
+                case 0x0014: return (IntPtr)1;  // WM_ERASEBKGND: every pixel is painted
+                case 0x000F: session.Paint(window); return IntPtr.Zero;  // WM_PAINT
+                case 0x0200: session.PointerMoved(); return IntPtr.Zero;  // WM_MOUSEMOVE
+                case 0x0201:  // WM_LBUTTONDOWN
+                    SetCapture(hwnd);
+                    if (session.MouseDown != null && !session.Closing) session.MouseDown(window.Index);
+                    return IntPtr.Zero;
+                case 0x0202:  // WM_LBUTTONUP
+                    try { if (session.MouseUp != null && !session.Closing) session.MouseUp(); }
+                    finally { if (GetCapture() == hwnd) ReleaseCapture(); }
+                    return IntPtr.Zero;
+                case 0x0204:  // WM_RBUTTONDOWN
+                    if (session.Cancel != null && !session.Closing) session.Cancel();
+                    return IntPtr.Zero;
+                case 0x0100:  // WM_KEYDOWN
+                    session.LastInputUtc = DateTime.UtcNow;
+                    if (wParam.ToInt64() == 0x1B && session.Cancel != null && !session.Closing) session.Cancel();
+                    return IntPtr.Zero;
+                case 0x0113: session.Timer((int)wParam.ToInt64()); return IntPtr.Zero;  // WM_TIMER
+                case 0x0010:  // WM_CLOSE: any one overlay closing cancels them all
+                    if (session.Closing) return DefWindowProc(hwnd, msg, wParam, lParam);
+                    if (session.CloseRequested != null) session.CloseRequested(); else session.Close();
+                    return IntPtr.Zero;
+                case 0x02E0: return IntPtr.Zero;  // WM_DPICHANGED: the window keeps its physical bounds
+                case 0x0002: session.Destroyed(window); break;  // WM_DESTROY
+            }
+        }
+        catch (Exception ex)
+        {
+            if (session.Fault == null) session.Fault = ex;
+            try { if (session.Faulted != null) session.Faulted(ex); else session.Close(); } catch { }
+            return IntPtr.Zero;
+        }
+        return DefWindowProc(hwnd, msg, wParam, lParam);
+    }
+
+    delegate IntPtr WndProcDelegate(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam);
+    public delegate bool EnumWindowsProc(IntPtr hwnd, IntPtr lParam);
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct WNDCLASSEX
+    {
+        public int cbSize, style;
+        public IntPtr lpfnWndProc;
+        public int cbClsExtra, cbWndExtra;
+        public IntPtr hInstance, hIcon, hCursor, hbrBackground;
+        public string lpszMenuName, lpszClassName;
+        public IntPtr hIconSm;
+    }
+
+    [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
+    [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X, Y; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct PAINTSTRUCT
+    {
+        public IntPtr hdc;
+        public bool fErase;
+        public RECT rcPaint;
+        public bool fRestore, fIncUpdate;
+        [MarshalAs(UnmanagedType.ByValArray, SizeConst = 32)] public byte[] rgbReserved;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct BITMAPINFOHEADER
+    {
+        public int biSize, biWidth, biHeight;
+        public short biPlanes, biBitCount;
+        public int biCompression, biSizeImage, biXPelsPerMeter, biYPelsPerMeter, biClrUsed, biClrImportant;
+    }
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern ushort RegisterClassEx(ref WNDCLASSEX wc);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern IntPtr CreateWindowEx(int exStyle, string className, string title, int style,
+        int x, int y, int width, int height, IntPtr parent, IntPtr menu, IntPtr instance, IntPtr param);
+    [DllImport("user32.dll")] static extern IntPtr DefWindowProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam);
+    [DllImport("user32.dll")] public static extern bool DestroyWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hwnd, int command);
+    [DllImport("user32.dll")] public static extern bool UpdateWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] public static extern bool InvalidateRect(IntPtr hwnd, ref RECT rect, bool erase);
+    [DllImport("user32.dll")] public static extern bool InvalidateRect(IntPtr hwnd, IntPtr rect, bool erase);
+    [DllImport("user32.dll")] public static extern int GetUpdateRgn(IntPtr hwnd, IntPtr region, bool erase);
+    [DllImport("user32.dll")] public static extern IntPtr BeginPaint(IntPtr hwnd, out PAINTSTRUCT ps);
+    [DllImport("user32.dll")] public static extern bool EndPaint(IntPtr hwnd, ref PAINTSTRUCT ps);
+    [DllImport("user32.dll")] public static extern int FillRect(IntPtr hdc, ref RECT rect, IntPtr brush);
+    [DllImport("user32.dll")] public static extern IntPtr SetTimer(IntPtr hwnd, IntPtr id, uint ms, IntPtr callback);
+    [DllImport("user32.dll")] public static extern bool KillTimer(IntPtr hwnd, IntPtr id);
+    [DllImport("user32.dll")] public static extern IntPtr SetCapture(IntPtr hwnd);
+    [DllImport("user32.dll")] public static extern IntPtr GetCapture();
+    [DllImport("user32.dll")] public static extern bool ReleaseCapture();
+    [DllImport("user32.dll", SetLastError = true)] public static extern bool GetCursorPos(out POINT point);
+    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hwnd, out RECT rect);
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hwnd);
+    [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hwnd);
+    [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc callback, IntPtr lParam);
+    [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW")] public static extern IntPtr GetWindowLongPtr(IntPtr hwnd, int index);
+    [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam);
+    [DllImport("user32.dll")] static extern IntPtr LoadCursor(IntPtr instance, IntPtr name);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern IntPtr GetModuleHandle(string name);
+    [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr hwnd, int attribute, out RECT value, int size);
+    [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr hwnd, int attribute, out int value, int size);
+    [DllImport("gdi32.dll", SetLastError = true)]
+    public static extern IntPtr CreateDIBSection(IntPtr hdc, ref BITMAPINFOHEADER info, int usage, out IntPtr bits, IntPtr section, int offset);
+    [DllImport("gdi32.dll")] public static extern IntPtr CreateCompatibleDC(IntPtr hdc);
+    [DllImport("gdi32.dll")] public static extern IntPtr SelectObject(IntPtr hdc, IntPtr obj);
+    [DllImport("gdi32.dll")] public static extern bool DeleteDC(IntPtr hdc);
+    [DllImport("gdi32.dll")] public static extern bool DeleteObject(IntPtr obj);
+    [DllImport("gdi32.dll")] public static extern IntPtr CreateSolidBrush(int colorRef);
+    [DllImport("gdi32.dll")] public static extern IntPtr CreateRectRgn(int left, int top, int right, int bottom);
+    [DllImport("gdi32.dll")] public static extern int GetRegionData(IntPtr region, int size, byte[] data);
+    [DllImport("gdi32.dll")] public static extern bool BitBlt(IntPtr hdc, int x, int y, int w, int h, IntPtr src, int sx, int sy, int rop);
+    [DllImport("gdi32.dll")] public static extern bool GdiFlush();
+    [DllImport("msimg32.dll")]
+    public static extern bool AlphaBlend(IntPtr hdc, int x, int y, int w, int h, IntPtr src, int sx, int sy, int sw, int sh, int blend);
+}
+'@
+
+function Initialize-SnipOverlayNative {
+    # Compiles the native Smart overlay (the C# in $script:SnipOverlayNativeSource)
+    # the first time a capture needs it; later calls return at once.
+    [CmdletBinding()]
+    param()
+
+    if ($null -ne ('SnipOverlaySession' -as [type])) { return }
+    $refs = @([System.Drawing.Bitmap].Assembly.Location, [System.Drawing.Color].Assembly.Location)
+    # .NET 9+ keeps Graphics in the private GDI+ assemblies; the compiler
+    # needs them, and the reference assemblies for the BCL types used here.
+    foreach ($privateAssembly in 'System.Private.Windows.GdiPlus', 'System.Private.Windows.Core') {
+        try { $refs += [System.Reflection.Assembly]::Load($privateAssembly).Location } catch {}
+    }
+    foreach ($name in 'System.Collections', 'System.Threading.Tasks.Parallel',
+        'System.ComponentModel.Primitives') {
+        $refs += Join-Path $PSHOME "ref\$name.dll"
+    }
+    $refs = $refs | Sort-Object -Unique
+    Add-Type -TypeDefinition $script:SnipOverlayNativeSource -ReferencedAssemblies $refs `
+        -CompilerOptions '-unsafe'
+}
+
+function Initialize-SnipOverlayWarmup {
+    # Pays the Smart overlay's one-time costs ahead of the first capture: the
+    # compile, the window class, and GDI+'s font and text setup. Safe to call
+    # any number of times. Not called at startup; a caller opts in.
+    [CmdletBinding()]
+    param()
+
+    Initialize-SnipOverlayNative
+    [SnipOverlayNative]::EnsureClass()
+    $session = [SnipOverlaySession]::new($null, [System.Drawing.Rectangle]::new(0, 0, 400, 300),
+        [string[]]@('warmup'), [System.Drawing.Rectangle[]]@([System.Drawing.Rectangle]::new(0, 0, 400, 300)),
+        [double[]]@(1.0), $false, $false, (Get-SnipOverlayPalette))
+    try {
+        $session.PointerSource = [Func[System.Drawing.Point]]{ [System.Drawing.Point]::new(10, 10) }
+        $session.Start([System.Drawing.Point]::new(10, 10))
+        [void]$session.BeginDrag([System.Drawing.Point]::new(10, 10))
+        $session.Render(0).Dispose()
+    } finally {
+        $session.Dispose()
+    }
+}
+
+function Get-SnipOverlayPalette {
+    # The overlay's colours as ARGB ints, in the order SnipOverlaySession reads
+    # them: Accent, OnAccent, Chrome, Line, Ink, Ink2, Ink3, Raised, Mat, then
+    # the High Contrast window and highlight fills. In High Contrast each
+    # token takes the system colour the Darkroom resources map it to.
+    [CmdletBinding()]
+    [OutputType([int[]])]
+    param([bool]$HighContrast = $false)
+
+    $resolve = {
+        param([string]$Token)
+        if ($HighContrast -and $script:SnipDarkroomHighContrastColors.ContainsKey($Token)) {
+            $name = $script:SnipDarkroomHighContrastColors[$Token] -replace 'Color$', ''
+            return [System.Drawing.SystemColors]::$name.ToArgb()
+        }
+        $channels = Get-SnipColorChannels -Color $script:SnipDarkroomTokens[$Token]
+        [System.Drawing.Color]::FromArgb(255, $channels.R, $channels.G, $channels.B).ToArgb()
+    }
+    $palette = foreach ($token in 'Accent', 'OnAccent', 'Chrome', 'Line', 'Ink', 'Ink2', 'Ink3', 'Raised', 'Mat') {
+        & $resolve $token
+    }
+    [int[]]@($palette + [System.Drawing.SystemColors]::Window.ToArgb() +
+        [System.Drawing.SystemColors]::Highlight.ToArgb())
+}
+
+function ConvertTo-SnipOverlayWindowEntries {
+    # The hover targets, front to back, as SnipOverlayWindowEntry objects.
+    # Accepts the native snapshot as is, or objects with Hwnd, X, Y, Width and
+    # Height (the suite's seam).
+    [CmdletBinding()]
+    param([AllowNull()] [object[]]$Entries)
+
+    $list = [System.Collections.Generic.List[SnipOverlayWindowEntry]]::new()
+    foreach ($entry in @($Entries)) {
+        if ($null -eq $entry) { continue }
+        if ($entry -is [SnipOverlayWindowEntry]) { $list.Add($entry); continue }
+        $converted = [SnipOverlayWindowEntry]::new()
+        $converted.Hwnd = [IntPtr]$entry.Hwnd
+        $converted.Bounds = [System.Drawing.Rectangle]::new([int]$entry.X, [int]$entry.Y,
+            [int]$entry.Width, [int]$entry.Height)
+        $list.Add($converted)
+    }
+    , $list.ToArray()
 }
 
 function Get-SnipOverlayService {
@@ -9159,10 +10139,12 @@ function Get-SnipOverlayService {
 }
 
 function New-SnipOverlayContext {
+    # The PowerShell half of one Smart overlay: the decisions that end it
+    # (click or drag, valid or not) and the close path. The native session
+    # owns pointer, hover, drawing and the per-move work.
     [CmdletBinding()]
     param(
-        [Parameter(Mandatory)] $Snapshot,
-        $SnapshotSource,
+        [Parameter(Mandatory)] $Session,
         [Parameter(Mandatory)] $VirtualBounds,
         [Parameter(Mandatory)] [object[]]$MonitorLayouts,
         [Parameter(Mandatory)] $Services,
@@ -9172,53 +10154,27 @@ function New-SnipOverlayContext {
     )
 
     $context = [pscustomobject][ordered]@{
-        Snapshot = $Snapshot
-        SnapshotSource = $SnapshotSource
+        Session = $Session
         VirtualBounds = $VirtualBounds
         MonitorLayouts = @($MonitorLayouts)
         Services = $Services
         HighContrast = $HighContrast
-        # Remote-session mode (see Get-SnipOverlayRedrawDecision): no guides,
-        # throttled redraws, and the dimmer is left whole during a drag.
         RemoteSession = $RemoteSession
-        LastRenderUtc = [datetime]::MinValue
-        LastRenderedPoint = $null
-        LastRenderedDragging = $false
-        Overlays = [System.Collections.ArrayList]::new()
         # Watchdog state. See Test-SnipOverlayIdleTimeout for why both halves
         # are needed before the overlay gives up on itself.
         IdleTimeout = $IdleTimeout
-        LastInputUtc = [datetime]::UtcNow
         IdleCancelled = $false
-        Dragging = $false
-        AnchorPhysical = $null
-        PointerPhysical = $null
-        Selection = $null
-        HoverHwnd = [IntPtr]::Zero
-        HoverBounds = $null
         ClickCandidateBounds = $null
-        PendingOverlay = $null
-        PointerDirty = $false
-        RenderCount = 0
-        CaptureOverlay = $null
+        Selection = $null
         SurfaceResult = 'UserCancelled'
         ErrorRecord = $null
         Closing = $false
-        RenderingHandler = $null
-        RenderingAttached = $false
+        Frame = $null
         Actions = $null
     }
 
     $readCursor = {
-        $getCursor = Get-SnipOverlayService -Services $context.Services `
-            -Name GetCursorPosition
-        $output = @(& $getCursor)
-        $point = if ($output.Count -gt 0) { $output[-1] } else { $null }
-        if ($null -eq $point -or $null -eq $point.PSObject.Properties['X'] -or
-            $null -eq $point.PSObject.Properties['Y']) {
-            throw [InvalidOperationException]::new(
-                'GetCursorPosition returned no physical point.')
-        }
+        $point = $context.Session.ReadPointer()
         [pscustomobject][ordered]@{ X=[int]$point.X; Y=[int]$point.Y }
     }.GetNewClosure()
     $close = {
@@ -9230,76 +10186,56 @@ function New-SnipOverlayContext {
         $context.Closing = $true
         $context.SurfaceResult = $Result
         if ($Result -ne 'Completed') { $context.Selection = $null }
-        if ($null -ne $context.CaptureOverlay) {
-            try { $context.CaptureOverlay.Window.ReleaseMouseCapture() } catch {}
-        }
-        $context.Dragging = $false
-        foreach ($overlay in @($context.Overlays)) {
-            if ($null -ne $overlay.Window -and -not $overlay.Closed) {
-                try { $overlay.Window.Close() } catch {}
-            }
-        }
+        try { $context.Session.Close() } catch {}
+        if ($null -ne $context.Frame) { $context.Frame.Continue = $false }
     }.GetNewClosure()
     $queuePointer = {
         param($Overlay)
         if ($context.Closing) { return }
-        $context.LastInputUtc = [datetime]::UtcNow
-        $context.PendingOverlay = $Overlay
-        $context.PointerDirty = $true
+        $context.Session.QueueInput()
     }.GetNewClosure()
     $beginDrag = {
         param($Overlay)
         if ($context.Closing) { return }
-        $context.LastInputUtc = [datetime]::UtcNow
         $point = & $readCursor
-        # Flush the newest queued hover against this exact physical point so
-        # a fast move/down/up cannot commit the previous frame's target.
-        $context.PendingOverlay = $Overlay
-        $context.PointerDirty = $true
-        Invoke-SnipOverlayRenderTick -Context $context -PhysicalPoint $point
-        $context.PointerPhysical = $point
-        $context.AnchorPhysical = $point
-        $context.Selection = [pscustomobject][ordered]@{
-            X=$point.X; Y=$point.Y; Width=0; Height=0
+        # The session settles the hover at this exact point before anchoring,
+        # so a fast move-down-up commits the window actually under the press.
+        $candidate = $context.Session.BeginDrag([System.Drawing.Point]::new($point.X, $point.Y))
+        $context.ClickCandidateBounds = if ($candidate.IsEmpty) { $null } else {
+            [pscustomobject][ordered]@{
+                X=$candidate.X; Y=$candidate.Y; Width=$candidate.Width; Height=$candidate.Height
+            }
         }
-        $context.ClickCandidateBounds = $context.HoverBounds
-        $context.Dragging = $true
-        $context.HoverHwnd = [IntPtr]::Zero
-        $context.HoverBounds = $null
-        $context.CaptureOverlay = $Overlay
-        $context.PointerDirty = $true
-        # The instruction banner has served its purpose once a drag starts; the
-        # render tick takes over and shows the live size chip instead. Hiding it
-        # here (rather than leaving it to the tick) keeps the banner from
-        # flashing on the frame between mouse-down and the next render.
-        foreach ($item in @($context.Overlays)) {
-            $item.HintBorder.Visibility = 'Collapsed'
-        }
-        try { $Overlay.Window.CaptureMouse() | Out-Null } catch {}
     }.GetNewClosure()
     $completeDrag = {
-        if (-not $context.Dragging -or $context.Closing) { return }
-        $context.LastInputUtc = [datetime]::UtcNow
+        if (-not $context.Session.Dragging -or $context.Closing) { return }
+        $context.Session.LastInputUtc = [datetime]::UtcNow
         $point = & $readCursor
-        $context.PointerPhysical = $point
-        $kind = Test-IsClickVsDrag `
-            -AnchorX $context.AnchorPhysical.X -AnchorY $context.AnchorPhysical.Y `
+        $anchor = $context.Session.Anchor
+        $kind = Test-IsClickVsDrag -AnchorX $anchor.X -AnchorY $anchor.Y `
             -CurrentX $point.X -CurrentY $point.Y
         if ($kind -eq 'click') {
             $context.Selection = $context.ClickCandidateBounds
         } else {
-            $context.Selection = Get-DragRectangle `
-                -AnchorX $context.AnchorPhysical.X -AnchorY $context.AnchorPhysical.Y `
+            $context.Selection = Get-DragRectangle -AnchorX $anchor.X -AnchorY $anchor.Y `
                 -CurrentX $point.X -CurrentY $point.Y
         }
-        try { $context.CaptureOverlay.Window.ReleaseMouseCapture() } catch {}
-        $context.Dragging = $false
+        $context.Session.EndDrag()
         $valid = $null -ne $context.Selection -and
             (Test-CaptureRectValid -Width ([int]$context.Selection.Width) `
                 -Height ([int]$context.Selection.Height))
         & $close $(if ($valid) { 'Completed' } else { 'UserCancelled' })
     }.GetNewClosure()
     $cancel = { & $close 'UserCancelled' }.GetNewClosure()
+    $fail = {
+        param([Exception]$Exception)
+        if ($null -eq $context.ErrorRecord) {
+            $context.ErrorRecord = [System.Management.Automation.ErrorRecord]::new(
+                $Exception, 'SnipOverlayFault',
+                [System.Management.Automation.ErrorCategory]::NotSpecified, $null)
+        }
+        & $close 'Failed'
+    }.GetNewClosure()
     $context.Actions = [pscustomobject][ordered]@{
         ReadCursor = $readCursor
         Close = $close
@@ -9307,394 +10243,29 @@ function New-SnipOverlayContext {
         BeginDrag = $beginDrag
         CompleteDrag = $completeDrag
         Cancel = $cancel
+        Fail = $fail
     }
+
+    # The native windows call back into the actions above on press, release,
+    # Esc or right-click, a window being closed, and any fault.
+    $Session.MouseDown = [Action[int]]{ param($index) & $beginDrag }.GetNewClosure()
+    $Session.MouseUp = [Action]{ & $completeDrag }.GetNewClosure()
+    $Session.Cancel = [Action]{ & $cancel }.GetNewClosure()
+    $Session.CloseRequested = [Action]{ & $cancel }.GetNewClosure()
+    $Session.Faulted = [Action[Exception]]{ param($exception) & $fail $exception }.GetNewClosure()
     $context
 }
 
-function Remove-SnipOverlayWindowEvents {
-    [CmdletBinding()]
-    param([Parameter(Mandatory)] $Overlay)
-
-    if (-not $Overlay.EventsAttached) { return }
-    $Overlay.EventsAttached = $false
-    try { $Overlay.Window.Remove_MouseMove($Overlay.MouseMoveHandler) } catch {}
-    try { $Overlay.Window.Remove_MouseLeftButtonDown($Overlay.MouseDownHandler) } catch {}
-    try { $Overlay.Window.Remove_MouseLeftButtonUp($Overlay.MouseUpHandler) } catch {}
-    try { $Overlay.Window.Remove_MouseRightButtonDown($Overlay.RightDownHandler) } catch {}
-    try { $Overlay.Window.Remove_KeyDown($Overlay.KeyDownHandler) } catch {}
-    try { $Overlay.Window.Remove_SourceInitialized($Overlay.PositionHandler) } catch {}
-    try { $Overlay.Window.Remove_Closed($Overlay.ClosedHandler) } catch {}
-}
-
-$script:SnipOverlayTokenDictionaries = @{}
-
-function Get-SnipOverlayTokenDictionary {
-    # The Darkroom tokens as one frozen-brush dictionary, built once per process
-    # and theme kind, then merged into every overlay window.
-    [CmdletBinding()]
-    param([bool]$HighContrast = $false)
-
-    $dictionary = $script:SnipOverlayTokenDictionaries[$HighContrast]
-    if ($null -eq $dictionary) {
-        $dictionary = [System.Windows.ResourceDictionary]::new()
-        [void](Register-SnipDarkroomResources -Resources $dictionary -HighContrast $HighContrast)
-        $script:SnipOverlayTokenDictionaries[$HighContrast] = $dictionary
-    }
-    $dictionary
-}
-
-function New-SnipOverlayWindow {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory)] $Context,
-        [Parameter(Mandatory)] $MonitorLayout
-    )
-
-    [xml]$xaml = [xml](Get-SnipXamlText -Name 'SmartOverlay')
-    $reader = [System.Xml.XmlNodeReader]::new($xaml)
-    $window = [System.Windows.Markup.XamlReader]::Load($reader)
-    # The overlay uses no Fluent control, only the Snip* tokens its hint, size
-    # chip, loupe, guides and marquees name, so it skips the Fluent theme walks
-    # (hundreds of milliseconds per window) and merges one shared dictionary.
-    $window.Resources.MergedDictionaries.Add(
-        (Get-SnipOverlayTokenDictionary -HighContrast ([bool]$Context.HighContrast)))
-    $windowIcon = Get-SnipWindowIconSource
-    if ($null -ne $windowIcon) { $window.Icon = $windowIcon }
-    $window.Left = [double]$MonitorLayout.DipX
-    $window.Top = [double]$MonitorLayout.DipY
-    $window.Width = [double]$MonitorLayout.DipWidth
-    $window.Height = [double]$MonitorLayout.DipHeight
-
-    $bgImage = $window.FindName('BgImage')
-    $bgImage.Width = [double]$MonitorLayout.DipWidth
-    $bgImage.Height = [double]$MonitorLayout.DipHeight
-    if ($Context.SnapshotSource -is [System.Windows.Media.Imaging.BitmapSource]) {
-        $sourceX = [int][math]::Round(
-            [double]$MonitorLayout.PhysicalX - [double]$Context.VirtualBounds.X,
-            0, [MidpointRounding]::AwayFromZero)
-        $sourceY = [int][math]::Round(
-            [double]$MonitorLayout.PhysicalY - [double]$Context.VirtualBounds.Y,
-            0, [MidpointRounding]::AwayFromZero)
-        $sourceWidth = [int][math]::Round(
-            [double]$MonitorLayout.PhysicalWidth,
-            0, [MidpointRounding]::AwayFromZero)
-        $sourceHeight = [int][math]::Round(
-            [double]$MonitorLayout.PhysicalHeight,
-            0, [MidpointRounding]::AwayFromZero)
-        $monitorSource = [System.Windows.Media.Imaging.CroppedBitmap]::new(
-            $Context.SnapshotSource,
-            [System.Windows.Int32Rect]::new(
-                $sourceX, $sourceY, $sourceWidth, $sourceHeight))
-        $monitorSource.Freeze()
-        $bgImage.Source = $monitorSource
-    }
-
-    $overlay = [pscustomobject][ordered]@{
-        Context = $Context
-        Layout = $MonitorLayout
-        Window = $window
-        Lifecycle = $null
-        BackgroundImage = $bgImage
-        Dimmer = $window.FindName('Dimmer')
-        HoverRect = $window.FindName('HoverRect')
-        HoverOutline = $window.FindName('HoverOutline')
-        DragOutline = $window.FindName('DragOutline')
-        DragRect = $window.FindName('DragRect')
-        HintBorder = $window.FindName('HintBorder')
-        HintText = $window.FindName('HintText')
-        HintCancelKey = $window.FindName('HintCancelKey')
-        HintCancelKeyText = $window.FindName('HintCancelKeyText')
-        HintCancelText = $window.FindName('HintCancelText')
-        GuideH = $window.FindName('GuideH')
-        GuideV = $window.FindName('GuideV')
-        SizeChip = $window.FindName('SizeChip')
-        SizeChipText = $window.FindName('SizeChipText')
-        DimBrushFocused = $null
-        DimBrushUnfocused = $null
-        LoupeBorder = $window.FindName('LoupeBorder')
-        LoupeImage = $window.FindName('LoupeImage')
-        LoupeGrid = $window.FindName('LoupeGrid')
-        LoupeText = $window.FindName('LoupeText')
-        LoupeSwatch = $window.FindName('LoupeSwatch')
-        LoupeHexText = $window.FindName('LoupeHexText')
-        LoupeBounds = $null
-        LoupePixel = $null
-        RenderedSelection = $null
-        RenderedHover = $null
-        RenderedCutout = $null
-        RenderedChipPlacement = $null
-        Closed = $false
-        EventsAttached = $false
-        MouseMoveHandler = $null
-        MouseDownHandler = $null
-        MouseUpHandler = $null
-        RightDownHandler = $null
-        KeyDownHandler = $null
-        PositionHandler = $null
-        ClosedHandler = $null
-    }
-    # The marquees, guides, chip and loupe take their colours from the Darkroom
-    # keys in the XAML (High Contrast republishes those as system colours); the
-    # grid is generated from the loupe constants so it can never drift from them.
-    $overlay.LoupeGrid.Data = [System.Windows.Media.Geometry]::Parse(
-        (Get-SnipLoupeGridData))
-    # Two dim levels: the monitor the pointer is on stays lighter so it reads as
-    # the one being worked on, and the rest recede. High contrast opts out — the
-    # system brush is the accessibility contract there, and darkening it would
-    # break it.
-    if ([bool]$Context.HighContrast) {
-        $overlay.Dimmer.Fill = [System.Windows.SystemColors]::WindowBrush
-        $overlay.DragRect.Fill = [System.Windows.SystemColors]::HighlightBrush
-        $overlay.DimBrushFocused = $overlay.Dimmer.Fill
-        $overlay.DimBrushUnfocused = $overlay.Dimmer.Fill
-    } else {
-        $overlay.DimBrushFocused = [System.Windows.Media.SolidColorBrush]::new(
-            [System.Windows.Media.Color]::FromArgb(0x66, 0, 0, 0))
-        $overlay.DimBrushUnfocused = [System.Windows.Media.SolidColorBrush]::new(
-            [System.Windows.Media.Color]::FromArgb(0x80, 0, 0, 0))
-        $overlay.DimBrushFocused.Freeze()
-        $overlay.DimBrushUnfocused.Freeze()
-        $overlay.Dimmer.Fill = $overlay.DimBrushFocused
-    }
-    [System.Windows.Automation.AutomationProperties]::SetName(
-        $window, "Smart capture overlay on $($MonitorLayout.Id)")
-
-    $register = Get-SnipOverlayService -Services $Context.Services -Name RegisterWindow
-    $unregister = Get-SnipOverlayService -Services $Context.Services -Name UnregisterWindow
-    $overlay.Lifecycle = Connect-SnipWindowLifecycle -Window $window `
-        -Register $register -Unregister $unregister
-    $positionState = [pscustomobject]@{ Overlay=$overlay }
-    $position = [EventHandler]{
-        param($sender,$eventArgs)
-        $item = $positionState.Overlay
-        $handle = [System.Windows.Interop.WindowInteropHelper]::new($item.Window).Handle
-        if ($handle -eq [IntPtr]::Zero) { return }
-        try {
-            $positionWindow = Get-SnipOverlayService `
-                -Services $item.Context.Services -Name PositionWindow
-            $positionOutput = @(& $positionWindow $handle $item.Layout)
-            $positioned = $positionOutput.Count -gt 0 -and
-                $positionOutput[-1] -is [bool] -and [bool]$positionOutput[-1]
-            if (-not $positioned) {
-                throw [ComponentModel.Win32Exception]::new(
-                    "SetWindowPos returned false for monitor '$($item.Layout.Id)'.")
-            }
-        } catch {
-            throw [InvalidOperationException]::new(
-                "SetWindowPos failed for monitor '$($item.Layout.Id)'.",
-                $_.Exception)
-        }
-    }.GetNewClosure()
-    $mouseMove = [System.Windows.Input.MouseEventHandler]{
-        param($sender,$eventArgs)
-        & $overlay.Context.Actions.QueuePointer $overlay | Out-Null
-    }.GetNewClosure()
-    $mouseDown = [System.Windows.Input.MouseButtonEventHandler]{
-        param($sender,$eventArgs)
-        if ($eventArgs.ChangedButton -eq [System.Windows.Input.MouseButton]::Left) {
-            & $overlay.Context.Actions.BeginDrag $overlay | Out-Null
-            $eventArgs.Handled = $true
-        }
-    }.GetNewClosure()
-    $mouseUp = [System.Windows.Input.MouseButtonEventHandler]{
-        param($sender,$eventArgs)
-        if ($eventArgs.ChangedButton -eq [System.Windows.Input.MouseButton]::Left) {
-            & $overlay.Context.Actions.CompleteDrag | Out-Null
-            $eventArgs.Handled = $true
-        }
-    }.GetNewClosure()
-    $rightDown = [System.Windows.Input.MouseButtonEventHandler]{
-        param($sender,$eventArgs)
-        & $overlay.Context.Actions.Cancel | Out-Null
-        $eventArgs.Handled = $true
-    }.GetNewClosure()
-    $keyDown = [System.Windows.Input.KeyEventHandler]{
-        param($sender,$eventArgs)
-        $overlay.Context.LastInputUtc = [datetime]::UtcNow
-        if ($eventArgs.Key -eq [System.Windows.Input.Key]::Escape) {
-            & $overlay.Context.Actions.Cancel | Out-Null
-            $eventArgs.Handled = $true
-        }
-    }.GetNewClosure()
-    $closedState = [pscustomobject]@{ Overlay=$overlay }
-    $closed = [EventHandler]{
-        param($sender,$eventArgs)
-        $closedState.Overlay.Closed = $true
-        Remove-SnipOverlayWindowEvents -Overlay $closedState.Overlay
-        # Any one overlay closing (Alt+F4 on a secondary monitor included)
-        # cancels the whole capture. Actions.Close is a no-op once the session
-        # is already closing, so a close it started does not re-enter here.
-        $closingContext = $closedState.Overlay.Context
-        if (-not $closingContext.Closing) {
-            & $closingContext.Actions.Close 'UserCancelled' | Out-Null
-        }
-    }.GetNewClosure()
-    $overlay.PositionHandler = $position
-    $overlay.MouseMoveHandler = $mouseMove
-    $overlay.MouseDownHandler = $mouseDown
-    $overlay.MouseUpHandler = $mouseUp
-    $overlay.RightDownHandler = $rightDown
-    $overlay.KeyDownHandler = $keyDown
-    $overlay.ClosedHandler = $closed
-    $window.Add_SourceInitialized($position)
-    $window.Add_MouseMove($mouseMove)
-    $window.Add_MouseLeftButtonDown($mouseDown)
-    $window.Add_MouseLeftButtonUp($mouseUp)
-    $window.Add_MouseRightButtonDown($rightDown)
-    $window.Add_KeyDown($keyDown)
-    $window.Add_Closed($closed)
-    $overlay.EventsAttached = $true
-    [void]$Context.Overlays.Add($overlay)
-    $overlay
-}
-
-function Set-SnipOverlayRectangleVisual {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory)] $RectangleControl,
-        $Intersection,
-        [double]$Outset = 0
-    )
-
-    if ($null -eq $Intersection) {
-        $RectangleControl.Visibility = 'Collapsed'
-        return
-    }
-    [System.Windows.Controls.Canvas]::SetLeft(
-        $RectangleControl, [double]$Intersection.DipX - $Outset)
-    [System.Windows.Controls.Canvas]::SetTop(
-        $RectangleControl, [double]$Intersection.DipY - $Outset)
-    $RectangleControl.Width = [double]$Intersection.DipWidth + (2.0 * $Outset)
-    $RectangleControl.Height = [double]$Intersection.DipHeight + (2.0 * $Outset)
-    $RectangleControl.Visibility = 'Visible'
-}
-
-function Set-SnipOverlayDimmerCutout {
-    # Punches the hovered / dragged region out of this overlay's scrim so the
-    # user sees the real pixels they are about to capture instead of a dimmed
-    # approximation of them. Clip does the work: the dimmer paints the whole
-    # monitor minus the hole, on every overlay the region crosses, so a
-    # selection spanning a seam is undimmed on both sides of it.
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory)] $Dimmer,
-        [Parameter(Mandatory)] [double]$MonitorDipWidth,
-        [Parameter(Mandatory)] [double]$MonitorDipHeight,
-        $Cutout
-    )
-
-    if ($null -eq $Cutout -or
-        [double]$Cutout.DipWidth -le 0 -or [double]$Cutout.DipHeight -le 0) {
-        if ($null -ne $Dimmer.Clip) { $Dimmer.Clip = $null }
-        return $null
-    }
-    $fullRect = [System.Windows.Rect]::new(0, 0, $MonitorDipWidth, $MonitorDipHeight)
-    $holeRect = [System.Windows.Rect]::new(
-        [double]$Cutout.DipX, [double]$Cutout.DipY,
-        [double]$Cutout.DipWidth, [double]$Cutout.DipHeight)
-    # The same hole as last frame: keep the clip, so the full-screen scrim is
-    # not invalidated by a pointer move that did not change it.
-    $current = $Dimmer.Clip
-    if ($current -is [System.Windows.Media.CombinedGeometry] -and
-        $current.Geometry1 -is [System.Windows.Media.RectangleGeometry] -and
-        $current.Geometry2 -is [System.Windows.Media.RectangleGeometry] -and
-        $current.Geometry1.Rect -eq $fullRect -and $current.Geometry2.Rect -eq $holeRect) {
-        return $current
-    }
-    $full = [System.Windows.Media.RectangleGeometry]::new($fullRect)
-    $hole = [System.Windows.Media.RectangleGeometry]::new($holeRect)
-    $combined = [System.Windows.Media.CombinedGeometry]::new(
-        [System.Windows.Media.GeometryCombineMode]::Exclude, $full, $hole)
-    $combined.Freeze()
-    $Dimmer.Clip = $combined
-    $combined
-}
-
-function Set-SnipOverlayGuides {
-    # Positions this overlay's guide hairlines through a physical pointer. Each
-    # line spans its own monitor and shows only on overlays the pointer's row
-    # or column actually crosses, so on side-by-side displays the horizontal
-    # guide carries on across the seam. -Hidden turns both off (remote mode).
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory)] $Overlay,
-        $PhysicalPoint,
-        [bool]$Hidden = $false
-    )
-
-    $layout = $Overlay.Layout
-    $showH = $false
-    $showV = $false
-    if (-not $Hidden -and $null -ne $PhysicalPoint) {
-        $showH = $PhysicalPoint.Y -ge $layout.PhysicalY -and
-            $PhysicalPoint.Y -lt ($layout.PhysicalY + $layout.PhysicalHeight)
-        $showV = $PhysicalPoint.X -ge $layout.PhysicalX -and
-            $PhysicalPoint.X -lt ($layout.PhysicalX + $layout.PhysicalWidth)
-    }
-    if ($showH -or $showV) {
-        $dip = ConvertTo-SnipDipPoint -PhysicalX ([double]$PhysicalPoint.X) `
-            -PhysicalY ([double]$PhysicalPoint.Y) `
-            -MonitorPhysicalX ([double]$layout.PhysicalX) `
-            -MonitorPhysicalY ([double]$layout.PhysicalY) `
-            -ScaleX ([double]$layout.ScaleX) -ScaleY ([double]$layout.ScaleY)
-    }
-    if ($showH) {
-        $Overlay.GuideH.Width = [double]$layout.DipWidth
-        [System.Windows.Controls.Canvas]::SetLeft($Overlay.GuideH, 0.0)
-        [System.Windows.Controls.Canvas]::SetTop($Overlay.GuideH, [double]$dip.Y)
-        $Overlay.GuideH.Visibility = 'Visible'
-    } elseif ($Overlay.GuideH.Visibility -ne 'Collapsed') {
-        $Overlay.GuideH.Visibility = 'Collapsed'
-    }
-    if ($showV) {
-        $Overlay.GuideV.Height = [double]$layout.DipHeight
-        [System.Windows.Controls.Canvas]::SetLeft($Overlay.GuideV, [double]$dip.X)
-        [System.Windows.Controls.Canvas]::SetTop($Overlay.GuideV, 0.0)
-        $Overlay.GuideV.Visibility = 'Visible'
-    } elseif ($Overlay.GuideV.Visibility -ne 'Collapsed') {
-        $Overlay.GuideV.Visibility = 'Collapsed'
-    }
-}
-
-function Set-SnipLoupePixelReadout {
-    # Fills the loupe's swatch and hex from a sampled pixel (see
-    # Get-SnipBitmapSourcePixel), or blanks both when there is none. The swatch
-    # is the captured colour itself, not UI chrome; its keyline is a token.
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory)] $Overlay,
-        $Pixel
-    )
-
-    $Overlay.LoupePixel = $Pixel
-    if ($null -eq $Pixel) {
-        $Overlay.LoupeHexText.Text = ''
-        $Overlay.LoupeSwatch.Visibility = 'Collapsed'
-        return
-    }
-    $previous = $Overlay.LoupeSwatch.Background
-    if (-not ($previous -is [System.Windows.Media.SolidColorBrush] -and
-            $previous.Color.R -eq $Pixel.R -and $previous.Color.G -eq $Pixel.G -and
-            $previous.Color.B -eq $Pixel.B)) {
-        $swatch = [System.Windows.Media.SolidColorBrush]::new(
-            [System.Windows.Media.Color]::FromRgb([byte]$Pixel.R, [byte]$Pixel.G, [byte]$Pixel.B))
-        $swatch.Freeze()
-        $Overlay.LoupeSwatch.Background = $swatch
-    }
-    $Overlay.LoupeHexText.Text = $Pixel.Hex
-    $Overlay.LoupeSwatch.Visibility = 'Visible'
-}
-
 function Invoke-SnipOverlayWatchdog {
-    # Runs on every composition tick, including the ones with no pointer work to
-    # do, because "nothing has happened for a while" is exactly the state it
-    # exists to notice. Services are looked up optionally: a caller that cannot
-    # answer "is an overlay in the foreground?" gets no watchdog rather than a
+    # Runs once a second while the overlay is up (and on every test tick),
+    # because "nothing has happened for a while" is exactly the state it exists
+    # to notice. Services are looked up optionally: a caller that cannot answer
+    # "is an overlay in the foreground?" gets no watchdog rather than a
     # watchdog that guesses.
     [CmdletBinding()]
     param([Parameter(Mandatory)] $Context)
 
-    if ($Context.Closing -or $Context.Dragging) { return $false }
+    if ($Context.Closing -or $Context.Session.Dragging) { return $false }
     $foregroundProperty = $Context.Services.PSObject.Properties['GetForegroundWindow']
     if ($null -eq $foregroundProperty -or $null -eq $foregroundProperty.Value) {
         return $false
@@ -9714,15 +10285,15 @@ function Invoke-SnipOverlayWatchdog {
         if ($foregroundOutput.Count) { $foreground = [IntPtr]$foregroundOutput[-1] }
     } catch { return $false }
     $overlayIsForeground = $false
-    foreach ($overlay in @($Context.Overlays)) {
-        $handle = [IntPtr]$overlay.Lifecycle.Handle
-        if ($handle -ne [IntPtr]::Zero -and $handle -eq $foreground) {
+    foreach ($window in @($Context.Session.Windows)) {
+        if ($window.Hwnd -ne [IntPtr]::Zero -and $window.Hwnd -eq $foreground) {
             $overlayIsForeground = $true
             break
         }
     }
 
-    $shouldCancel = Test-SnipOverlayIdleTimeout -LastInputUtc $Context.LastInputUtc `
+    $lastInputUtc = $Context.Session.LastInputUtc
+    $shouldCancel = Test-SnipOverlayIdleTimeout -LastInputUtc $lastInputUtc `
         -NowUtc $nowUtc -Timeout $Context.IdleTimeout `
         -OverlayIsForeground $overlayIsForeground
     if (-not $shouldCancel) { return $false }
@@ -9730,7 +10301,7 @@ function Invoke-SnipOverlayWatchdog {
     $Context.IdleCancelled = $true
     $message = ('Smart overlay self-cancelled: no pointer or key input for {0:n1}s ' +
         'and no overlay window held the foreground.') -f
-        ($nowUtc - $Context.LastInputUtc).TotalSeconds
+        ($nowUtc - $lastInputUtc).TotalSeconds
     $diagProperty = $Context.Services.PSObject.Properties['WriteDiagnostic']
     if ($null -ne $diagProperty -and $null -ne $diagProperty.Value) {
         try { & $diagProperty.Value $message | Out-Null } catch {}
@@ -9739,398 +10310,6 @@ function Invoke-SnipOverlayWatchdog {
     }
     & $Context.Actions.Close 'UserCancelled' | Out-Null
     $true
-}
-
-function Invoke-SnipOverlayRenderTick {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory)] $Context,
-        $PhysicalPoint
-    )
-
-    if ($Context.Closing) { return }
-    # Ahead of the dirty check on purpose: an idle overlay produces no pointer
-    # events, so a watchdog behind that check could never fire.
-    [void](Invoke-SnipOverlayWatchdog -Context $Context)
-    if ($Context.Closing -or -not $Context.PointerDirty) { return }
-    $forced = $PSBoundParameters.ContainsKey('PhysicalPoint')
-    $point = if ($forced) {
-        [pscustomobject][ordered]@{
-            X = [int]$PhysicalPoint.X
-            Y = [int]$PhysicalPoint.Y
-        }
-    } else {
-        & $Context.Actions.ReadCursor
-    }
-    # An explicit point is BeginDrag flushing the hover it is about to commit;
-    # that frame is never throttled.
-    if (-not $forced) {
-        $nowUtc = [datetime]::UtcNow
-        $decision = Get-SnipOverlayRedrawDecision -RemoteSession ([bool]$Context.RemoteSession) `
-            -Point $point -LastPoint $Context.LastRenderedPoint `
-            -StateChanged ([bool]$Context.Dragging -ne [bool]$Context.LastRenderedDragging) `
-            -NowUtc $nowUtc -LastRenderUtc $Context.LastRenderUtc
-        if ($decision -eq 'Skip') {
-            $Context.PointerDirty = $false
-            return
-        }
-        if ($decision -eq 'Defer') { return }
-    }
-    $Context.PointerDirty = $false
-    $Context.PointerPhysical = $point
-    $Context.LastRenderedPoint = $point
-    $Context.LastRenderedDragging = [bool]$Context.Dragging
-    $Context.LastRenderUtc = [datetime]::UtcNow
-
-    if ($Context.Dragging) {
-        $Context.Selection = Get-DragRectangle `
-            -AnchorX $Context.AnchorPhysical.X -AnchorY $Context.AnchorPhysical.Y `
-            -CurrentX $point.X -CurrentY $point.Y
-        $Context.HoverHwnd = [IntPtr]::Zero
-        $Context.HoverBounds = $null
-    } else {
-        $ownHandles = [System.Collections.Generic.List[IntPtr]]::new()
-        $ownValues = [System.Collections.Generic.HashSet[Int64]]::new()
-        foreach ($handle in @(
-                $Context.Overlays | ForEach-Object { $_.Lifecycle.Handle })) {
-            $nativeHandle = [IntPtr]$handle
-            if ($nativeHandle -ne [IntPtr]::Zero -and
-                $ownValues.Add($nativeHandle.ToInt64())) {
-                $ownHandles.Add($nativeHandle)
-            }
-        }
-        $getOwnHandles = Get-SnipOverlayService -Services $Context.Services `
-            -Name GetOwnWindowHandles
-        $registeredOutput = @(& $getOwnHandles)
-        foreach ($handle in $registeredOutput) {
-            if ($null -eq $handle) { continue }
-            $nativeHandle = [IntPtr]$handle
-            if ($nativeHandle -ne [IntPtr]::Zero -and
-                $ownValues.Add($nativeHandle.ToInt64())) {
-                $ownHandles.Add($nativeHandle)
-            }
-        }
-        $getWindow = Get-SnipOverlayService -Services $Context.Services -Name GetWindowAtPoint
-        $windowOutput = @(& $getWindow $point ([IntPtr[]]$ownHandles.ToArray()))
-        $hwnd = if ($windowOutput.Count -gt 0) {
-            [IntPtr]$windowOutput[-1]
-        } else {
-            [IntPtr]::Zero
-        }
-        $Context.HoverHwnd = $hwnd
-        $Context.HoverBounds = $null
-        if ($hwnd -ne [IntPtr]::Zero) {
-            $getBounds = Get-SnipOverlayService -Services $Context.Services -Name GetWindowBounds
-            $boundsOutput = @(& $getBounds $hwnd)
-            $bounds = if ($boundsOutput.Count -gt 0) { $boundsOutput[-1] } else { $null }
-            if ($null -ne $bounds -and
-                $null -ne $bounds.PSObject.Properties['X'] -and
-                $null -ne $bounds.PSObject.Properties['Y'] -and
-                $null -ne $bounds.PSObject.Properties['Width'] -and
-                $null -ne $bounds.PSObject.Properties['Height'] -and
-                [double]$bounds.Width -gt 0 -and [double]$bounds.Height -gt 0) {
-                $Context.HoverBounds = [pscustomobject][ordered]@{
-                    X=[double]$bounds.X; Y=[double]$bounds.Y
-                    Width=[double]$bounds.Width; Height=[double]$bounds.Height
-                }
-            }
-        }
-    }
-
-    # The outer @() matters: assigning an empty array out of an if-expression
-    # unrolls it to $null, and these are asked for their .Count below.
-    $selectionParts = @(if ($Context.Dragging -and $null -ne $Context.Selection) {
-        @(Get-SnipOverlayIntersections -Rectangle $Context.Selection `
-            -MonitorLayouts $Context.MonitorLayouts)
-    })
-    $hoverParts = @(if (-not $Context.Dragging -and $null -ne $Context.HoverBounds) {
-        @(Get-SnipOverlayIntersections -Rectangle $Context.HoverBounds `
-            -MonitorLayouts $Context.MonitorLayouts)
-    })
-
-    $pointerOverlay = @($Context.Overlays | Where-Object {
-        $point.X -ge $_.Layout.PhysicalX -and
-        $point.X -lt ($_.Layout.PhysicalX + $_.Layout.PhysicalWidth) -and
-        $point.Y -ge $_.Layout.PhysicalY -and
-        $point.Y -lt ($_.Layout.PhysicalY + $_.Layout.PhysicalHeight)
-    } | Select-Object -First 1)
-    $pointerOverlayItem = if ($pointerOverlay.Count) { $pointerOverlay[0] } else { $null }
-
-    # The size chip belongs to exactly one overlay: the one under the pointer,
-    # which owns the corner of the drag rectangle the user is actually moving.
-    # If the pointer has left the desktop mid-drag, fall back to the overlay
-    # holding the largest piece of the selection so the readout never vanishes.
-    $chipOverlay = $null
-    if ($Context.Dragging -and $selectionParts.Count -gt 0) {
-        if ($null -ne $pointerOverlayItem -and @($selectionParts | Where-Object {
-                $_.MonitorIndex -eq $pointerOverlayItem.Layout.Index
-            }).Count -gt 0) {
-            $chipOverlay = $pointerOverlayItem
-        } else {
-            $largestPart = @($selectionParts | Sort-Object -Property @{
-                Expression = { [double]$_.DipWidth * [double]$_.DipHeight }
-            } -Descending | Select-Object -First 1)
-            if ($largestPart.Count) {
-                $chipOverlay = @($Context.Overlays | Where-Object {
-                    $_.Layout.Index -eq $largestPart[0].MonitorIndex
-                } | Select-Object -First 1)[0]
-            }
-        }
-    }
-
-    foreach ($overlay in @($Context.Overlays)) {
-        $selectionPart = @($selectionParts | Where-Object {
-            $_.MonitorIndex -eq $overlay.Layout.Index
-        } | Select-Object -First 1)
-        $selectionPart = if ($selectionPart.Count) { $selectionPart[0] } else { $null }
-        $overlay.RenderedSelection = $selectionPart
-        Set-SnipOverlayRectangleVisual -RectangleControl $overlay.DragRect `
-            -Intersection $selectionPart
-        Set-SnipOverlayRectangleVisual -RectangleControl $overlay.DragOutline `
-            -Intersection $selectionPart -Outset 1
-
-        $hoverPart = @($hoverParts | Where-Object {
-            $_.MonitorIndex -eq $overlay.Layout.Index
-        } | Select-Object -First 1)
-        $hoverPart = if ($hoverPart.Count) { $hoverPart[0] } else { $null }
-        $overlay.RenderedHover = $hoverPart
-        Set-SnipOverlayRectangleVisual -RectangleControl $overlay.HoverRect `
-            -Intersection $hoverPart
-        Set-SnipOverlayRectangleVisual -RectangleControl $overlay.HoverOutline `
-            -Intersection $hoverPart -Outset 1
-
-        $isPointerOverlay = $null -ne $pointerOverlayItem -and
-            [object]::ReferenceEquals($overlay, $pointerOverlayItem)
-        $dimBrush = if ($isPointerOverlay) {
-            $overlay.DimBrushFocused
-        } else {
-            $overlay.DimBrushUnfocused
-        }
-        if (-not [object]::ReferenceEquals($overlay.Dimmer.Fill, $dimBrush)) {
-            $overlay.Dimmer.Fill = $dimBrush
-        }
-        # In a remote session the scrim stays whole while dragging: a hole that
-        # follows the pointer would repaint the whole monitor on every move. The
-        # marquee, chip and loupe still track the drag; the hover cut-out, which
-        # only changes when the window under the pointer does, is kept.
-        $cutout = if ($Context.Dragging) {
-            if ([bool]$Context.RemoteSession) { $null } else { $selectionPart }
-        } else {
-            $hoverPart
-        }
-        $overlay.RenderedCutout = Set-SnipOverlayDimmerCutout -Dimmer $overlay.Dimmer `
-            -MonitorDipWidth ([double]$overlay.Layout.DipWidth) `
-            -MonitorDipHeight ([double]$overlay.Layout.DipHeight) `
-            -Cutout $cutout
-
-        # Instruction banner before a drag, on the pointer's monitor only; the
-        # live size chip during one, on the chip overlay only. They are never
-        # both up, and neither is ever duplicated across displays.
-        $overlay.HintBorder.Visibility = if (-not $Context.Dragging -and $isPointerOverlay) {
-            'Visible'
-        } else {
-            'Collapsed'
-        }
-
-        Set-SnipOverlayGuides -Overlay $overlay -PhysicalPoint $point `
-            -Hidden ([bool]$Context.RemoteSession)
-
-        if ($null -ne $chipOverlay -and
-            [object]::ReferenceEquals($overlay, $chipOverlay) -and
-            $null -ne $selectionPart) {
-            $overlay.SizeChipText.Text = Get-SnipSizeChipText `
-                -Width $Context.Selection.Width -Height $Context.Selection.Height
-            # Make it visible before measuring: a Collapsed element measures to
-            # zero, which would place the chip as though it had no width and
-            # left-align it against the corner instead of right-aligning it.
-            $overlay.SizeChip.Visibility = 'Visible'
-            $overlay.SizeChip.Measure([System.Windows.Size]::new(
-                [double]::PositiveInfinity, [double]::PositiveInfinity))
-            $chipSize = $overlay.SizeChip.DesiredSize
-            $placement = Get-SnipSizeChipPlacement `
-                -RectX ([double]$selectionPart.DipX) `
-                -RectY ([double]$selectionPart.DipY) `
-                -RectWidth ([double]$selectionPart.DipWidth) `
-                -RectHeight ([double]$selectionPart.DipHeight) `
-                -ChipWidth ([double]$chipSize.Width) `
-                -ChipHeight ([double]$chipSize.Height) `
-                -MonitorWidth ([double]$overlay.Layout.DipWidth) `
-                -MonitorHeight ([double]$overlay.Layout.DipHeight)
-            $overlay.RenderedChipPlacement = $placement
-            [System.Windows.Controls.Canvas]::SetLeft($overlay.SizeChip, $placement.X)
-            [System.Windows.Controls.Canvas]::SetTop($overlay.SizeChip, $placement.Y)
-        } else {
-            $overlay.RenderedChipPlacement = $null
-            $overlay.SizeChip.Visibility = 'Collapsed'
-        }
-    }
-
-    foreach ($overlay in @($Context.Overlays)) {
-        if ($null -eq $pointerOverlayItem -or
-            -not [object]::ReferenceEquals($overlay, $pointerOverlayItem)) {
-            $overlay.LoupeBorder.Visibility = 'Collapsed'
-            $overlay.LoupeBounds = $null
-            continue
-        }
-
-        $loupeWidth = [int][math]::Round(
-            $overlay.LoupeBorder.Width * $overlay.Layout.ScaleX,
-            0, [MidpointRounding]::AwayFromZero)
-        $loupeHeight = [int][math]::Round(
-            $overlay.LoupeBorder.Height * $overlay.Layout.ScaleY,
-            0, [MidpointRounding]::AwayFromZero)
-        $position = Get-LoupePosition -MouseX $point.X -MouseY $point.Y `
-            -VsX ([int]$overlay.Layout.PhysicalX) `
-            -VsY ([int]$overlay.Layout.PhysicalY) `
-            -VsWidth ([int]$overlay.Layout.PhysicalWidth) `
-            -VsHeight ([int]$overlay.Layout.PhysicalHeight) `
-            -LoupeWidth $loupeWidth -LoupeHeight $loupeHeight
-        $pointerLocalX = $point.X - [double]$overlay.Layout.PhysicalX
-        $pointerLocalY = $point.Y - [double]$overlay.Layout.PhysicalY
-        $candidates = @(
-            [pscustomobject]@{ X=$position.X; Y=$position.Y },
-            [pscustomobject]@{
-                X=$pointerLocalX - $loupeWidth - 14
-                Y=$pointerLocalY - $loupeHeight - 10
-            },
-            [pscustomobject]@{
-                X=$pointerLocalX + 24
-                Y=$pointerLocalY - $loupeHeight - 10
-            },
-            [pscustomobject]@{
-                X=$pointerLocalX - $loupeWidth - 14
-                Y=$pointerLocalY + 24
-            },
-            [pscustomobject]@{ X=$pointerLocalX + 24; Y=$pointerLocalY + 24 }
-        )
-        # What the loupe must not sit on top of: the selection it is helping the
-        # user aim, and the size chip, which is anchored to the same corner the
-        # loupe wants to hug and would otherwise be covered by it. Both are in
-        # global physical pixels.
-        $avoidRects = [System.Collections.Generic.List[object]]::new()
-        if ($Context.Dragging -and $null -ne $Context.Selection) {
-            $avoidRects.Add([pscustomobject]@{
-                X = [double]$Context.Selection.X
-                Y = [double]$Context.Selection.Y
-                Width = [double]$Context.Selection.Width
-                Height = [double]$Context.Selection.Height
-            })
-        }
-        if ($null -ne $overlay.RenderedChipPlacement -and
-            $overlay.SizeChip.Visibility -eq 'Visible') {
-            $chipSize = $overlay.SizeChip.DesiredSize
-            $chipOrigin = ConvertTo-SnipPhysicalPoint `
-                -DipX ([double]$overlay.RenderedChipPlacement.X) `
-                -DipY ([double]$overlay.RenderedChipPlacement.Y) `
-                -MonitorPhysicalX ([double]$overlay.Layout.PhysicalX) `
-                -MonitorPhysicalY ([double]$overlay.Layout.PhysicalY) `
-                -ScaleX ([double]$overlay.Layout.ScaleX) `
-                -ScaleY ([double]$overlay.Layout.ScaleY)
-            $avoidRects.Add([pscustomobject]@{
-                X = [double]$chipOrigin.X
-                Y = [double]$chipOrigin.Y
-                Width = [double]$chipSize.Width * [double]$overlay.Layout.ScaleX
-                Height = [double]$chipSize.Height * [double]$overlay.Layout.ScaleY
-            })
-        }
-        # And the hint pill at the bottom centre, while it is up. DesiredSize
-        # includes the pill's bottom margin, so the gap under it is kept clear too.
-        if ($overlay.HintBorder.Visibility -eq 'Visible') {
-            if (-not $overlay.HintBorder.IsMeasureValid -or
-                $overlay.HintBorder.DesiredSize.Width -le 0) {
-                $overlay.HintBorder.Measure([System.Windows.Size]::new(
-                    [double]::PositiveInfinity, [double]::PositiveInfinity))
-            }
-            $hintSize = $overlay.HintBorder.DesiredSize
-            if ($hintSize.Width -gt 0 -and $hintSize.Height -gt 0) {
-                $avoidRects.Add([pscustomobject]@{
-                    X = [double]$overlay.Layout.PhysicalX +
-                        ([double]$overlay.Layout.DipWidth - $hintSize.Width) / 2.0 *
-                        [double]$overlay.Layout.ScaleX
-                    Y = [double]$overlay.Layout.PhysicalY +
-                        ([double]$overlay.Layout.DipHeight - $hintSize.Height) *
-                        [double]$overlay.Layout.ScaleY
-                    Width = [double]$hintSize.Width * [double]$overlay.Layout.ScaleX
-                    Height = [double]$hintSize.Height * [double]$overlay.Layout.ScaleY
-                })
-            }
-        }
-
-        $localX = 0
-        $localY = 0
-        $bestOverlap = [double]::PositiveInfinity
-        foreach ($candidate in $candidates) {
-            $candidateX = [math]::Max(0, [math]::Min(
-                [double]$overlay.Layout.PhysicalWidth - $loupeWidth,
-                [double]$candidate.X))
-            $candidateY = [math]::Max(0, [math]::Min(
-                [double]$overlay.Layout.PhysicalHeight - $loupeHeight,
-                [double]$candidate.Y))
-            $overlap = 0.0
-            $candidateGlobalX = [double]$overlay.Layout.PhysicalX + $candidateX
-            $candidateGlobalY = [double]$overlay.Layout.PhysicalY + $candidateY
-            foreach ($avoid in $avoidRects) {
-                $overlapWidth = [math]::Min(
-                    $candidateGlobalX + $loupeWidth, $avoid.X + $avoid.Width) -
-                    [math]::Max($candidateGlobalX, $avoid.X)
-                $overlapHeight = [math]::Min(
-                    $candidateGlobalY + $loupeHeight, $avoid.Y + $avoid.Height) -
-                    [math]::Max($candidateGlobalY, $avoid.Y)
-                if ($overlapWidth -gt 0 -and $overlapHeight -gt 0) {
-                    $overlap += $overlapWidth * $overlapHeight
-                }
-            }
-            if ($overlap -lt $bestOverlap) {
-                $bestOverlap = $overlap
-                $localX = $candidateX
-                $localY = $candidateY
-                if ($bestOverlap -eq 0) { break }
-            }
-        }
-        # $localX/$localY are monitor-local physical pixels; the Canvas wants
-        # monitor-local DIPs.
-        $loupeDip = ConvertTo-SnipDipPoint `
-            -PhysicalX ([double]$overlay.Layout.PhysicalX + $localX) `
-            -PhysicalY ([double]$overlay.Layout.PhysicalY + $localY) `
-            -MonitorPhysicalX ([double]$overlay.Layout.PhysicalX) `
-            -MonitorPhysicalY ([double]$overlay.Layout.PhysicalY) `
-            -ScaleX ([double]$overlay.Layout.ScaleX) `
-            -ScaleY ([double]$overlay.Layout.ScaleY)
-        [System.Windows.Controls.Canvas]::SetLeft($overlay.LoupeBorder, $loupeDip.X)
-        [System.Windows.Controls.Canvas]::SetTop($overlay.LoupeBorder, $loupeDip.Y)
-        $overlay.LoupeBounds = [pscustomobject][ordered]@{
-            X = [double]$overlay.Layout.PhysicalX + $localX
-            Y = [double]$overlay.Layout.PhysicalY + $localY
-            Width = $loupeWidth
-            Height = $loupeHeight
-        }
-        if ($Context.SnapshotSource -is [System.Windows.Media.Imaging.BitmapSource]) {
-            $source = Get-LoupeSourceRect -MouseX $point.X -MouseY $point.Y `
-                -VsX ([int]$Context.VirtualBounds.X) -VsY ([int]$Context.VirtualBounds.Y) `
-                -VsWidth ([int]$Context.VirtualBounds.Width) `
-                -VsHeight ([int]$Context.VirtualBounds.Height) `
-                -Size $script:SnipLoupeSourceSize
-            $loupeSource = [System.Windows.Media.Imaging.CroppedBitmap]::new(
-                $Context.SnapshotSource,
-                [System.Windows.Int32Rect]::new($source.X, $source.Y, $source.Size, $source.Size))
-            $loupeSource.Freeze()
-            # Stretch="Fill" over an exact multiple: the patch is magnified, and
-            # NearestNeighbor keeps the enlarged pixels square-edged.
-            $overlay.LoupeImage.Width = $script:SnipLoupeViewportSize
-            $overlay.LoupeImage.Height = $script:SnipLoupeViewportSize
-            $overlay.LoupeImage.Source = $loupeSource
-            # The pixel under the pointer, read from the same frozen patch.
-            $pixel = Get-SnipBitmapSourcePixel -Source $loupeSource `
-                -X ($point.X - [int]$Context.VirtualBounds.X - $source.X) `
-                -Y ($point.Y - [int]$Context.VirtualBounds.Y - $source.Y)
-            Set-SnipLoupePixelReadout -Overlay $overlay -Pixel $pixel
-        } else {
-            Set-SnipLoupePixelReadout -Overlay $overlay -Pixel $null
-        }
-        $overlay.LoupeText.Text = ('{0}, {1}' -f $point.X, $point.Y)
-        $overlay.LoupeBorder.Visibility = 'Visible'
-    }
-    $Context.RenderCount++
 }
 
 function Show-SmartOverlaySet {
@@ -10142,13 +10321,18 @@ function Show-SmartOverlaySet {
         [scriptblock]$HideWindows,
         [scriptblock]$RestoreWindows,
         [scriptblock]$CaptureFactory,
+        # Kept for callers that still pass it; the native overlay reads the
+        # snapshot Bitmap directly and needs no WPF BitmapSource.
         [scriptblock]$BitmapSourceFactory,
         $DisplayTopology,
         [timespan]$IdleTimeout = ([timespan]::FromSeconds(20))
     )
 
     $snapshot = $null
+    $session = $null
     $context = $null
+    $watchdog = $null
+    $registered = [System.Collections.Generic.List[IntPtr]]::new()
     $overlayServices = $Services
     try {
         if ($null -eq $overlayServices) {
@@ -10158,19 +10342,10 @@ function Show-SmartOverlaySet {
                 HideWindows = $HideWindows
                 RestoreWindows = $RestoreWindows
                 CaptureSnapshot = $CaptureFactory
-                ConvertSnapshotSource = $BitmapSourceFactory
-                GetCursorPosition = {
-                    $point = [Native+POINT]::new()
-                    if (-not [Native]::GetCursorPos([ref]$point)) {
-                        throw [InvalidOperationException]::new('GetCursorPos failed.')
-                    }
-                    [pscustomobject][ordered]@{ X=$point.X; Y=$point.Y }
+                GetWindowSnapshot = {
+                    param($ownHandles)
+                    [SnipOverlaySession]::SnapshotWindows([IntPtr[]]@($ownHandles))
                 }
-                GetWindowAtPoint = {
-                    param($point,$ownHandles)
-                    Get-SnipWindowAtPhysicalPoint -Point $point -OwnHandles $ownHandles
-                }
-                GetWindowBounds = { param($hwnd) Get-SnipWindowBounds -Hwnd $hwnd }
                 GetOwnWindowHandles = { @($script:SelfWindowHandles) }
                 GetForegroundWindow = { [Native]::GetForegroundWindow() }
                 GetUtcNow = { [datetime]::UtcNow }
@@ -10181,21 +10356,13 @@ function Show-SmartOverlaySet {
                             $hwnd, [Native]::HWND_TOPMOST,
                             [int]$layout.PhysicalX, [int]$layout.PhysicalY,
                             [int]$layout.PhysicalWidth, [int]$layout.PhysicalHeight,
-                            [Native]::SWP_NOACTIVATE -bor [Native]::SWP_SHOWWINDOW)) {
+                            [Native]::SWP_NOACTIVATE)) {
                         $nativeError = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
                         throw [ComponentModel.Win32Exception]::new(
                             $nativeError,
                             "SetWindowPos failed for monitor '$($layout.Id)'.")
                     }
                     $true
-                }
-                AddRenderingHandler = {
-                    param($handler)
-                    [System.Windows.Media.CompositionTarget]::add_Rendering($handler)
-                }
-                RemoveRenderingHandler = {
-                    param($handler)
-                    [System.Windows.Media.CompositionTarget]::remove_Rendering($handler)
                 }
                 RegisterWindow = { param($hwnd) Register-SelfWindowHandle -Hwnd $hwnd }
                 UnregisterWindow = { param($hwnd) Unregister-SelfWindowHandle -Hwnd $hwnd }
@@ -10206,10 +10373,8 @@ function Show-SmartOverlaySet {
 
         $topologyWasSupplied = $null -ne $DisplayTopology
         $requiredServices = @('HideWindows','RestoreWindows','CaptureSnapshot',
-            'ConvertSnapshotSource','GetCursorPosition',
-            'GetWindowAtPoint','GetWindowBounds','GetOwnWindowHandles','PositionWindow',
-            'AddRenderingHandler',
-            'RemoveRenderingHandler','RegisterWindow','UnregisterWindow','HighContrast')
+            'GetWindowSnapshot','GetOwnWindowHandles','PositionWindow',
+            'RegisterWindow','UnregisterWindow','HighContrast')
         if (-not $topologyWasSupplied) {
             $requiredServices = @('GetMonitorDescriptors','GetVirtualBounds') + $requiredServices
         }
@@ -10232,54 +10397,75 @@ function Show-SmartOverlaySet {
         if ($null -eq $virtualBounds) {
             throw [InvalidOperationException]::new('Virtual screen bounds are unavailable.')
         }
+        Initialize-SnipOverlayNative
 
         $hide = Get-SnipOverlayService -Services $overlayServices -Name HideWindows
         $restore = Get-SnipOverlayService -Services $overlayServices -Name RestoreWindows
         $capture = Get-SnipOverlayService -Services $overlayServices -Name CaptureSnapshot
-        $convert = Get-SnipOverlayService -Services $overlayServices -Name ConvertSnapshotSource
+        $snapshotWindows = Get-SnipOverlayService -Services $overlayServices -Name GetWindowSnapshot
+        $ownHandles = Get-SnipOverlayService -Services $overlayServices -Name GetOwnWindowHandles
         $hidden = & $hide
         try {
             $captureOutput = @(& $capture $virtualBounds)
             $snapshot = if ($captureOutput.Count) { $captureOutput[-1] } else { $null }
+            # The hover targets are read with the screen, so the highlight
+            # matches the frozen picture rather than whatever moves later.
+            $windowEntries = if ($null -ne $snapshot) {
+                ConvertTo-SnipOverlayWindowEntries -Entries @(& $snapshotWindows @(& $ownHandles))
+            }
         } finally {
             & $restore $hidden | Out-Null
         }
         if ($null -eq $snapshot) {
             throw [InvalidOperationException]::new('Virtual snapshot creation returned null.')
         }
-        $sourceOutput = @(& $convert $snapshot)
-        $snapshotSource = if ($sourceOutput.Count) { $sourceOutput[-1] } else { $null }
         $highContrast = [bool](Get-SnipOverlayService `
             -Services $overlayServices -Name HighContrast)
         # Optional: injected services that predate remote mode get local mode.
         $remoteProperty = $overlayServices.PSObject.Properties['RemoteSession']
         $remoteSession = $null -ne $remoteProperty -and [bool]$remoteProperty.Value
         [void](Write-SnipOverlaySessionMode -RemoteSession $remoteSession)
-        $context = New-SnipOverlayContext -Snapshot $snapshot `
-            -SnapshotSource $snapshotSource -VirtualBounds $virtualBounds `
+
+        $virtualRectangle = [System.Drawing.Rectangle]::new([int]$virtualBounds.X,
+            [int]$virtualBounds.Y, [int]$virtualBounds.Width, [int]$virtualBounds.Height)
+        $session = [SnipOverlaySession]::new(
+            $(if ($snapshot -is [System.Drawing.Bitmap]) { $snapshot } else { $null }),
+            $virtualRectangle,
+            [string[]]@($layouts | ForEach-Object { [string]$_.Id }),
+            [System.Drawing.Rectangle[]]@($layouts | ForEach-Object {
+                [System.Drawing.Rectangle]::new([int]$_.PhysicalX, [int]$_.PhysicalY,
+                    [int]$_.PhysicalWidth, [int]$_.PhysicalHeight)
+            }),
+            [double[]]@($layouts | ForEach-Object { [double]$_.ScaleY }),
+            $remoteSession, $highContrast, (Get-SnipOverlayPalette -HighContrast $highContrast))
+        $session.SetWindowSnapshot($windowEntries)
+        # The session holds its own copy of the pixels; the capture is done with.
+        $snapshotToDispose = $snapshot
+        $snapshot = $null
+        Invoke-SnipResourceDispose -Resource $snapshotToDispose
+        $cursorProperty = $overlayServices.PSObject.Properties['GetCursorPosition']
+        if ($null -ne $cursorProperty -and $null -ne $cursorProperty.Value) {
+            $getCursor = $cursorProperty.Value
+            $session.PointerSource = [Func[System.Drawing.Point]]{
+                $output = @(& $getCursor)
+                $point = if ($output.Count -gt 0) { $output[-1] } else { $null }
+                if ($null -eq $point -or $null -eq $point.PSObject.Properties['X'] -or
+                    $null -eq $point.PSObject.Properties['Y']) {
+                    throw [InvalidOperationException]::new(
+                        'GetCursorPosition returned no physical point.')
+                }
+                [System.Drawing.Point]::new([int]$point.X, [int]$point.Y)
+            }.GetNewClosure()
+        }
+
+        $context = New-SnipOverlayContext -Session $session -VirtualBounds $virtualBounds `
             -MonitorLayouts $layouts -Services $overlayServices `
             -HighContrast $highContrast -IdleTimeout $IdleTimeout `
             -RemoteSession $remoteSession
-        foreach ($layout in $layouts) {
-            New-SnipOverlayWindow -Context $context -MonitorLayout $layout | Out-Null
-        }
-
-        $renderState = [pscustomobject]@{ Context=$context }
-        $renderHandler = [EventHandler]{
-            param($sender,$eventArgs)
-            try {
-                Invoke-SnipOverlayRenderTick -Context $renderState.Context
-            } catch {
-                $renderState.Context.ErrorRecord = $_
-                & $renderState.Context.Actions.Close 'Failed' | Out-Null
-            }
-        }.GetNewClosure()
-        $context.RenderingHandler = $renderHandler
         $surface = [pscustomobject][ordered]@{
             Kind = 'Selecting'
-            Window = $context.Overlays[0].Window
-            Windows = @($context.Overlays | ForEach-Object Window)
             Context = $context
+            Session = $session
             Close = {
                 param([string]$result)
                 & $context.Actions.Close $result
@@ -10292,61 +10478,75 @@ function Show-SmartOverlaySet {
             if ($readyValue -is [bool] -and -not $readyValue) { $showSurface = $false }
         }
 
-        if ($showSurface) {
-            $addRendering = Get-SnipOverlayService -Services $overlayServices `
-                -Name AddRenderingHandler
-            # Treat subscription as owned before invoking the injected seam so
-            # a service that attaches and then throws is still detached.
-            $context.RenderingAttached = $true
-            & $addRendering $renderHandler | Out-Null
-            if ($TestAction) {
-                foreach ($overlay in @($context.Overlays)) {
-                    $overlay.Window.Opacity = 0
-                    $overlay.Window.ShowActivated = $false
-                    $overlay.Window.Show()
-                    $overlay.Window.UpdateLayout()
+        if ($showSurface -and -not $context.Closing) {
+            # Created here, under the calling thread's DPI context, so the
+            # physical bounds mean the same thing they meant to the topology.
+            $session.CreateWindows()
+            $register = Get-SnipOverlayService -Services $overlayServices -Name RegisterWindow
+            $position = Get-SnipOverlayService -Services $overlayServices -Name PositionWindow
+            for ($index = 0; $index -lt $session.Windows.Length; $index++) {
+                $hwnd = $session.Windows[$index].Hwnd
+                $registered.Add($hwnd)
+                & $register $hwnd | Out-Null
+                $positioned = @(& $position $hwnd $layouts[$index])
+                if ($positioned.Count -gt 0 -and $positioned[-1] -is [bool] -and -not $positioned[-1]) {
+                    throw [InvalidOperationException]::new(
+                        "SetWindowPos failed for monitor '$($layouts[$index].Id)'.")
                 }
+            }
+            $session.Start($session.ReadPointer())
+
+            if ($TestAction) {
+                # The windows exist but stay hidden: the suite drives the
+                # session through the kit and reads what it would draw.
                 $kit = [pscustomobject][ordered]@{
                     Context = $context
-                    Overlays = @($context.Overlays)
+                    Session = $session
+                    Windows = @($session.Windows)
                     QueuePointer = $context.Actions.QueuePointer
                     BeginDrag = $context.Actions.BeginDrag
                     CompleteDrag = $context.Actions.CompleteDrag
                     Cancel = $context.Actions.Cancel
                     Close = $context.Actions.Close
-                    RenderTick = { Invoke-SnipOverlayRenderTick -Context $context }.GetNewClosure()
+                    RenderTick = {
+                        if ($context.Closing) { return }
+                        if (Invoke-SnipOverlayWatchdog -Context $context) { return }
+                        [void]$session.Flush()
+                    }.GetNewClosure()
                 }
                 & $TestAction $kit | Out-Null
                 if (-not $context.Closing) { & $context.Actions.Cancel | Out-Null }
             } else {
                 # Every overlay is shown modelessly and the wait is a nested
-                # dispatcher frame. ShowDialog on the primary overlay looked
-                # equivalent but is not: WPF disables every other top-level
-                # window on the thread while a dialog runs, so the secondary
-                # overlays still painted yet dropped every mouse event, and a
-                # drag could only start on the primary monitor.
-                $frame = [System.Windows.Threading.DispatcherFrame]::new()
-                $frameState = [pscustomobject]@{ Frame = $frame }
-                $endFrame = [EventHandler]{
-                    param($sender,$eventArgs)
-                    $frameState.Frame.Continue = $false
-                }.GetNewClosure()
-                $context.Overlays[0].Window.Add_Closed($endFrame)
+                # dispatcher frame, which also pumps the native windows'
+                # messages. Close ends the frame.
+                $context.Frame = [System.Windows.Threading.DispatcherFrame]::new()
+                $watchdog = [System.Windows.Threading.DispatcherTimer]::new()
+                $watchdog.Interval = [timespan]::FromSeconds(1)
+                $watchdog.Add_Tick({
+                    try { [void](Invoke-SnipOverlayWatchdog -Context $context) }
+                    catch { & $context.Actions.Fail $_.Exception }
+                }.GetNewClosure())
                 # While the frame runs, the session crash handler leaves UI
                 # exceptions unhandled so they unwind into this function's
                 # catch and fail the capture cleanly.
                 $script:SnipOverlaySessionDepth++
                 try {
-                    for ($index = 1; $index -lt $context.Overlays.Count; $index++) {
-                        $context.Overlays[$index].Window.Show()
+                    $focus = [math]::Max(0, $session.FocusIndex)
+                    $session.Show($focus)
+                    $watchdog.Start()
+                    if (-not $context.Closing) {
+                        [System.Windows.Threading.Dispatcher]::PushFrame($context.Frame)
                     }
-                    $context.Overlays[0].Window.Show()
-                    [System.Windows.Threading.Dispatcher]::PushFrame($frame)
                 } finally {
                     $script:SnipOverlaySessionDepth = [math]::Max(0, $script:SnipOverlaySessionDepth - 1)
-                    try { $context.Overlays[0].Window.Remove_Closed($endFrame) } catch {}
+                    $watchdog.Stop()
                 }
             }
+        }
+        if ($null -ne $session.Fault -and $null -eq $context.ErrorRecord) {
+            & $context.Actions.Fail $session.Fault
+            $context.SurfaceResult = 'Failed'
         }
 
         if ($context.SurfaceResult -eq 'Completed') {
@@ -10384,17 +10584,18 @@ function Show-SmartOverlaySet {
         } else {
             $selection = $null
         }
-        # Crop the frozen snapshot the user actually selected on, before the
-        # finally below disposes it. Re-grabbing the live screen after the
-        # overlays close loses menus and tooltips that were open in the
-        # snapshot and can catch the dim layer or marquee mid-teardown.
+        # Crop the frozen snapshot the user actually selected on. Re-grabbing
+        # the live screen after the overlays close loses menus and tooltips
+        # that were open in the snapshot and can catch the overlay mid-teardown.
         $croppedBitmap = $null
-        if ($null -ne $selection -and $snapshot -is [System.Drawing.Bitmap]) {
+        if ($null -ne $selection -and $session.HasPixels) {
             $cropRectangle = Get-SnipSnapshotCropRectangle -Selection $selection `
                 -VirtualBounds $virtualBounds `
-                -SnapshotWidth $snapshot.Width -SnapshotHeight $snapshot.Height
+                -SnapshotWidth $virtualRectangle.Width -SnapshotHeight $virtualRectangle.Height
             if ($null -ne $cropRectangle) {
-                $croppedBitmap = New-SnipSnapshotCrop -Snapshot $snapshot -Rectangle $cropRectangle
+                $croppedBitmap = $session.Crop([System.Drawing.Rectangle]::new(
+                    [int]$cropRectangle.X, [int]$cropRectangle.Y,
+                    [int]$cropRectangle.Width, [int]$cropRectangle.Height))
                 $selection = [pscustomobject][ordered]@{
                     X = $cropRectangle.ScreenX
                     Y = $cropRectangle.ScreenY
@@ -10417,19 +10618,19 @@ function Show-SmartOverlaySet {
             ErrorRecord = $_
         }
     } finally {
-        if ($null -ne $context) {
-            if ($context.RenderingAttached) {
+        if ($null -ne $watchdog) { try { $watchdog.Stop() } catch {} }
+        if ($null -ne $session) {
+            try { $session.Close() } catch {}
+            if ($registered.Count -gt 0) {
                 try {
-                    $removeRendering = Get-SnipOverlayService `
-                        -Services $context.Services -Name RemoveRenderingHandler
-                    & $removeRendering $context.RenderingHandler | Out-Null
+                    $unregister = Get-SnipOverlayService -Services $overlayServices `
+                        -Name UnregisterWindow
+                    foreach ($hwnd in $registered) {
+                        try { & $unregister $hwnd | Out-Null } catch {}
+                    }
                 } catch {}
-                $context.RenderingAttached = $false
             }
-            foreach ($overlay in @($context.Overlays)) {
-                try { $overlay.Window.Close() } catch {}
-                Remove-SnipOverlayWindowEvents -Overlay $overlay
-            }
+            try { $session.Dispose() } catch {}
         }
         if ($null -ne $snapshot) {
             try { Invoke-SnipResourceDispose -Resource $snapshot } catch {}

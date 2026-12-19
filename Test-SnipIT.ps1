@@ -80,71 +80,6 @@ It 'reports drag for negative delta exceeding threshold' {
     ShouldBe (Test-IsClickVsDrag -AnchorX 100 -AnchorY 100 -CurrentX 80 -CurrentY 100) 'drag'
 }
 
-Describe 'Get-LoupeSourceRect'
-It 'centers source on cursor in middle of screen' {
-    $r = Get-LoupeSourceRect -MouseX 1000 -MouseY 500 -VsX 0 -VsY 0 -VsWidth 1920 -VsHeight 1080 -Size 18
-    ShouldBe $r.X 991; ShouldBe $r.Y 491
-}
-It 'clamps to left edge when cursor at x=0' {
-    $r = Get-LoupeSourceRect -MouseX 0 -MouseY 500 -VsX 0 -VsY 0 -VsWidth 1920 -VsHeight 1080
-    ShouldBe $r.X 0
-}
-It 'clamps to top edge when cursor at y=0' {
-    $r = Get-LoupeSourceRect -MouseX 500 -MouseY 0 -VsX 0 -VsY 0 -VsWidth 1920 -VsHeight 1080
-    ShouldBe $r.Y 0
-}
-It 'clamps to right edge when cursor near max x' {
-    $r = Get-LoupeSourceRect -MouseX 1920 -MouseY 500 -VsX 0 -VsY 0 -VsWidth 1920 -VsHeight 1080 -Size 18
-    ShouldBe $r.X (1920 - 18)
-}
-It 'clamps to bottom edge when cursor near max y' {
-    $r = Get-LoupeSourceRect -MouseX 500 -MouseY 1080 -VsX 0 -VsY 0 -VsWidth 1920 -VsHeight 1080 -Size 18
-    ShouldBe $r.Y (1080 - 18)
-}
-It 'handles negative virtual-screen origin (left monitor)' {
-    $r = Get-LoupeSourceRect -MouseX -500 -MouseY 200 -VsX -1920 -VsY 0 -VsWidth 3840 -VsHeight 1080 -Size 18
-    ShouldBe $r.X 1411
-}
-It 'samples an odd-sized patch by default so one pixel is dead centre' {
-    $r = Get-LoupeSourceRect -MouseX 1000 -MouseY 500 -VsX 0 -VsY 0 -VsWidth 1920 -VsHeight 1080
-    ShouldBe ($r.Size % 2) 1
-    $half = [math]::Floor($r.Size / 2)
-    ShouldBe ($r.X + $half) 1000
-    ShouldBe ($r.Y + $half) 500
-}
-
-Describe 'Get-LoupeMagnification'
-It 'magnifies the shipped loupe by a whole-number factor of 8' {
-    $m = Get-LoupeMagnification
-    ShouldBe $m.Factor 8
-    ShouldBeTrue $m.IsIntegral
-    ShouldBeTrue $m.IsCentred
-}
-It 'reports a fractional viewport-to-source ratio as not integral' {
-    $m = Get-LoupeMagnification -ViewportSize 136 -SourceSize 16
-    ShouldBeFalse $m.IsIntegral
-    ShouldBeFalse $m.IsCentred
-}
-It 'throws when the source size is not positive' {
-    $threw = $false
-    try { Get-LoupeMagnification -ViewportSize 136 -SourceSize 0 } catch { $threw = $true }
-    ShouldBeTrue $threw
-}
-
-Describe 'Get-LoupePosition'
-It 'places loupe to bottom-right when room available' {
-    $p = Get-LoupePosition -MouseX 100 -MouseY 100 -VsX 0 -VsY 0 -VsWidth 1920 -VsHeight 1080
-    ShouldBe $p.X 124; ShouldBe $p.Y 124
-}
-It 'flips loupe to left when near right edge' {
-    $p = Get-LoupePosition -MouseX 1900 -MouseY 100 -VsX 0 -VsY 0 -VsWidth 1920 -VsHeight 1080 -LoupeWidth 170
-    ShouldBeTrue ($p.X -lt 1900)
-}
-It 'flips loupe upward when near bottom edge' {
-    $p = Get-LoupePosition -MouseX 100 -MouseY 1070 -VsX 0 -VsY 0 -VsWidth 1920 -VsHeight 1080 -LoupeHeight 190
-    ShouldBeTrue ($p.Y -lt 1070)
-}
-
 Describe 'Get-DefaultSnipFilename'
 It 'formats timestamp as snip-yyyyMMdd-HHmmss.png' {
     $t = [datetime]'2026-04-15T02:46:12'
@@ -687,28 +622,6 @@ It 'handles empty array' {
 It 'exactly-at-cap returns the whole set' {
     $r = Get-TrimmedRecent -Items (1..100) -MaxDepth 100
     ShouldBe $r.Count 100
-}
-
-Describe 'Get-LoupePosition flip margins'
-It 'uses custom FlipMarginX when near right edge' {
-    $p = Get-LoupePosition -MouseX 1900 -MouseY 100 `
-        -VsX 0 -VsY 0 -VsWidth 1920 -VsHeight 1080 `
-        -LoupeWidth 170 -LoupeHeight 190 -FlipMarginX 20
-    # After flip: X = MouseX - LoupeWidth - FlipMarginX = 1900 - 170 - 20 = 1710
-    ShouldBe $p.X 1710
-}
-It 'uses custom FlipMarginY when near bottom edge' {
-    $p = Get-LoupePosition -MouseX 100 -MouseY 1070 `
-        -VsX 0 -VsY 0 -VsWidth 1920 -VsHeight 1080 `
-        -LoupeWidth 170 -LoupeHeight 190 -FlipMarginY 25
-    # After flip: Y = MouseY - LoupeHeight - FlipMarginY = 1070 - 190 - 25 = 855
-    ShouldBe $p.Y 855
-}
-It 'does not flip when loupe fits comfortably' {
-    $p = Get-LoupePosition -MouseX 500 -MouseY 500 `
-        -VsX 0 -VsY 0 -VsWidth 1920 -VsHeight 1080
-    ShouldBe $p.X 524
-    ShouldBe $p.Y 524
 }
 
 Describe 'Get-ImageFormatNameFromPath extra'
@@ -2805,81 +2718,6 @@ It 'rejects zero-area and non-positive-DPI monitor descriptors' {
     }
 }
 
-It 'maps a cross-monitor physical selection without a seam' {
-    $layouts = @(Get-SnipMonitorLayouts -MonitorDescriptors $script:MixedDpiMonitorDescriptors)
-    $rect = Get-DragRectangle -AnchorX -500 -AnchorY 100 -CurrentX 500 -CurrentY 600
-    $parts = @(Get-SnipOverlayIntersections -Rectangle $rect -MonitorLayouts $layouts)
-
-    ShouldBe $parts.Count 2
-    ShouldBe (($parts | Measure-Object PhysicalWidth -Sum).Sum) 1000
-    ShouldBe $parts[0].MonitorId 'left-125'
-    ShouldBe $parts[0].PhysicalX -500
-    ShouldBe $parts[0].PhysicalWidth 500
-    ShouldBe $parts[0].DipX 880
-    ShouldBe $parts[0].DipWidth 400
-    ShouldBe $parts[1].MonitorId 'primary-100'
-    ShouldBe $parts[1].PhysicalX 0
-    ShouldBe $parts[1].PhysicalWidth 500
-    ShouldBe $parts[1].DipX 0
-    ShouldBe $parts[1].DipWidth 500
-}
-
-It 'uses half-open bounds at the mixed-DPI monitor seam' {
-    $layouts = @(Get-SnipMonitorLayouts -MonitorDescriptors $script:MixedDpiMonitorDescriptors)
-    $left = @(Get-SnipOverlayIntersections `
-        -Rectangle ([pscustomobject]@{ X=-1; Y=10; Width=1; Height=20 }) `
-        -MonitorLayouts $layouts)
-    $right = @(Get-SnipOverlayIntersections `
-        -Rectangle ([pscustomobject]@{ X=0; Y=10; Width=1; Height=20 }) `
-        -MonitorLayouts $layouts)
-    $both = @(Get-SnipOverlayIntersections `
-        -Rectangle ([pscustomobject]@{ X=-1; Y=10; Width=2; Height=20 }) `
-        -MonitorLayouts $layouts)
-
-    ShouldBe $left.Count 1
-    ShouldBe $left[0].MonitorId 'left-125'
-    ShouldBe $right.Count 1
-    ShouldBe $right[0].MonitorId 'primary-100'
-    ShouldBe $both.Count 2
-    ShouldBe (($both | Measure-Object PhysicalWidth -Sum).Sum) 2
-}
-
-It 'returns intersections in monitor-layout order' {
-    $layouts = @(Get-SnipMonitorLayouts -MonitorDescriptors @(
-        $script:MixedDpiMonitorDescriptors[1],
-        $script:MixedDpiMonitorDescriptors[0]
-    ))
-    $parts = @(Get-SnipOverlayIntersections `
-        -Rectangle ([pscustomobject]@{ X=-10; Y=10; Width=20; Height=20 }) `
-        -MonitorLayouts $layouts)
-    ShouldBe (($parts | ForEach-Object MonitorId) -join ',') 'primary-100,left-125'
-}
-
-It 'returns no intersections for zero-area selection geometry' {
-    $layouts = @(Get-SnipMonitorLayouts -MonitorDescriptors $script:MixedDpiMonitorDescriptors)
-    foreach ($rectangle in @(
-        [pscustomobject]@{ X=0; Y=0; Width=0; Height=10 },
-        [pscustomobject]@{ X=0; Y=0; Width=10; Height=0 }
-    )) {
-        ShouldBe @(Get-SnipOverlayIntersections -Rectangle $rectangle `
-            -MonitorLayouts $layouts).Count 0
-    }
-}
-
-It 'rejects malformed selection geometry' {
-    $layouts = @(Get-SnipMonitorLayouts -MonitorDescriptors $script:MixedDpiMonitorDescriptors)
-    $threw = $false
-    try {
-        Get-SnipOverlayIntersections `
-            -Rectangle ([pscustomobject]@{ X=0; Y=0; Width=10 }) `
-            -MonitorLayouts $layouts | Out-Null
-    } catch {
-        $threw = $true
-        ShouldBeTrue ($_.Exception.Message -match 'Height')
-    }
-    ShouldBeTrue $threw
-}
-
 It 'normalizes fractional physical bounds once with away-from-zero rounding' {
     $layouts = @(Get-SnipMonitorLayouts -MonitorDescriptors @(
         [pscustomobject]@{
@@ -2902,12 +2740,6 @@ It 'normalizes fractional physical bounds once with away-from-zero rounding' {
     ShouldBe $layouts[1].PhysicalX 0
     ShouldBe $layouts[1].PhysicalWidth 1920
     ShouldBe $layouts[1].DpiX 96.0
-
-    $parts = @(Get-SnipOverlayIntersections `
-        -Rectangle ([pscustomobject]@{ X=-1; Y=10; Width=2; Height=20 }) `
-        -MonitorLayouts $layouts)
-    ShouldBe $parts.Count 2
-    ShouldBe (($parts | Measure-Object PhysicalWidth -Sum).Sum) 2
 }
 
 It 'rejects a positive fractional monitor size that normalizes to zero pixels' {
@@ -4341,13 +4173,6 @@ It 'keeps duplicate monitor ids apart by index' {
     ShouldBe $layouts[0].Index 0
     ShouldBe $layouts[1].Index 1
     ShouldBe $layouts[0].Id $layouts[1].Id
-    $parts = @(Get-SnipOverlayIntersections -MonitorLayouts $layouts -Rectangle (
-        [pscustomobject]@{ X=1800; Y=100; Width=300; Height=200 }))
-    ShouldBe $parts.Count 2
-    ShouldBe $parts[0].MonitorIndex 0
-    ShouldBe $parts[1].MonitorIndex 1
-    ShouldBe $parts[0].PhysicalWidth 120
-    ShouldBe $parts[1].PhysicalWidth 180
 }
 
 Describe 'Monitor display names and ordering'
@@ -4455,36 +4280,6 @@ It 'returns empty for nothing usable' {
     ShouldBe (Get-SnipMonitorInstanceKey -Value '   ') ''
 }
 
-Describe 'Get-SnipSizeChipPlacement'
-It 'sits just below the drag rectangle and right-aligns to it' {
-    $placement = Get-SnipSizeChipPlacement -RectX 100 -RectY 100 -RectWidth 400 -RectHeight 300 `
-        -ChipWidth 90 -ChipHeight 26 -MonitorWidth 1920 -MonitorHeight 1080
-    ShouldBe $placement.X 410
-    ShouldBe $placement.Y 408
-    ShouldBe $placement.Edge 'Below'
-}
-It 'flips above the rectangle at the bottom edge of the monitor' {
-    $placement = Get-SnipSizeChipPlacement -RectX 100 -RectY 700 -RectWidth 400 -RectHeight 370 `
-        -ChipWidth 90 -ChipHeight 26 -MonitorWidth 1920 -MonitorHeight 1080
-    ShouldBe $placement.Edge 'Above'
-    ShouldBe $placement.Y 666
-}
-It 'tucks inside a selection that fills the monitor' {
-    $placement = Get-SnipSizeChipPlacement -RectX 0 -RectY 0 -RectWidth 1920 -RectHeight 1080 `
-        -ChipWidth 90 -ChipHeight 26 -MonitorWidth 1920 -MonitorHeight 1080
-    ShouldBe $placement.Edge 'Inside'
-    ShouldBe $placement.Y 1046
-    ShouldBe $placement.X 1830
-}
-It 'never lets the chip leave the monitor' {
-    $placement = Get-SnipSizeChipPlacement -RectX -50 -RectY 0 -RectWidth 60 -RectHeight 40 `
-        -ChipWidth 90 -ChipHeight 26 -MonitorWidth 1920 -MonitorHeight 1080
-    ShouldBe $placement.X 0
-    $placement = Get-SnipSizeChipPlacement -RectX 1900 -RectY 0 -RectWidth 200 -RectHeight 40 `
-        -ChipWidth 90 -ChipHeight 26 -MonitorWidth 1920 -MonitorHeight 1080
-    ShouldBe $placement.X 1830
-}
-
 Describe 'Test-SnipOverlayIdleTimeout'
 It 'never cancels while an overlay holds the foreground' {
     $now = [datetime]::new(2026, 1, 1, 12, 0, 0, [DateTimeKind]::Utc)
@@ -4581,42 +4376,6 @@ It 'reads the environment override and SESSIONNAME by default' {
     }
 }
 
-Describe 'Get-SnipOverlayRedrawDecision'
-$script:RedrawNow = [datetime]::new(2026, 1, 1, 12, 0, 0, [DateTimeKind]::Utc)
-It 'always renders in a local session, even on the same pixel at once' {
-    $p = [pscustomobject]@{ X = 10; Y = 20 }
-    ShouldBe (Get-SnipOverlayRedrawDecision -RemoteSession $false -Point $p -LastPoint $p `
-        -NowUtc $script:RedrawNow -LastRenderUtc $script:RedrawNow) 'Render'
-}
-It 'skips a remote frame when the pointer is on the same physical pixel' {
-    $p = [pscustomobject]@{ X = 10; Y = 20 }
-    $last = [pscustomobject]@{ X = 10; Y = 20 }
-    ShouldBe (Get-SnipOverlayRedrawDecision -RemoteSession $true -Point $p -LastPoint $last `
-        -NowUtc $script:RedrawNow -LastRenderUtc $script:RedrawNow.AddSeconds(-1)) 'Skip'
-}
-It 'defers a remote frame that comes sooner than about 30 Hz allows' {
-    $p = [pscustomobject]@{ X = 11; Y = 20 }
-    $last = [pscustomobject]@{ X = 10; Y = 20 }
-    ShouldBe (Get-SnipOverlayRedrawDecision -RemoteSession $true -Point $p -LastPoint $last `
-        -NowUtc $script:RedrawNow -LastRenderUtc $script:RedrawNow.AddMilliseconds(-10)) 'Defer'
-    ShouldBe (Get-SnipOverlayRedrawDecision -RemoteSession $true -Point $p -LastPoint $last `
-        -NowUtc $script:RedrawNow -LastRenderUtc $script:RedrawNow.AddMilliseconds(-33)) 'Render'
-}
-It 'caps remote redraws at about 30 per second' {
-    ShouldBeTrue ($script:SnipRemoteRedrawInterval.TotalMilliseconds -ge 33)
-    ShouldBeTrue ($script:SnipRemoteRedrawInterval.TotalMilliseconds -le 34)
-}
-It 'renders a remote state change at once, even on the same pixel' {
-    $p = [pscustomobject]@{ X = 10; Y = 20 }
-    ShouldBe (Get-SnipOverlayRedrawDecision -RemoteSession $true -Point $p -LastPoint $p `
-        -StateChanged $true -NowUtc $script:RedrawNow -LastRenderUtc $script:RedrawNow) 'Render'
-}
-It 'renders the first remote frame' {
-    $p = [pscustomobject]@{ X = 10; Y = 20 }
-    ShouldBe (Get-SnipOverlayRedrawDecision -RemoteSession $true -Point $p -LastPoint $null `
-        -NowUtc $script:RedrawNow -LastRenderUtc $script:RedrawNow) 'Render'
-}
-
 Describe 'Write-SnipOverlaySessionMode'
 It 'reports a mode once and again only when it changes' {
     $saved = $script:SnipOverlayLoggedMode
@@ -4629,30 +4388,6 @@ It 'reports a mode once and again only when it changes' {
     } finally {
         $script:SnipOverlayLoggedMode = $saved
     }
-}
-
-Describe 'Smart overlay readouts'
-It 'labels the size chip with bare whole pixels' {
-    ShouldBe (Get-SnipSizeChipText -Width 572 -Height 224) "572 $([char]0x00D7) 224"
-    ShouldBe (Get-SnipSizeChipText -Width 1 -Height 1) "1 $([char]0x00D7) 1"
-}
-It 'formats a sampled pixel as upper-case #RRGGBB' {
-    ShouldBe (Get-SnipPixelHex -R 0x3B -G 0x42 -B 0x52) '#3B4252'
-    ShouldBe (Get-SnipPixelHex -R 0 -G 0 -B 0) '#000000'
-    ShouldBe (Get-SnipPixelHex -R 255 -G 255 -B 255) '#FFFFFF'
-}
-It 'draws one loupe grid hairline per pixel edge inside the viewport' {
-    $data = Get-SnipLoupeGridData
-    $verticals = [regex]::Matches($data, 'M[0-9.]+,0V120').Count
-    $horizontals = [regex]::Matches($data, 'M0,[0-9.]+H120').Count
-    ShouldBe $verticals ($script:SnipLoupeSourceSize - 1)
-    ShouldBe $horizontals ($script:SnipLoupeSourceSize - 1)
-    ShouldBeTrue ($data.StartsWith('M8.5,0V120'))
-    ShouldBeTrue ($data -match 'M112\.5,0V120')
-}
-It 'keeps the loupe at about 120 px with an 8x whole-pixel zoom' {
-    ShouldBe $script:SnipLoupeViewportSize 120
-    ShouldBe ($script:SnipLoupeViewportSize / $script:SnipLoupeSourceSize) 8
 }
 
 Describe 'Get-SnipPreviewPlacement across monitors'

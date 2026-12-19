@@ -2606,53 +2606,6 @@ Describe 'Own windows hidden for capture' {
     }
 }
 
-Describe 'Smart overlay snapshot ownership' {
-    It 'restores hidden windows when snapshot allocation fails' {
-        $state = @{ Hidden = 0; Restored = 0 }
-        $result = Show-SmartOverlay `
-            -HideWindows { $state.Hidden++; @('own-window') }.GetNewClosure() `
-            -RestoreWindows { param($hidden) $state.Restored++; Should-Be @($hidden)[0] 'own-window' }.GetNewClosure() `
-            -CaptureFactory { param($bounds) throw 'snapshot failed' }
-
-        Should-Be $result.Result 'Failed'
-        Should-Be $state.Hidden 1
-        Should-Be $state.Restored 1
-    }
-
-    It 'disposes the virtual snapshot once when BitmapSource conversion fails' {
-        $snapshot = New-OwnershipProbe -Id virtual-snapshot
-        $result = Show-SmartOverlay `
-            -HideWindows { @() } `
-            -RestoreWindows { param($hidden) } `
-            -CaptureFactory { param($bounds) $snapshot }.GetNewClosure() `
-            -BitmapSourceFactory { param($bitmap) throw 'conversion failed' }
-
-        Should-Be $result.Result 'Failed'
-        Should-Be $snapshot.DisposeCount 1
-    }
-
-    It 'skips the modal overlay when surface readiness declines it' {
-        $snapshot = New-OwnershipProbe -Id declined-smart-surface
-        $state = @{ ReadyCount = 0 }
-        $result = Show-SmartOverlay `
-            -HideWindows { @() } `
-            -RestoreWindows { param($hidden) } `
-            -CaptureFactory { param($bounds) $snapshot }.GetNewClosure() `
-            -BitmapSourceFactory { param($bitmap) $null } `
-            -OnSurfaceReady {
-                param($surface)
-                $state.ReadyCount++
-                $close = $surface.Close
-                & $close 'Preempted'
-                $false
-            }.GetNewClosure()
-
-        Should-Be $state.ReadyCount 1
-        Should-Be $result.Result 'Preempted'
-        Should-Be $snapshot.DisposeCount 1
-    }
-}
-
 function New-SnipOverlayTestFixture {
     param([object[]]$MonitorDescriptors = @(
         [pscustomobject][ordered]@{
@@ -2666,35 +2619,29 @@ function New-SnipOverlayTestFixture {
     ))
 
     $snapshot = New-OwnershipProbe -Id overlay-snapshot
-    $snapshotSource = [System.Windows.Media.Imaging.WriteableBitmap]::new(
-        3520, 1080, 96, 96,
-        [System.Windows.Media.PixelFormats]::Bgra32,
-        $null)
-    $snapshotSource.Freeze()
     $state = @{
         MonitorDescriptors = $MonitorDescriptors
         Snapshot = $snapshot
-        SnapshotSource = $snapshotSource
         HideCount = 0
         RestoreCount = 0
         SnapshotCount = 0
-        ConvertCount = 0
         RegisterHandles = [System.Collections.ArrayList]::new()
         UnregisterHandles = [System.Collections.ArrayList]::new()
-        RenderingAdds = [System.Collections.ArrayList]::new()
-        RenderingRemoves = [System.Collections.ArrayList]::new()
         CursorX = -500
         CursorY = 100
         CursorCount = 0
-        WindowAtPointCount = 0
-        WindowBoundsCount = 0
+        WindowSnapshotCount = 0
+        OwnHandlesSeen = $null
         HoverWidth = 400
         OwnRegistryHandles = @()
         OwnRegistryReads = 0
         PositionCalls = 0
+        # The hover targets, front to back, as the window snapshot reports
+        # them. $null means the one default window from HoverWidth.
+        WindowEntries = $null
         # Watchdog seams. Zero means "something other than an overlay owns the
         # foreground", which is half of what the watchdog needs; the other half
-        # is an idle LastInputUtc, which the context starts at "now" so the
+        # is an idle LastInputUtc, which the session starts at "now" so the
         # default 20 s timeout never trips in the other tests.
         ForegroundHwnd = [IntPtr]::Zero
         Diagnostics = [System.Collections.ArrayList]::new()
@@ -2722,26 +2669,17 @@ function New-SnipOverlayTestFixture {
             Should-Be $bounds.Width 3520
             $state.Snapshot
         }.GetNewClosure()
-        ConvertSnapshotSource = {
-            param($bitmap)
-            $state.ConvertCount++
-            Should-BeTrue ([object]::ReferenceEquals($bitmap, $state.Snapshot))
-            $state.SnapshotSource
-        }.GetNewClosure()
         GetCursorPosition = {
             $state.CursorCount++
             [pscustomobject][ordered]@{ X=$state.CursorX; Y=$state.CursorY }
         }.GetNewClosure()
-        GetWindowAtPoint = {
-            param($point,$ownHandles)
-            $state.WindowAtPointCount++
-            [IntPtr]4242
-        }.GetNewClosure()
-        GetWindowBounds = {
-            param($hwnd)
-            $state.WindowBoundsCount++
+        GetWindowSnapshot = {
+            param($ownHandles)
+            $state.WindowSnapshotCount++
+            $state.OwnHandlesSeen = @($ownHandles)
+            if ($null -ne $state.WindowEntries) { return @($state.WindowEntries) }
             [pscustomobject][ordered]@{
-                X=-200; Y=40; Width=$state.HoverWidth; Height=300
+                Hwnd=[IntPtr]4242; X=-200; Y=40; Width=$state.HoverWidth; Height=300
             }
         }.GetNewClosure()
         GetOwnWindowHandles = {
@@ -2759,14 +2697,6 @@ function New-SnipOverlayTestFixture {
             param($hwnd,$layout)
             $state.PositionCalls++
             $true
-        }.GetNewClosure()
-        AddRenderingHandler = {
-            param($handler)
-            [void]$state.RenderingAdds.Add($handler)
-        }.GetNewClosure()
-        RemoveRenderingHandler = {
-            param($handler)
-            [void]$state.RenderingRemoves.Add($handler)
         }.GetNewClosure()
         RegisterWindow = {
             param($hwnd)
@@ -2914,6 +2844,496 @@ Describe 'Display topology cache' {
     }
 }
 
+# A snapshot of the fixture's virtual screen in one flat colour, for tests that
+# read what the overlay would paint.
+function New-SnipOverlayTestSnapshot {
+    param([System.Drawing.Color]$Color = [System.Drawing.Color]::FromArgb(255, 200, 100, 50))
+
+    $snapshot = [System.Drawing.Bitmap]::new(3520, 1080,
+        [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+    $paint = [System.Drawing.Graphics]::FromImage($snapshot)
+    try { $paint.Clear($Color) } finally { $paint.Dispose() }
+    $snapshot
+}
+
+function Get-SnipOverlayTestWindow {
+    param($Kit, [string]$Id)
+    @($Kit.Session.Windows | Where-Object { $_.Id -eq $Id })[0]
+}
+
+function Get-SnipTestRgb {
+    param([System.Drawing.Bitmap]$Bitmap, [int]$X, [int]$Y)
+    $pixel = $Bitmap.GetPixel($X, $Y)
+    @([int]$pixel.R, [int]$pixel.G, [int]$pixel.B)
+}
+
+function Should-BeRgb {
+    param([int[]]$Actual, [int[]]$Expected, [int]$Tol = 0)
+    for ($channel = 0; $channel -lt 3; $channel++) {
+        if ([math]::Abs($Actual[$channel] - $Expected[$channel]) -gt $Tol) {
+            throw "Expected RGB ($($Expected -join ',')) +/-$Tol but got ($($Actual -join ','))"
+        }
+    }
+}
+
+function Test-SnipRectanglesOverlap {
+    param($A, $B)
+    $width = [math]::Min($A.X + $A.Width, $B.X + $B.Width) - [math]::Max($A.X, $B.X)
+    $height = [math]::Min($A.Y + $A.Height, $B.Y + $B.Height) - [math]::Max($A.Y, $B.Y)
+    $width -gt 0 -and $height -gt 0
+}
+
+# Show-SmartOverlaySet turns anything a TestAction throws into Result='Failed'
+# with the record attached, which would otherwise hide an assertion failure
+# behind an unhelpful 'expected UserCancelled'.
+function Assert-SnipOverlayCancelled {
+    param($Result)
+
+    if ($Result.Result -ne 'UserCancelled' -and $null -ne $Result.ErrorRecord) {
+        throw $Result.ErrorRecord.Exception
+    }
+    Should-Be $Result.Result 'UserCancelled'
+}
+
+# Drives a drag from (-500,100) on the 125% left monitor to (200,400) on the
+# 100% primary, so the selection crosses the seam at x=0 and both overlays
+# own a piece of it. Hands the kit and both windows to -Assert.
+function Invoke-SnipSeamDrag {
+    param($Fixture, [scriptblock]$Assert)
+
+    $Fixture.State.CursorX = -500
+    $Fixture.State.CursorY = 100
+    $result = Show-SmartOverlay -Services $Fixture.Services -TestAction {
+        param($kit)
+        $left = Get-SnipOverlayTestWindow $kit 'left-125'
+        $primary = Get-SnipOverlayTestWindow $kit 'primary-100'
+        & $kit.QueuePointer
+        & $kit.RenderTick
+        & $kit.BeginDrag
+        $Fixture.State.CursorX = 200
+        $Fixture.State.CursorY = 400
+        & $kit.QueuePointer
+        & $kit.RenderTick
+        & $Assert $kit $left $primary
+        & $kit.Cancel
+    }.GetNewClosure()
+    Assert-SnipOverlayCancelled -Result $result
+}
+
+Describe 'Smart overlay snapshot ownership' {
+    It 'restores hidden windows when snapshot allocation fails' {
+        $state = @{ Hidden = 0; Restored = 0 }
+        $result = Show-SmartOverlay `
+            -HideWindows { $state.Hidden++; @('own-window') }.GetNewClosure() `
+            -RestoreWindows { param($hidden) $state.Restored++; Should-Be @($hidden)[0] 'own-window' }.GetNewClosure() `
+            -CaptureFactory { param($bounds) throw 'snapshot failed' }
+
+        Should-Be $result.Result 'Failed'
+        Should-Be $state.Hidden 1
+        Should-Be $state.Restored 1
+    }
+
+    It 'disposes the virtual snapshot once when reading the hover targets fails' {
+        $fixture = New-SnipOverlayTestFixture
+        $fixture.Services.GetWindowSnapshot = { param($ownHandles) throw 'window enumeration failed' }
+        $result = Show-SmartOverlay -Services $fixture.Services -TestAction {
+            throw 'test action must not run'
+        }
+
+        Should-Be $result.Result 'Failed'
+        Should-BeTrue ($result.ErrorRecord.Exception.Message -match 'window enumeration failed')
+        Should-Be $fixture.State.RestoreCount 1
+        Should-Be $fixture.State.Snapshot.DisposeCount 1
+        Should-Be $fixture.State.RegisterHandles.Count 0
+    }
+
+    It 'releases the snapshot as soon as the native session holds its pixels' {
+        $fixture = New-SnipOverlayTestFixture
+        $observed = @{ DisposedDuringSession = $null }
+        $result = Show-SmartOverlay -Services $fixture.Services -TestAction {
+            param($kit)
+            $observed.DisposedDuringSession = $fixture.State.Snapshot.DisposeCount
+            & $kit.Cancel
+        }.GetNewClosure()
+
+        Should-Be $result.Result 'UserCancelled'
+        Should-Be $observed.DisposedDuringSession 1
+        Should-Be $fixture.State.Snapshot.DisposeCount 1
+    }
+
+    It 'skips the modal overlay when surface readiness declines it' {
+        $snapshot = New-OwnershipProbe -Id declined-smart-surface
+        $state = @{ ReadyCount = 0 }
+        $result = Show-SmartOverlay `
+            -HideWindows { @() } `
+            -RestoreWindows { param($hidden) } `
+            -CaptureFactory { param($bounds) $snapshot }.GetNewClosure() `
+            -OnSurfaceReady {
+                param($surface)
+                $state.ReadyCount++
+                $close = $surface.Close
+                & $close 'Preempted'
+                $false
+            }.GetNewClosure()
+
+        Should-Be $state.ReadyCount 1
+        Should-Be $result.Result 'Preempted'
+        Should-Be $snapshot.DisposeCount 1
+    }
+}
+
+Describe 'Smart overlay native logic' {
+    Initialize-SnipOverlayNative
+    $geometry = [SnipOverlayGeometry]
+
+    It 'centres the loupe patch on the pointer and clamps it inside the snapshot' {
+        $screen = [System.Drawing.Rectangle]::new(0, 0, 1920, 1080)
+        $centre = $geometry::LoupeSourceOrigin([System.Drawing.Point]::new(1000, 500), $screen, 15)
+        Should-Be $centre.X 993
+        Should-Be $centre.Y 493
+        Should-Be ($geometry::LoupeSource % 2) 1
+        Should-Be ($centre.X + [math]::Floor($geometry::LoupeSource / 2)) 1000
+        Should-Be ($geometry::LoupeSourceOrigin([System.Drawing.Point]::new(0, 500), $screen, 15)).X 0
+        Should-Be ($geometry::LoupeSourceOrigin([System.Drawing.Point]::new(500, 0), $screen, 15)).Y 0
+        Should-Be ($geometry::LoupeSourceOrigin([System.Drawing.Point]::new(1920, 500), $screen, 15)).X (1920 - 15)
+        Should-Be ($geometry::LoupeSourceOrigin([System.Drawing.Point]::new(500, 1080), $screen, 15)).Y (1080 - 15)
+        # A left monitor gives the virtual screen a negative origin.
+        $wide = [System.Drawing.Rectangle]::new(-1920, 0, 3840, 1080)
+        Should-Be ($geometry::LoupeSourceOrigin([System.Drawing.Point]::new(-500, 200), $wide, 15)).X 1413
+    }
+
+    It 'magnifies the loupe by a whole-number 8x over an odd patch' {
+        Should-Be $geometry::LoupeSource 15
+        Should-Be $geometry::LoupeZoomDip 8
+        $session = [SnipOverlaySession]::new($null, [System.Drawing.Rectangle]::new(0, 0, 100, 100),
+            [string[]]@('a'), [System.Drawing.Rectangle[]]@([System.Drawing.Rectangle]::new(0, 0, 100, 100)),
+            [double[]]@(1.0), $false, $false, (Get-SnipOverlayPalette))
+        try {
+            $size = $session.LoupeSize(1.0)
+            # 120 px viewport, 1 px border each side, 22 px readout strip.
+            Should-Be $size.Width 122
+            Should-Be $size.Height 144
+            Should-Be ($session.LoupeSize(1.25)).Width (15 * 10 + 2 * 1)
+        } finally { $session.Dispose() }
+    }
+
+    It 'places the loupe below right of the pointer and flips it on the axis that spills' {
+        $monitor = [System.Drawing.Size]::new(1920, 1080)
+        $loupe = [System.Drawing.Size]::new(170, 190)
+        $default = $geometry::LoupeDefault([System.Drawing.Point]::new(100, 100), $monitor, $loupe)
+        Should-Be $default.X 124
+        Should-Be $default.Y 124
+        $right = $geometry::LoupeDefault([System.Drawing.Point]::new(1900, 100), $monitor, $loupe)
+        Should-Be $right.X (1900 - 170 - $geometry::LoupeFlipX)
+        Should-Be $right.Y 124
+        $bottom = $geometry::LoupeDefault([System.Drawing.Point]::new(100, 1070), $monitor, $loupe)
+        Should-Be $bottom.Y (1070 - 190 - $geometry::LoupeFlipY)
+        Should-Be $geometry::LoupeOffset 24
+        Should-Be $geometry::LoupeFlipX 14
+        Should-Be $geometry::LoupeFlipY 10
+    }
+
+    It 'keeps the placed loupe on its monitor and off whatever it must avoid' {
+        $monitor = [System.Drawing.Size]::new(1920, 1080)
+        $loupe = [System.Drawing.Size]::new(122, 144)
+        $none = [System.Drawing.Rectangle[]]::new(4)
+        foreach ($corner in @(@(0, 0), @(1919, 0), @(0, 1079), @(1919, 1079))) {
+            $placed = $geometry::PlaceLoupe([System.Drawing.Point]::new($corner[0], $corner[1]),
+                $monitor, $loupe, $none, 0)
+            Should-BeTrue ($placed.X -ge 0 -and $placed.Y -ge 0)
+            Should-BeTrue ($placed.Right -le 1920 -and $placed.Bottom -le 1080)
+        }
+        $avoid = [System.Drawing.Rectangle[]]::new(4)
+        $avoid[0] = [System.Drawing.Rectangle]::new(500, 500, 600, 400)
+        $placed = $geometry::PlaceLoupe([System.Drawing.Point]::new(500, 500), $monitor, $loupe, $avoid, 1)
+        Should-BeFalse (Test-SnipRectanglesOverlap $placed $avoid[0])
+    }
+
+    It 'places the size chip below, then above, then inside the selection' {
+        $monitor = [System.Drawing.Size]::new(1920, 1080)
+        $chip = [System.Drawing.Size]::new(90, 26)
+        $edge = 0
+        $below = $geometry::PlaceChip([System.Drawing.Rectangle]::new(100, 100, 400, 300), $chip, $monitor, 8, [ref]$edge)
+        Should-Be $below.X 410
+        Should-Be $below.Y 408
+        Should-Be $edge 0
+        $above = $geometry::PlaceChip([System.Drawing.Rectangle]::new(100, 700, 400, 370), $chip, $monitor, 8, [ref]$edge)
+        Should-Be $edge 1
+        Should-Be $above.Y 666
+        $inside = $geometry::PlaceChip([System.Drawing.Rectangle]::new(0, 0, 1920, 1080), $chip, $monitor, 8, [ref]$edge)
+        Should-Be $edge 2
+        Should-Be $inside.Y 1046
+        Should-Be $inside.X 1830
+        Should-Be ($geometry::PlaceChip([System.Drawing.Rectangle]::new(-50, 0, 60, 40), $chip, $monitor, 8, [ref]$edge)).X 0
+        Should-Be ($geometry::PlaceChip([System.Drawing.Rectangle]::new(1900, 0, 200, 40), $chip, $monitor, 8, [ref]$edge)).X 1830
+    }
+
+    It 'labels the chip with bare whole pixels and the loupe with upper-case hex' {
+        Should-Be ($geometry::ChipText(572, 224)) "572 $([char]0x00D7) 224"
+        Should-Be ($geometry::ChipText(1, 1)) "1 $([char]0x00D7) 1"
+        Should-Be ($geometry::Hex(0x3B, 0x42, 0x52)) '#3B4252'
+        Should-Be ($geometry::Hex(0, 0, 0)) '#000000'
+        Should-Be ($geometry::Hex(255, 255, 255)) '#FFFFFF'
+    }
+
+    It 'rounds DIPs to whole physical pixels and keeps hairlines visible' {
+        Should-Be ($geometry::Px(2, 1.0)) 2
+        Should-Be ($geometry::Px(2, 1.25)) 3
+        Should-Be ($geometry::Px(1, 1.25)) 1
+        Should-Be ($geometry::Px(1, 0.5)) 1
+        Should-Be ($geometry::Px(8, 1.5)) 12
+        $drag = $geometry::DragRectangle([System.Drawing.Point]::new(500, 600), [System.Drawing.Point]::new(-500, 100))
+        Should-Be $drag ([System.Drawing.Rectangle]::new(-500, 100, 1000, 500))
+    }
+
+    It 'invalidates nothing when nothing visible changed' {
+        $visual = [SnipOverlayVisual]::new()
+        $visual.Marquee = [System.Drawing.Rectangle]::new(100, 100, 400, 300)
+        $visual.Cutout = $visual.Marquee
+        $visual.GuideH = [System.Drawing.Rectangle]::new(0, 250, 1920, 1)
+        $visual.Loupe = [System.Drawing.Rectangle]::new(524, 524, 122, 144)
+        $buffer = [System.Drawing.Rectangle[]]::new(64)
+        Should-Be ($geometry::Dirty($visual, $visual, 1, 2, $buffer)) 0
+    }
+
+    It 'invalidates only the old and new marquee bands when the selection grows' {
+        $old = [SnipOverlayVisual]::new()
+        $old.Marquee = [System.Drawing.Rectangle]::new(100, 100, 400, 300)
+        $new = [SnipOverlayVisual]::new()
+        $new.Marquee = [System.Drawing.Rectangle]::new(100, 100, 410, 300)
+        $buffer = [System.Drawing.Rectangle[]]::new(64)
+        $count = $geometry::Dirty($old, $new, 1, 2, $buffer)
+        $area = 0
+        for ($i = 0; $i -lt $count; $i++) { $area += $buffer[$i].Width * $buffer[$i].Height }
+        # Each band is the 3 px ring (1 outside, 2 inside) round one rectangle.
+        $ring = { param($w, $h) ($w + 2) * ($h + 2) - ($w - 4) * ($h - 4) }
+        Should-Be $area ((& $ring 400 300) + (& $ring 410 300))
+        # Under 8 % of the 120,000 px a whole-rectangle repaint would cost.
+        Should-BeTrue ($area -lt 120000 * 0.08)
+        foreach ($point in @(@(100, 100), @(509, 399), @(499, 250), @(99, 99))) {
+            $covered = $false
+            for ($i = 0; $i -lt $count; $i++) {
+                if ($buffer[$i].Contains($point[0], $point[1])) { $covered = $true }
+            }
+            Should-BeTrue $covered
+        }
+    }
+
+    It 'invalidates only the strip a cut-out gained or lost' {
+        $old = [SnipOverlayVisual]::new()
+        $old.Cutout = [System.Drawing.Rectangle]::new(0, 0, 100, 100)
+        $new = [SnipOverlayVisual]::new()
+        $new.Cutout = [System.Drawing.Rectangle]::new(0, 0, 110, 100)
+        $buffer = [System.Drawing.Rectangle[]]::new(64)
+        $count = $geometry::Dirty($old, $new, 1, 2, $buffer)
+        Should-Be $count 1
+        Should-Be $buffer[0] ([System.Drawing.Rectangle]::new(100, 0, 10, 100))
+    }
+
+    It 'invalidates a moved guide, loupe or chip at both its old and new place' {
+        $old = [SnipOverlayVisual]::new()
+        $old.GuideH = [System.Drawing.Rectangle]::new(0, 400, 1920, 1)
+        $old.GuideV = [System.Drawing.Rectangle]::new(200, 0, 1, 1080)
+        $old.Loupe = [System.Drawing.Rectangle]::new(224, 424, 122, 144)
+        $old.LoupeVersion = 1
+        $new = $old
+        $new.GuideH = [System.Drawing.Rectangle]::new(0, 401, 1920, 1)
+        $new.GuideV = [System.Drawing.Rectangle]::new(201, 0, 1, 1080)
+        $new.Loupe = [System.Drawing.Rectangle]::new(225, 425, 122, 144)
+        $new.LoupeVersion = 2
+        $buffer = [System.Drawing.Rectangle[]]::new(64)
+        $count = $geometry::Dirty($old, $new, 1, 2, $buffer)
+        Should-Be $count 6
+        $area = 0
+        for ($i = 0; $i -lt $count; $i++) { $area += $buffer[$i].Width * $buffer[$i].Height }
+        Should-Be $area (2 * 1920 + 2 * 1080 + 2 * 122 * 144)
+        # A hover move repaints about 2 % of a 1080p monitor, not all of it.
+        Should-BeTrue ($area / (1920 * 1080) -lt 0.03)
+        # A new loupe picture in the same place is still repainted.
+        $redrawn = $old
+        $redrawn.LoupeVersion = 3
+        Should-Be ($geometry::Dirty($old, $redrawn, 1, 2, $buffer)) 2
+    }
+
+    It 'coalesces pointer input to one frame per 30 Hz slot' {
+        $gate = [SnipFrameGate]::new()
+        Should-Be ([math]::Round($gate.IntervalMs, 3)) ([math]::Round(1000 / 30, 3))
+        Should-Be $gate.Due(0) -1
+        Should-Be $gate.Input(0) 0
+        $gate.Rendered(0)
+        Should-BeFalse $gate.Pending
+        # Three events inside the first slot make one pending frame, due when
+        # the slot comes round.
+        Should-Be ([math]::Round($gate.Input(5), 3)) ([math]::Round(1000 / 30 - 5, 3))
+        [void]$gate.Input(10)
+        [void]$gate.Input(20)
+        Should-BeTrue $gate.Pending
+        Should-Be $gate.Due(34) 0
+    }
+
+    It 'renders really 30 frames a second under continuous input, not one interval late each' {
+        # Pointer events every 8 ms (a 125 Hz mouse) for one second, and a
+        # timer that only fires on the 15.6 ms system tick. A gate that waits a
+        # full interval after the last frame lands near 22-25 frames here.
+        foreach ($inputMs in 8, 1, 16) {
+            $gate = [SnipFrameGate]::new()
+            $frames = 0
+            $timerAt = $null
+            $tick = 1000.0 / 64
+            for ($now = 0.0; $now -lt 1000.0; $now += 1.0) {
+                if ($null -ne $timerAt -and $now -ge $timerAt) {
+                    $timerAt = $null
+                    if ($gate.Due($now) -eq 0) { $gate.Rendered($now); $frames++ }
+                }
+                if (($now % $inputMs) -eq 0) {
+                    $due = $gate.Input($now)
+                    if ($due -eq 0) { $gate.Rendered($now); $frames++ }
+                    elseif ($due -gt 0 -and $null -eq $timerAt) {
+                        $timerAt = [math]::Ceiling(($now + $due) / $tick) * $tick
+                    }
+                }
+            }
+            if ($frames -lt 29 -or $frames -gt 31) {
+                throw "Input every $inputMs ms gave $frames frames in one second"
+            }
+        }
+    }
+
+    It 'splits a selection between monitors at a half-open seam, keyed by index' {
+        $session = [SnipOverlaySession]::new($null, [System.Drawing.Rectangle]::new(-1600, 0, 3520, 1080),
+            [string[]]@('left-125', 'primary-100'),
+            [System.Drawing.Rectangle[]]@(
+                [System.Drawing.Rectangle]::new(-1600, 0, 1600, 900),
+                [System.Drawing.Rectangle]::new(0, 0, 1920, 1080)),
+            [double[]]@(1.25, 1.0), $false, $false, (Get-SnipOverlayPalette))
+        try {
+            $state = @{ X = -1; Y = 10 }
+            $session.PointerSource = [Func[System.Drawing.Point]]{ [System.Drawing.Point]::new($state.X, $state.Y) }.GetNewClosure()
+            $parts = {
+                param($fromX, $toX)
+                $state.X = $fromX
+                [void]$session.BeginDrag([System.Drawing.Point]::new($fromX, 10))
+                $state.X = $toX; $state.Y = 30
+                $session.QueueInput()
+                [void]$session.Flush()
+                $result = @($session.Windows | ForEach-Object { $_.SelectionPart.Width })
+                $session.EndDrag()
+                $state.Y = 10
+                , $result
+            }.GetNewClosure()
+            Should-Be ((& $parts -1 0) -join ',') '1,0'
+            Should-Be ((& $parts 0 1) -join ',') '0,1'
+            Should-Be ((& $parts -1 1) -join ',') '1,1'
+            Should-Be ((& $parts -500 500) -join ',') '500,500'
+            # Zero-area selection owns nothing anywhere.
+            Should-Be ((& $parts 5 5) -join ',') '0,0'
+        } finally { $session.Dispose() }
+
+        # A cloned display reports one device name twice; the parts stay apart.
+        $twins = [SnipOverlaySession]::new($null, [System.Drawing.Rectangle]::new(0, 0, 3840, 1080),
+            [string[]]@('\\.\DISPLAY1', '\\.\DISPLAY1'),
+            [System.Drawing.Rectangle[]]@(
+                [System.Drawing.Rectangle]::new(0, 0, 1920, 1080),
+                [System.Drawing.Rectangle]::new(1920, 0, 1920, 1080)),
+            [double[]]@(1.0, 1.0), $false, $false, (Get-SnipOverlayPalette))
+        try {
+            $twinState = @{ X = 1800; Y = 100 }
+            $twins.PointerSource = [Func[System.Drawing.Point]]{ [System.Drawing.Point]::new($twinState.X, $twinState.Y) }.GetNewClosure()
+            [void]$twins.BeginDrag([System.Drawing.Point]::new(1800, 100))
+            $twinState.X = 2100; $twinState.Y = 300
+            $twins.QueueInput()
+            [void]$twins.Flush()
+            Should-Be $twins.Windows[0].SelectionPart.Width 120
+            Should-Be $twins.Windows[1].SelectionPart.Width 180
+        } finally { $twins.Dispose() }
+    }
+
+    It 'samples single pixels from any snapshot pixel format' {
+        foreach ($format in 'Format24bppRgb', 'Format32bppPArgb', 'Format32bppRgb', 'Format16bppRgb565') {
+            $bitmap = [System.Drawing.Bitmap]::new(4, 4, [System.Drawing.Imaging.PixelFormat]::$format)
+            try {
+                $bitmap.SetPixel(1, 2, [System.Drawing.Color]::FromArgb(255, 0x30, 0x20, 0x10))
+                $expected = $bitmap.GetPixel(1, 2)
+                $session = [SnipOverlaySession]::new($bitmap, [System.Drawing.Rectangle]::new(10, 20, 4, 4),
+                    [string[]]@('a'), [System.Drawing.Rectangle[]]@([System.Drawing.Rectangle]::new(10, 20, 4, 4)),
+                    [double[]]@(1.0), $false, $false, (Get-SnipOverlayPalette))
+                try {
+                    $pixel = [System.Drawing.Color]::Empty
+                    Should-BeTrue $session.TryGetPixel([System.Drawing.Point]::new(11, 22), [ref]$pixel)
+                    Should-Be ($geometry::Hex($pixel.R, $pixel.G, $pixel.B)) ($geometry::Hex($expected.R, $expected.G, $expected.B))
+                    Should-BeFalse $session.TryGetPixel([System.Drawing.Point]::new(14, 20), [ref]$pixel)
+                    Should-BeFalse $session.TryGetPixel([System.Drawing.Point]::new(10, 19), [ref]$pixel)
+                } finally { $session.Dispose() }
+            } finally { $bitmap.Dispose() }
+        }
+    }
+
+    It 'keeps the loupe coordinates clear of the swatch and the caption inside the loupe' {
+        $session = [SnipOverlaySession]::new($null, [System.Drawing.Rectangle]::new(0, 0, 100, 100),
+            [string[]]@('a'), [System.Drawing.Rectangle[]]@([System.Drawing.Rectangle]::new(0, 0, 100, 100)),
+            [double[]]@(1.0), $false, $false, (Get-SnipOverlayPalette))
+        try {
+            $width = $session.LoupeSize(1.0).Width
+            $layouts = foreach ($case in @(@('900, 600', '#FFFFFF'), @('-3440, 1440', '#FFFFFF'),
+                    @('-3440, -1440', '#DDDDDD'))) {
+                $font = $null
+                $parts = $session.ReadoutLayout($case[0], $case[1], 1.0, [ref]$font)
+                [pscustomobject]@{
+                    Case = $case -join ' / '
+                    CoordsGap = $parts[1].Left - $parts[0].Right
+                    HexGap = $parts[2].Left - $parts[1].Right
+                    Left = $parts[0].Left
+                    Right = $parts[2].Right
+                }
+            }
+        } finally { $session.Dispose() }
+
+        Should-Be @($layouts).Count 3
+        foreach ($layout in $layouts) {
+            # Never run together, and never tighter than swatch-to-hex.
+            if ($layout.CoordsGap -lt ($layout.HexGap - 0.01)) {
+                throw "Loupe '$($layout.Case)': coordinates gap $($layout.CoordsGap) < hex gap $($layout.HexGap)"
+            }
+            Should-BeGreaterThan $layout.HexGap 4.5
+            # The whole caption stays on the strip.
+            Should-BeTrue ($layout.Left -ge 0)
+            Should-BeTrue ($layout.Right -le $width)
+        }
+        # At its natural size the gap is a full 6 DIP.
+        Should-BeTrue (@($layouts)[0].CoordsGap -ge 6)
+        Should-Be @($layouts)[0].HexGap 6 -Tol 0.01
+    }
+
+    It 'takes every overlay colour from the Darkroom tokens' {
+        $palette = Get-SnipOverlayPalette
+        $tokens = Get-SnipDarkroomPalette
+        $order = 'Accent', 'OnAccent', 'Chrome', 'Line', 'Ink', 'Ink2', 'Ink3', 'Raised', 'Mat'
+        for ($index = 0; $index -lt $order.Count; $index++) {
+            $channels = Get-SnipColorChannels -Color $tokens.($order[$index])
+            Should-Be $palette[$index] ([System.Drawing.Color]::FromArgb(255, $channels.R,
+                $channels.G, $channels.B).ToArgb())
+        }
+        Should-Be $palette.Count 11
+        # No literal accent in the native code: colour arrives by token.
+        Should-BeFalse ($script:SnipOverlayNativeSource -match '(?i)4FD1E8|#?(?:00)?78D4')
+        $highContrast = Get-SnipOverlayPalette -HighContrast $true
+        Should-Be $highContrast[0] ([System.Drawing.SystemColors]::Highlight.ToArgb())
+        Should-Be $highContrast[2] ([System.Drawing.SystemColors]::Window.ToArgb())
+        Should-Be $highContrast[4] ([System.Drawing.SystemColors]::WindowText.ToArgb())
+    }
+
+    It 'excludes the windows it is told to from the hover snapshot' {
+        $all = @([SnipOverlaySession]::SnapshotWindows([IntPtr[]]@()))
+        Should-BeGreaterThan $all.Count 0
+        foreach ($entry in $all) {
+            Should-BeTrue ($entry.Bounds.Width -gt 0 -and $entry.Bounds.Height -gt 0)
+        }
+        $skipped = $all[0].Hwnd
+        $rest = @([SnipOverlaySession]::SnapshotWindows([IntPtr[]]@($skipped)))
+        Should-BeFalse (@($rest | ForEach-Object Hwnd) -contains $skipped)
+    }
+}
+
 Describe 'Per-monitor Smart overlay set' {
     It 'uses one accepted topology object for Smart overlays and the resulting crop' {
         $descriptors = @(
@@ -2957,27 +3377,42 @@ Describe 'Per-monitor Smart overlay set' {
     }
 
     It 'exposes the required overlay interfaces and test seams' {
-        foreach ($name in 'Get-SnipMonitorLayouts','Get-SnipOverlayIntersections',
-            'New-SnipOverlayContext','New-SnipOverlayWindow','Invoke-SnipOverlayRenderTick') {
+        foreach ($name in 'Get-SnipMonitorLayouts','New-SnipOverlayContext',
+            'Initialize-SnipOverlayNative','Initialize-SnipOverlayWarmup',
+            'Invoke-SnipOverlayWatchdog','Get-SnipOverlayPalette') {
             Should-BeTrue ($null -ne (Get-Command $name -ErrorAction SilentlyContinue))
         }
         $parameters = (Get-Command Show-SmartOverlay).Parameters
         Should-BeTrue $parameters.ContainsKey('Services')
         Should-BeTrue $parameters.ContainsKey('TestAction')
+        foreach ($name in 'OnSurfaceReady','Services','TestAction','HideWindows','RestoreWindows',
+            'CaptureFactory','BitmapSourceFactory','DisplayTopology','IdleTimeout') {
+            Should-BeTrue (Get-Command Show-SmartOverlaySet).Parameters.ContainsKey($name)
+        }
+    }
+
+    It 'warms up the native overlay without showing anything, any number of times' {
+        Initialize-SnipOverlayWarmup
+        Initialize-SnipOverlayWarmup
+        Should-BeTrue ($null -ne ('SnipOverlaySession' -as [type]))
     }
 
     It 'creates one registered HWND per monitor around one shared frozen session' {
         $fixture = New-SnipOverlayTestFixture
-        $observed = @{ Context=$null; Overlays=$null }
+        $observed = @{ Session=$null; Hwnds=$null; Rects=$null; Visible=$null }
         $result = Show-SmartOverlay -Services $fixture.Services -TestAction {
             param($kit)
-            $observed.Context = $kit.Context
-            $observed.Overlays = @($kit.Overlays)
-            Should-Be $observed.Overlays.Count 2
-            foreach ($overlay in $observed.Overlays) {
-                Should-BeTrue ([object]::ReferenceEquals($overlay.Context, $kit.Context))
-                Should-BeTrue $overlay.Lifecycle.Connected
+            $observed.Session = $kit.Session
+            Should-Be $kit.Session.Windows.Length 2
+            $observed.Hwnds = @($kit.Session.Windows | ForEach-Object { $_.Hwnd.ToInt64() })
+            $observed.Rects = foreach ($window in $kit.Session.Windows) {
+                $rect = [SnipOverlayNative+RECT]::new()
+                [void][SnipOverlayNative]::GetWindowRect($window.Hwnd, [ref]$rect)
+                "$($rect.Left),$($rect.Top),$($rect.Right),$($rect.Bottom)"
             }
+            # Under the test seam the windows exist but are never shown.
+            $observed.Visible = @($kit.Session.Windows | Where-Object {
+                [SnipOverlayNative]::IsWindowVisible($_.Hwnd) })
             & $kit.Cancel
         }.GetNewClosure()
 
@@ -2985,108 +3420,75 @@ Describe 'Per-monitor Smart overlay set' {
         Should-Be $result.Selection $null
         Should-Be $result.Bitmap $null
         Should-Be $fixture.State.SnapshotCount 1
-        Should-Be $fixture.State.ConvertCount 1
+        Should-Be $fixture.State.WindowSnapshotCount 1
         Should-Be $fixture.State.Snapshot.DisposeCount 1
-        Should-Be $fixture.State.RegisterHandles.Count 2
+        Should-Be (($fixture.State.RegisterHandles | Sort-Object) -join ',') (($observed.Hwnds | Sort-Object) -join ',')
         Should-Be $fixture.State.UnregisterHandles.Count 2
-        Should-Be $fixture.State.RenderingAdds.Count 1
-        Should-Be $fixture.State.RenderingRemoves.Count 1
-        Should-BeFalse $observed.Context.RenderingAttached
+        Should-Be $fixture.State.PositionCalls 2
+        Should-Be ($observed.Rects -join ';') '-1600,0,0,900;0,0,1920,1080'
+        Should-Be $observed.Visible.Count 0
+        foreach ($window in $observed.Session.Windows) { Should-BeTrue $window.Closed }
     }
 
-    It 'coalesces raw pointer events to one render tick and refreshes the hovered HWND bounds' {
+    It 'coalesces raw pointer events to one frame and freezes hover targets with the screen' {
         $fixture = New-SnipOverlayTestFixture
         $fixture.State.CursorX = 100
-        $observed = @{ Context=$null; Overlay=$null; FirstWidth=0; SecondWidth=0 }
+        $observed = @{}
         $result = Show-SmartOverlay -Services $fixture.Services -TestAction {
             param($kit)
-            $observed.Context = $kit.Context
-            $observed.Overlay = @($kit.Overlays | Where-Object { $_.Layout.Id -eq 'primary-100' })[0]
-            & $kit.QueuePointer $observed.Overlay
-            & $kit.QueuePointer $observed.Overlay
-            & $kit.QueuePointer $observed.Overlay
-            Should-Be $kit.Context.RenderCount 0
+            $session = $kit.Session
+            $primary = Get-SnipOverlayTestWindow $kit 'primary-100'
+            $start = $session.FrameCount
+            & $kit.QueuePointer
+            & $kit.QueuePointer
+            & $kit.QueuePointer
+            Should-Be $session.FrameCount $start
+            $fixture.State.CursorX = 101
             & $kit.RenderTick
-            $observed.FirstWidth = $observed.Overlay.RenderedHover.PhysicalWidth
+            $observed.AfterOne = $session.FrameCount - $start
+            # Nothing queued: the tick draws nothing.
             & $kit.RenderTick
-            Should-Be $kit.Context.RenderCount 1
+            $observed.AfterIdle = $session.FrameCount - $start
+            # Queued, but on the same physical pixel: dropped.
+            & $kit.QueuePointer
+            & $kit.RenderTick
+            $observed.AfterSame = $session.FrameCount - $start
+            $observed.FirstWidth = $primary.HoverPart.Width
+            # A window that resizes after the snapshot does not move the
+            # highlight off the frozen picture.
             $fixture.State.HoverWidth = 650
-            & $kit.QueuePointer $observed.Overlay
+            $fixture.State.CursorX = 102
+            & $kit.QueuePointer
             & $kit.RenderTick
-            $observed.SecondWidth = $observed.Overlay.RenderedHover.PhysicalWidth
+            $observed.SecondWidth = $primary.HoverPart.Width
+            $observed.Hover = $session.HoverHwnd
             & $kit.Cancel
         }.GetNewClosure()
 
         Should-Be $result.Result 'UserCancelled'
-        Should-Be $fixture.State.RenderingAdds.Count 1
-        Should-Be $observed.Context.RenderCount 2
+        Should-Be $observed.AfterOne 1
+        Should-Be $observed.AfterIdle 1
+        Should-Be $observed.AfterSame 1
         # The hovered window starts on the 125% monitor, so this overlay owns
-        # only the half-open primary-monitor intersection of each refreshed bound.
+        # only the half-open primary-monitor intersection of it.
         Should-Be $observed.FirstWidth 200
-        Should-Be $observed.SecondWidth 450
-        Should-Be $fixture.State.WindowAtPointCount 2
-        Should-Be $fixture.State.WindowBoundsCount 2
+        Should-Be $observed.SecondWidth 200
+        Should-Be $observed.Hover ([IntPtr]4242)
+        Should-Be $fixture.State.WindowSnapshotCount 1
     }
 
-    It 'unions the live own-window registry with overlay HWNDs on every hover resolution' {
+    It 'hands the live own-window registry to the hover snapshot once, at capture time' {
         $fixture = New-SnipOverlayTestFixture
-        $fixture.State.CursorX = 100
-        $fixture.State.CursorY = 100
-        $fixture.State.ExternalHwnd = [IntPtr]4242
-        $seenOwnSets = [System.Collections.ArrayList]::new()
-        $fixture.Services.GetWindowAtPoint = {
-            param($point,$ownHandles)
-            $ownValues = @($ownHandles | ForEach-Object { ([IntPtr]$_).ToInt64() })
-            [void]$seenOwnSets.Add(@($ownValues))
-            foreach ($candidate in @(
-                [IntPtr]$fixture.State.RegisterHandles[0],
-                [IntPtr]$fixture.State.RegistryTopHwnd,
-                [IntPtr]$fixture.State.ExternalHwnd
-            )) {
-                if ($candidate.ToInt64() -notin $ownValues) { return $candidate }
-            }
-            [IntPtr]::Zero
-        }.GetNewClosure()
-        $observed = @{ First=[IntPtr]::Zero; Second=[IntPtr]::Zero }
+        $fixture.State.OwnRegistryHandles = @([IntPtr]777, [IntPtr]888)
         $result = Show-SmartOverlay -Services $fixture.Services -TestAction {
             param($kit)
-            $primary = @($kit.Overlays | Where-Object {
-                $_.Layout.Id -eq 'primary-100'
-            })[0]
-            $fixture.State.OwnRegistryHandles = @(
-                [IntPtr]$fixture.State.RegisterHandles[0],
-                [IntPtr]777,
-                [IntPtr]777
-            )
-            $fixture.State.RegistryTopHwnd = [IntPtr]777
-            & $kit.QueuePointer $primary
-            & $kit.RenderTick
-            $observed.First = $kit.Context.HoverHwnd
-
-            # A scalar replacement proves the registry is read live rather
-            # than captured once, and remains one handle in the union.
-            $fixture.State.OwnRegistryHandles = [IntPtr]888
-            $fixture.State.RegistryTopHwnd = [IntPtr]888
-            $fixture.State.ExternalHwnd = [IntPtr]5252
-            & $kit.QueuePointer $primary
-            & $kit.RenderTick
-            $observed.Second = $kit.Context.HoverHwnd
             & $kit.Cancel
         }.GetNewClosure()
 
         Should-Be $result.Result 'UserCancelled'
-        Should-Be $observed.First ([IntPtr]4242)
-        Should-Be $observed.Second ([IntPtr]5252)
-        Should-Be $fixture.State.OwnRegistryReads 2
-        Should-Be $seenOwnSets.Count 2
-        Should-Be @($seenOwnSets[0] | Sort-Object -Unique).Count 3
-        Should-BeTrue ($seenOwnSets[0] -contains 777)
-        Should-BeFalse ($seenOwnSets[1] -contains 777)
-        Should-BeTrue ($seenOwnSets[1] -contains 888)
-        foreach ($registered in $fixture.State.RegisterHandles) {
-            Should-BeTrue ($seenOwnSets[0] -contains $registered)
-            Should-BeTrue ($seenOwnSets[1] -contains $registered)
-        }
+        Should-Be $fixture.State.OwnRegistryReads 1
+        Should-Be $fixture.State.WindowSnapshotCount 1
+        Should-Be (@($fixture.State.OwnHandlesSeen | ForEach-Object { ([IntPtr]$_).ToInt64() }) -join ',') '777,888'
     }
 
     It 'commits the last refreshed hovered window on a physical click' {
@@ -3095,12 +3497,9 @@ Describe 'Per-monitor Smart overlay set' {
         $fixture.State.CursorY = 100
         $result = Show-SmartOverlay -Services $fixture.Services -TestAction {
             param($kit)
-            $primary = @($kit.Overlays | Where-Object {
-                $_.Layout.Id -eq 'primary-100'
-            })[0]
-            & $kit.QueuePointer $primary
+            & $kit.QueuePointer
             & $kit.RenderTick
-            & $kit.BeginDrag $primary
+            & $kit.BeginDrag
             & $kit.CompleteDrag
         }.GetNewClosure()
 
@@ -3111,37 +3510,26 @@ Describe 'Per-monitor Smart overlay set' {
         Should-Be $result.Selection.Height 300
     }
 
-    It 'flushes a queued hover change synchronously before a fast click commits' {
+    It 'settles a queued hover change at the press before a fast click commits' {
         $fixture = New-SnipOverlayTestFixture
-        $fixture.State.CursorX = 100
+        $fixture.State.CursorX = -100
         $fixture.State.CursorY = 100
-        $target = @{
-            Hwnd = [IntPtr]4100
-            Bounds = [pscustomobject]@{ X=-200; Y=40; Width=400; Height=300 }
-        }
-        $fixture.Services.GetWindowAtPoint = {
-            param($point,$ownHandles)
-            $target.Hwnd
-        }.GetNewClosure()
-        $fixture.Services.GetWindowBounds = {
-            param($hwnd)
-            $target.Bounds
-        }.GetNewClosure()
+        # Front to back: a small window over part of a larger one.
+        $fixture.State.WindowEntries = @(
+            [pscustomobject]@{ Hwnd=[IntPtr]4200; X=40; Y=60; Width=640; Height=360 },
+            [pscustomobject]@{ Hwnd=[IntPtr]4100; X=-200; Y=40; Width=400; Height=300 }
+        )
         $result = Show-SmartOverlay -Services $fixture.Services -TestAction {
             param($kit)
-            $primary = @($kit.Overlays | Where-Object {
-                $_.Layout.Id -eq 'primary-100'
-            })[0]
-            & $kit.QueuePointer $primary
+            & $kit.QueuePointer
             & $kit.RenderTick
+            Should-Be $kit.Session.HoverHwnd ([IntPtr]4100)
 
-            $target.Hwnd = [IntPtr]4200
-            $target.Bounds = [pscustomobject]@{
-                X=40; Y=60; Width=640; Height=360
-            }
-            & $kit.QueuePointer $primary
-            # Mouse-down/up happens before CompositionTarget.Rendering.
-            & $kit.BeginDrag $primary
+            # The pointer moves onto the front window, and the press lands
+            # before any frame has drawn the move.
+            $fixture.State.CursorX = 100
+            & $kit.QueuePointer
+            & $kit.BeginDrag
             & $kit.CompleteDrag
         }.GetNewClosure()
 
@@ -3157,19 +3545,17 @@ Describe 'Per-monitor Smart overlay set' {
         $observed = @{ Parts=$null; Selection=$null }
         $result = Show-SmartOverlay -Services $fixture.Services -TestAction {
             param($kit)
-            $left = @($kit.Overlays | Where-Object { $_.Layout.Id -eq 'left-125' })[0]
-            $primary = @($kit.Overlays | Where-Object { $_.Layout.Id -eq 'primary-100' })[0]
             $fixture.State.CursorX = -500
             $fixture.State.CursorY = 100
-            & $kit.BeginDrag $left
+            & $kit.BeginDrag
             $fixture.State.CursorX = 500
             $fixture.State.CursorY = 600
-            & $kit.QueuePointer $primary
-            & $kit.QueuePointer $primary
+            & $kit.QueuePointer
+            & $kit.QueuePointer
             & $kit.RenderTick
-            $observed.Selection = $kit.Context.Selection
-            $observed.Parts = @($kit.Overlays | ForEach-Object RenderedSelection |
-                Where-Object { $null -ne $_ })
+            $observed.Selection = $kit.Session.Selection
+            $observed.Parts = @($kit.Session.Windows | ForEach-Object SelectionPart |
+                Where-Object { -not $_.IsEmpty })
             & $kit.CompleteDrag
         }.GetNewClosure()
 
@@ -3181,19 +3567,15 @@ Describe 'Per-monitor Smart overlay set' {
         Should-Be $result.Selection.Height 500
         Should-Be $observed.Selection.Width 1000
         Should-Be $observed.Parts.Count 2
-        Should-Be (($observed.Parts | Measure-Object PhysicalWidth -Sum).Sum) 1000
+        Should-Be (($observed.Parts | Measure-Object Width -Sum).Sum) 1000
         Should-BeTrue ($fixture.State.CursorCount -ge 3)
     }
 
-    It 'crops the Smart result from the frozen snapshot before disposing it' {
+    It 'crops the Smart result from the frozen snapshot after releasing it' {
         $fixture = New-SnipOverlayTestFixture
         # Real pixels this time: the selection must come out of the snapshot the
         # user selected on, not a fresh screen grab after the overlays close.
-        $snapshot = [System.Drawing.Bitmap]::new(3520, 1080,
-            [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
-        $paint = [System.Drawing.Graphics]::FromImage($snapshot)
-        try { $paint.Clear([System.Drawing.Color]::FromArgb(255, 20, 40, 60)) }
-        finally { $paint.Dispose() }
+        $snapshot = New-SnipOverlayTestSnapshot -Color ([System.Drawing.Color]::FromArgb(255, 20, 40, 60))
         # Virtual origin is -1600, so physical (-500,100) is snapshot (1100,100).
         $snapshot.SetPixel(1100, 100, [System.Drawing.Color]::FromArgb(255, 250, 0, 0))
         $snapshot.SetPixel(2099, 599, [System.Drawing.Color]::FromArgb(255, 0, 0, 250))
@@ -3201,14 +3583,12 @@ Describe 'Per-monitor Smart overlay set' {
         $fixture.State.Snapshot = $snapshot
         $result = Show-SmartOverlay -Services $fixture.Services -TestAction {
             param($kit)
-            $left = @($kit.Overlays | Where-Object { $_.Layout.Id -eq 'left-125' })[0]
-            $primary = @($kit.Overlays | Where-Object { $_.Layout.Id -eq 'primary-100' })[0]
             $fixture.State.CursorX = -500
             $fixture.State.CursorY = 100
-            & $kit.BeginDrag $left
+            & $kit.BeginDrag
             $fixture.State.CursorX = 500
             $fixture.State.CursorY = 600
-            & $kit.QueuePointer $primary
+            & $kit.QueuePointer
             & $kit.RenderTick
             & $kit.CompleteDrag
         }.GetNewClosure()
@@ -3237,26 +3617,19 @@ Describe 'Per-monitor Smart overlay set' {
 
     It 'cancels the whole capture when any one overlay closes (Alt+F4 on a secondary)' {
         $fixture = New-SnipOverlayTestFixture
-        $closedCounts = @{}
+        $observed = @{ Closing=$null; Closed=$null }
         $result = Show-SmartOverlay -Services $fixture.Services -TestAction {
             param($kit)
-            # Local alias so the per-window closures below capture it.
-            $counts = $closedCounts
-            foreach ($overlay in @($kit.Overlays)) {
-                $id = [string]$overlay.Layout.Id
-                $counts[$id] = 0
-                $overlay.Window.Add_Closed({ $counts[$id]++ }.GetNewClosure())
-            }
-            $secondary = @($kit.Overlays | Where-Object { $_.Layout.Id -eq 'left-125' })[0]
-            $secondary.Window.Close()
-            Should-BeTrue $kit.Context.Closing
-            foreach ($overlay in @($kit.Overlays)) { Should-BeTrue $overlay.Closed }
+            $secondary = Get-SnipOverlayTestWindow $kit 'left-125'
+            [void][SnipOverlayNative]::SendMessage($secondary.Hwnd, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)
+            $observed.Closing = $kit.Context.Closing
+            $observed.Closed = @($kit.Session.Windows | ForEach-Object Closed)
         }.GetNewClosure()
 
         Should-Be $result.Result 'UserCancelled'
         Should-Be $result.Selection $null
-        Should-Be $closedCounts.Count 2
-        foreach ($count in $closedCounts.Values) { Should-Be $count 1 }
+        Should-BeTrue $observed.Closing
+        Should-Be ($observed.Closed -join ',') 'True,True'
         Should-Be $fixture.State.Snapshot.DisposeCount 1
     }
 
@@ -3338,27 +3711,23 @@ Describe 'Per-monitor Smart overlay set' {
         $checks = [System.Collections.ArrayList]::new()
         $result = Show-SmartOverlay -Services $fixture.Services -TestAction {
             param($kit)
-            foreach ($overlay in $kit.Overlays) {
-                $layout = $overlay.Layout
+            foreach ($window in $kit.Session.Windows) {
+                $bounds = $window.Bounds
                 foreach ($point in @(
-                    @($layout.PhysicalX, $layout.PhysicalY),
-                    @(($layout.PhysicalX + $layout.PhysicalWidth - 1), $layout.PhysicalY),
-                    @($layout.PhysicalX, ($layout.PhysicalY + $layout.PhysicalHeight - 1)),
-                    @(($layout.PhysicalX + $layout.PhysicalWidth - 1),
-                        ($layout.PhysicalY + $layout.PhysicalHeight - 1))
+                    @($bounds.Left, $bounds.Top),
+                    @(($bounds.Right - 1), $bounds.Top),
+                    @($bounds.Left, ($bounds.Bottom - 1)),
+                    @(($bounds.Right - 1), ($bounds.Bottom - 1))
                 )) {
                     $fixture.State.CursorX = $point[0]
                     $fixture.State.CursorY = $point[1]
-                    & $kit.QueuePointer $overlay
+                    & $kit.QueuePointer
                     & $kit.RenderTick
-                    $bounds = $overlay.LoupeBounds
+                    $loupe = $window.Visual.Loupe
                     [void]$checks.Add([pscustomobject]@{
-                        LeftOk = $bounds.X -ge $layout.PhysicalX
-                        TopOk = $bounds.Y -ge $layout.PhysicalY
-                        RightOk = ($bounds.X + $bounds.Width) -le
-                            ($layout.PhysicalX + $layout.PhysicalWidth)
-                        BottomOk = ($bounds.Y + $bounds.Height) -le
-                            ($layout.PhysicalY + $layout.PhysicalHeight)
+                        Shown = -not $loupe.IsEmpty
+                        Inside = $loupe.X -ge 0 -and $loupe.Y -ge 0 -and
+                            $loupe.Right -le $bounds.Width -and $loupe.Bottom -le $bounds.Height
                     })
                 }
             }
@@ -3368,10 +3737,8 @@ Describe 'Per-monitor Smart overlay set' {
         Should-Be $result.Result 'UserCancelled'
         Should-Be $checks.Count 8
         foreach ($check in $checks) {
-            Should-BeTrue $check.LeftOk
-            Should-BeTrue $check.TopOk
-            Should-BeTrue $check.RightOk
-            Should-BeTrue $check.BottomOk
+            Should-BeTrue $check.Shown
+            Should-BeTrue $check.Inside
         }
     }
 
@@ -3380,203 +3747,125 @@ Describe 'Per-monitor Smart overlay set' {
         $observed = @{ Selection=$null; Loupe=$null }
         $result = Show-SmartOverlay -Services $fixture.Services -TestAction {
             param($kit)
-            $primary = @($kit.Overlays | Where-Object {
-                $_.Layout.Id -eq 'primary-100'
-            })[0]
+            $primary = Get-SnipOverlayTestWindow $kit 'primary-100'
             $fixture.State.CursorX = 1000
             $fixture.State.CursorY = 800
-            & $kit.BeginDrag $primary
+            & $kit.BeginDrag
             $fixture.State.CursorX = 500
             $fixture.State.CursorY = 500
-            & $kit.QueuePointer $primary
+            & $kit.QueuePointer
             & $kit.RenderTick
-            $observed.Selection = $kit.Context.Selection
-            $observed.Loupe = $primary.LoupeBounds
+            $observed.Selection = $primary.SelectionPart
+            $observed.Loupe = $primary.Visual.Loupe
             & $kit.Cancel
         }.GetNewClosure()
 
-        $overlapWidth = [math]::Min(
-            $observed.Selection.X + $observed.Selection.Width,
-            $observed.Loupe.X + $observed.Loupe.Width) - [math]::Max(
-                $observed.Selection.X, $observed.Loupe.X)
-        $overlapHeight = [math]::Min(
-            $observed.Selection.Y + $observed.Selection.Height,
-            $observed.Loupe.Y + $observed.Loupe.Height) - [math]::Max(
-                $observed.Selection.Y, $observed.Loupe.Y)
         Should-Be $result.Result 'UserCancelled'
-        Should-BeTrue ($overlapWidth -le 0 -or $overlapHeight -le 0)
+        Should-BeFalse $observed.Loupe.IsEmpty
+        Should-BeFalse (Test-SnipRectanglesOverlap $observed.Selection $observed.Loupe)
     }
 
-    It 'magnifies the loupe patch with crisp nearest-neighbour pixels' {
+    It 'magnifies the loupe patch with crisp nearest-neighbour pixels and a ringed centre' {
         $fixture = New-SnipOverlayTestFixture
-        $observed = @{ Overlay=$null; Source=$null }
+        $snapshot = New-SnipOverlayTestSnapshot
+        # A distinct colour for every pixel of the patch round physical
+        # (900,600), which is snapshot column 2500.
+        for ($j = 0; $j -lt 15; $j++) {
+            for ($i = 0; $i -lt 15; $i++) {
+                $snapshot.SetPixel(2493 + $i, 593 + $j,
+                    [System.Drawing.Color]::FromArgb(255, $i * 16, $j * 16, 128))
+            }
+        }
+        $fixture.State.Snapshot = $snapshot
+        $observed = @{ Bitmap=$null; Loupe=$null }
         $result = Show-SmartOverlay -Services $fixture.Services -TestAction {
             param($kit)
-            $primary = @($kit.Overlays | Where-Object {
-                $_.Layout.Id -eq 'primary-100'
-            })[0]
+            $primary = Get-SnipOverlayTestWindow $kit 'primary-100'
             $fixture.State.CursorX = 900
             $fixture.State.CursorY = 600
-            & $kit.QueuePointer $primary
+            & $kit.QueuePointer
             & $kit.RenderTick
-            $observed.Overlay = $primary
-            $observed.Source = $primary.LoupeImage.Source
+            $observed.Loupe = $primary.Visual.Loupe
+            $observed.Bitmap = $kit.Session.Render($primary.Index)
             & $kit.Cancel
         }.GetNewClosure()
 
-        Should-Be $result.Result 'UserCancelled'
-        $image = $observed.Overlay.LoupeImage
-        # Stretch="None" would centre the raw patch in the viewport at 1:1 —
-        # a loupe that does not magnify. Fill + NearestNeighbor is the fix.
-        Should-Be ([string]$image.Stretch) 'Fill'
-        Should-Be ([string][System.Windows.Media.RenderOptions]::GetBitmapScalingMode($image)) 'NearestNeighbor'
-        Should-BeTrue ($observed.Source -is [System.Windows.Media.Imaging.CroppedBitmap])
-        $magnification = Get-LoupeMagnification
-        Should-BeTrue $magnification.IsIntegral
-        Should-BeTrue $magnification.IsCentred
-        Should-Be ($observed.Source.PixelWidth % 2) 1
-        Should-Be $observed.Source.PixelWidth $observed.Source.PixelHeight
-        Should-Be $image.Width ($observed.Source.PixelWidth * $magnification.Factor)
-        Should-Be $image.Height ($observed.Source.PixelHeight * $magnification.Factor)
-        # The image must fill its clipping viewport exactly, or the centre-cell
-        # marker no longer sits on the centre source pixel.
-        $viewport = $image.Parent
-        Should-Be $viewport.Name 'LoupeViewport'
-        Should-Be $viewport.Width $image.Width
-        Should-Be $viewport.Height $image.Height
-        Should-Be $viewport.Width $script:SnipLoupeViewportSize
-        # Pixel grid, keyline and centre cell are painted after the image.
-        Should-Be $viewport.Children.IndexOf($image) 0
-        Should-Be $viewport.Children.Count 4
-        $window = $observed.Overlay.Window
-        $grid = $window.FindName('LoupeGrid')
-        Should-BeTrue ($grid.Data.Bounds.Width -gt 0)
-        Should-BeTrue ($grid.Opacity -lt 0.5)
-        # The centre source pixel covers half*factor .. +factor. The cyan
-        # outline sits just outside that cell and a dark keyline just outside
-        # the cyan, so the marker holds >= 3:1 on white as well as on black.
-        $start = [math]::Floor($observed.Source.PixelWidth / 2) * $magnification.Factor
-        $cell = $window.FindName('LoupeCentreCell')
-        $halo = $window.FindName('LoupeCentreHalo')
-        Should-Be $cell.Margin.Left ($start - $cell.StrokeThickness)
-        Should-Be $cell.Margin.Top ($start - $cell.StrokeThickness)
-        Should-Be $cell.Width ($magnification.Factor + 2 * $cell.StrokeThickness)
-        Should-Be $halo.Margin.Left ($cell.Margin.Left - $halo.StrokeThickness)
-        Should-Be $halo.Width ($cell.Width + 2 * $halo.StrokeThickness)
-        $accent = $window.TryFindResource('SnipAccentBrush')
-        Should-Be $cell.Stroke.Color.ToString() $accent.Color.ToString()
-        Should-Be $halo.Stroke.Color.ToString() '#CC000000'
-        Should-BeTrue ((Get-SnipContrastRatio -Foreground '#CC000000' -Background '#FFFFFF') -ge 3.0)
-        Should-BeTrue ((Get-SnipContrastRatio -Foreground (Get-SnipDarkroomPalette).Accent `
-            -Background '#000000') -ge 3.0)
-    }
-
-    It 'dims to forty percent and takes its chrome from the Darkroom tokens' {
-        $fixture = New-SnipOverlayTestFixture
-        $observed = @{ Overlay=$null }
-        Show-SmartOverlay -Services $fixture.Services -TestAction {
-            param($kit)
-            $observed.Overlay = $kit.Overlays[0]
-            & $kit.Cancel
-        }.GetNewClosure() | Out-Null
-
-        $overlay = $observed.Overlay
-        Should-Be $overlay.Dimmer.Fill.Color.A 102
-        $window = $overlay.Window
-        $token = { param($key) $window.TryFindResource($key).Color.ToString() }.GetNewClosure()
-        # Both marquees are cyan on the Darkroom accent, 2 px, unfilled (the
-        # dimmer is cut out under them), each with its 1 px dark keyline.
-        foreach ($marquee in @($overlay.HoverRect, $overlay.DragRect)) {
-            Should-BeTrue ($marquee.Stroke -is [System.Windows.Media.SolidColorBrush])
-            Should-Be $marquee.Stroke.Color.ToString() (& $token 'SnipAccentBrush')
-            Should-Be $marquee.StrokeThickness 2
-            Should-Be $marquee.Fill $null
-        }
-        foreach ($keyline in @($overlay.HoverOutline, $overlay.DragOutline)) {
-            Should-Be $keyline.Stroke.Color.ToString() '#CC000000'
-            Should-Be $keyline.StrokeThickness 1
-        }
-        # Hint pill and loupe: rounded, opaque chrome with a Line border.
-        foreach ($border in @($overlay.HintBorder, $overlay.LoupeBorder)) {
-            Should-BeTrue ($border -is [System.Windows.Controls.Border])
-            Should-BeTrue ($border.CornerRadius.TopLeft -gt 0)
-            Should-Be $border.Background.Color.ToString() (& $token 'SnipChromeBrush')
-            Should-Be $border.Background.Color.A 255
-            Should-Be $border.BorderBrush.Color.ToString() (& $token 'SnipLineBrush')
-        }
-        # Size chip: solid cyan, on-accent ink, bold tabular figures.
-        Should-Be $overlay.SizeChip.Background.Color.ToString() (& $token 'SnipAccentBrush')
-        Should-Be $overlay.SizeChipText.Foreground.Color.ToString() (& $token 'SnipOnAccentBrush')
-        Should-Be ([string]$overlay.SizeChipText.FontWeight) 'Bold'
-        Should-Be ([string][System.Windows.Documents.Typography]::GetNumeralAlignment(
-            $overlay.SizeChipText)) 'Tabular'
-        Should-Be $overlay.LoupeBorder.Width 122
-        Should-BeTrue ($overlay.HintText -is [System.Windows.Controls.TextBlock])
-        foreach ($retiredName in 'LoupeInnerHighlight','HintInnerHighlight',
-                'SizeChipInnerHighlight') {
-            Should-Be ($overlay.Window.FindName($retiredName)) $null
-        }
-        # Citrix-safe: no effects anywhere on the overlay, no animations.
-        $pending = [System.Collections.Generic.Queue[object]]::new()
-        $pending.Enqueue($window.Content)
-        while ($pending.Count) {
-            $node = $pending.Dequeue()
-            if ($node -is [System.Windows.UIElement]) {
-                Should-Be $node.Effect $null
-                Should-BeFalse $node.HasAnimatedProperties
-            }
-            if ($node -is [System.Windows.DependencyObject]) {
-                foreach ($child in [System.Windows.LogicalTreeHelper]::GetChildren($node)) {
-                    $pending.Enqueue($child)
+        try {
+            Assert-SnipOverlayCancelled -Result $result
+            $loupe = $observed.Loupe
+            Should-Be $loupe.Width 122
+            # Every magnified pixel is one flat 8 x 8 block of its source pixel.
+            for ($j = 0; $j -lt 15; $j++) {
+                for ($i = 0; $i -lt 15; $i++) {
+                    foreach ($offset in @(@(3, 3), @(4, 4))) {
+                        $rgb = Get-SnipTestRgb $observed.Bitmap ($loupe.X + 1 + 8 * $i + $offset[0]) `
+                            ($loupe.Y + 1 + 8 * $j + $offset[1])
+                        Should-BeRgb $rgb @(($i * 16), ($j * 16), 128)
+                    }
                 }
             }
+            # The centre pixel is ringed in accent, with a dark keyline outside
+            # the ring and the pixel itself left clear inside it.
+            $accent = [System.Drawing.Color]::FromArgb((Get-SnipOverlayPalette)[0])
+            $ringX = $loupe.X + 1 + 8 * 7 - 2
+            Should-BeRgb (Get-SnipTestRgb $observed.Bitmap $ringX ($loupe.Y + 1 + 8 * 7 + 4)) `
+                @($accent.R, $accent.G, $accent.B)
+            Should-BeRgb (Get-SnipTestRgb $observed.Bitmap ($ringX - 1) ($loupe.Y + 1 + 8 * 7 + 4)) `
+                @([int](96 * 51 / 255), [int](112 * 51 / 255), [int](128 * 51 / 255)) -Tol 2
+            Should-BeTrue ((Get-SnipContrastRatio -Foreground '#CC000000' -Background '#FFFFFF') -ge 3.0)
+            Should-BeTrue ((Get-SnipContrastRatio -Foreground (Get-SnipDarkroomPalette).Accent `
+                -Background '#000000') -ge 3.0)
+        } finally {
+            if ($null -ne $observed.Bitmap) { $observed.Bitmap.Dispose() }
         }
-        # UI colour comes from Snip* keys: the only literals in the overlay XAML
-        # are the deliberate dim wash and the dark keylines.
-        $xamlText = Get-SnipXamlText -Name 'SmartOverlay'
-        $literals = @([regex]::Matches($xamlText, '#[0-9A-Fa-f]{6,8}\b') |
-            ForEach-Object Value | Sort-Object -Unique)
-        Should-Be ($literals -join ',') '#66000000,#CC000000'
-        Should-BeFalse ($xamlText -match 'AccentFillColorDefaultBrush')
-        $body = (Get-Command New-SnipOverlayWindow).ScriptBlock.ToString()
-        Should-BeFalse ($body -match '(?i)#(?:00)?78D4|4FD1E8')
     }
 
-    # Show-SmartOverlaySet turns anything a TestAction throws into Result='Failed'
-    # with the record attached, which would otherwise hide an assertion failure
-    # behind an unhelpful 'expected UserCancelled'.
-    function Assert-SnipOverlayCancelled {
-        param($Result)
-
-        if ($Result.Result -ne 'UserCancelled' -and $null -ne $Result.ErrorRecord) {
-            throw $Result.ErrorRecord.Exception
-        }
-        Should-Be $Result.Result 'UserCancelled'
-    }
-
-    # Drives a drag from (-500,100) on the 125% left monitor to (200,400) on the
-    # 100% primary, so the selection crosses the seam at x=0 and both overlays
-    # own a piece of it. Returns the two overlays plus the kit for assertions.
-    function Invoke-SnipSeamDrag {
-        param($Fixture, [scriptblock]$Assert)
-
-        $Fixture.State.CursorX = -500
-        $Fixture.State.CursorY = 100
-        $result = Show-SmartOverlay -Services $Fixture.Services -TestAction {
+    It 'dims to forty percent and draws its chrome from the Darkroom tokens' {
+        $fixture = New-SnipOverlayTestFixture
+        $fixture.State.Snapshot = New-SnipOverlayTestSnapshot
+        $fixture.State.CursorX = 100
+        $fixture.State.CursorY = 100
+        $observed = @{}
+        $result = Show-SmartOverlay -Services $fixture.Services -TestAction {
             param($kit)
-            $left = @($kit.Overlays | Where-Object { $_.Layout.Id -eq 'left-125' })[0]
-            $primary = @($kit.Overlays | Where-Object { $_.Layout.Id -eq 'primary-100' })[0]
-            & $kit.QueuePointer $left
-            & $kit.RenderTick
-            & $kit.BeginDrag $left
-            $Fixture.State.CursorX = 200
-            $Fixture.State.CursorY = 400
-            & $kit.QueuePointer $primary
-            & $kit.RenderTick
-            & $Assert $kit $left $primary
+            $primary = Get-SnipOverlayTestWindow $kit 'primary-100'
+            $left = Get-SnipOverlayTestWindow $kit 'left-125'
+            $observed.Primary = $kit.Session.Render($primary.Index)
+            $observed.Left = $kit.Session.Render($left.Index)
+            $observed.Hover = $primary.HoverPart
+            $observed.Loupe = $primary.Visual.Loupe
+            $observed.Hint = $primary.Visual.Hint
             & $kit.Cancel
         }.GetNewClosure()
-        Assert-SnipOverlayCancelled -Result $result
+
+        try {
+            Assert-SnipOverlayCancelled -Result $result
+            $palette = Get-SnipOverlayPalette
+            $accent = [System.Drawing.Color]::FromArgb($palette[0])
+            $chrome = [System.Drawing.Color]::FromArgb($palette[2])
+            $line = [System.Drawing.Color]::FromArgb($palette[3])
+            # The pointer's monitor under a 40 % scrim (#66000000), the others
+            # under 50 % (#80000000), from snapshot colour (200,100,50).
+            Should-BeRgb (Get-SnipTestRgb $observed.Primary 1500 700) @(120, 60, 30)
+            Should-BeRgb (Get-SnipTestRgb $observed.Left 100 800) @(100, 50, 25)
+            # The hovered window: undimmed inside a 2 px accent marquee with a
+            # 1 px #CC000000 keyline just outside it.
+            Should-Be $observed.Hover ([System.Drawing.Rectangle]::new(0, 40, 200, 300))
+            Should-BeRgb (Get-SnipTestRgb $observed.Primary 150 40) @($accent.R, $accent.G, $accent.B)
+            Should-BeRgb (Get-SnipTestRgb $observed.Primary 150 41) @($accent.R, $accent.G, $accent.B)
+            Should-BeRgb (Get-SnipTestRgb $observed.Primary 150 60) @(200, 100, 50)
+            Should-BeRgb (Get-SnipTestRgb $observed.Primary 150 39) @(24, 12, 6) -Tol 1
+            Should-BeRgb (Get-SnipTestRgb $observed.Primary 150 38) @(120, 60, 30)
+            # Loupe and hint pill: a Line border round opaque chrome.
+            foreach ($box in @($observed.Loupe, $observed.Hint)) {
+                Should-BeFalse $box.IsEmpty
+                Should-BeRgb (Get-SnipTestRgb $observed.Primary ($box.X + 12) $box.Y) @($line.R, $line.G, $line.B)
+                Should-BeRgb (Get-SnipTestRgb $observed.Primary ($box.X + 3) ($box.Bottom - 8)) `
+                    @($chrome.R, $chrome.G, $chrome.B)
+            }
+        } finally {
+            foreach ($bitmap in $observed.Primary, $observed.Left) { if ($null -ne $bitmap) { $bitmap.Dispose() } }
+        }
     }
 
     It 'shows the live size chip on the overlay under the pointer and nowhere else' {
@@ -3585,19 +3874,19 @@ Describe 'Per-monitor Smart overlay set' {
             param($kit, $left, $primary)
             # The drag rectangle straddles the seam, so both overlays draw a
             # piece of it...
-            Should-Be $left.DragRect.Visibility 'Visible'
-            Should-Be $primary.DragRect.Visibility 'Visible'
+            Should-BeFalse $left.Visual.Marquee.IsEmpty
+            Should-BeFalse $primary.Visual.Marquee.IsEmpty
             # ...but only the overlay holding the corner the pointer is dragging
             # gets the readout, and it reports the whole selection rather than
             # the part on that monitor.
-            Should-Be $primary.SizeChip.Visibility 'Visible'
-            Should-Be $left.SizeChip.Visibility 'Collapsed'
-            Should-Be $primary.SizeChipText.Text "700 $([char]0x00D7) 300"
-            Should-BeTrue ($null -ne $primary.RenderedChipPlacement)
-            Should-Be $left.RenderedChipPlacement $null
-            # The static instruction banner is gone for the duration of the drag.
-            Should-Be $left.HintBorder.Visibility 'Collapsed'
-            Should-Be $primary.HintBorder.Visibility 'Collapsed'
+            Should-Be $kit.Session.ChipIndex $primary.Index
+            Should-BeFalse $primary.Visual.Chip.IsEmpty
+            Should-BeTrue $left.Visual.Chip.IsEmpty
+            Should-Be $primary.ChipText "700 $([char]0x00D7) 300"
+            Should-Be $left.ChipText ''
+            # The static instruction pill is gone for the duration of the drag.
+            Should-BeTrue $left.Visual.Hint.IsEmpty
+            Should-BeTrue $primary.Visual.Hint.IsEmpty
         }
     }
 
@@ -3605,22 +3894,17 @@ Describe 'Per-monitor Smart overlay set' {
         $fixture = New-SnipOverlayTestFixture
         Invoke-SnipSeamDrag -Fixture $fixture -Assert {
             param($kit, $left, $primary)
-            $part = $primary.RenderedSelection
-            $placement = $primary.RenderedChipPlacement
-            $chipWidth = $primary.SizeChip.DesiredSize.Width
-            $chipHeight = $primary.SizeChip.DesiredSize.Height
-            Should-BeTrue ($chipWidth -gt 0)
-            # Right-aligned to the rectangle, just below it, and fully on-screen.
-            Should-Be $placement.Edge 'Below'
-            Should-Be ([math]::Round($placement.X, 3)) `
-                ([math]::Round([math]::Max(0, $part.DipX + $part.DipWidth - $chipWidth), 3))
-            Should-Be ([math]::Round($placement.Y, 3)) `
-                ([math]::Round($part.DipY + $part.DipHeight + 8, 3))
-            Should-BeTrue ($placement.X -ge 0)
-            Should-BeTrue (($placement.X + $chipWidth) -le $primary.Layout.DipWidth)
-            Should-BeTrue (($placement.Y + $chipHeight) -le $primary.Layout.DipHeight)
-            Should-Be ([System.Windows.Controls.Canvas]::GetLeft($primary.SizeChip)) $placement.X
-            Should-Be ([System.Windows.Controls.Canvas]::GetTop($primary.SizeChip)) $placement.Y
+            $part = $primary.SelectionPart
+            $chip = $primary.Visual.Chip
+            Should-BeTrue ($chip.Width -gt 0)
+            Should-Be $chip.Height 22
+            # Right-aligned to the rectangle, 8 px below it, and fully on-screen.
+            Should-Be $primary.ChipEdge 0
+            Should-Be $chip.X ([math]::Max(0, $part.Right - $chip.Width))
+            Should-Be $chip.Y ($part.Bottom + 8)
+            Should-BeTrue ($chip.X -ge 0)
+            Should-BeTrue ($chip.Right -le $primary.Bounds.Width)
+            Should-BeTrue ($chip.Bottom -le $primary.Bounds.Height)
         }
     }
 
@@ -3628,28 +3912,18 @@ Describe 'Per-monitor Smart overlay set' {
         $fixture = New-SnipOverlayTestFixture
         Invoke-SnipSeamDrag -Fixture $fixture -Assert {
             param($kit, $left, $primary)
-            foreach ($overlay in @($left, $primary)) {
-                $clip = $overlay.Dimmer.Clip
-                Should-BeTrue ($clip -is [System.Windows.Media.CombinedGeometry])
-                Should-Be $clip.GeometryCombineMode 'Exclude'
-                # Geometry1 is the whole monitor, Geometry2 the undimmed hole.
-                Should-Be $clip.Geometry1.Rect.Width $overlay.Layout.DipWidth
-                Should-Be $clip.Geometry1.Rect.Height $overlay.Layout.DipHeight
-                $part = $overlay.RenderedSelection
-                Should-BeTrue ($null -ne $part)
-                Should-Be $clip.Geometry2.Rect.X $part.DipX
-                Should-Be $clip.Geometry2.Rect.Y $part.DipY
-                Should-Be $clip.Geometry2.Rect.Width $part.DipWidth
-                Should-Be $clip.Geometry2.Rect.Height $part.DipHeight
+            foreach ($window in @($left, $primary)) {
+                Should-BeFalse $window.SelectionPart.IsEmpty
+                Should-Be $window.Visual.Cutout $window.SelectionPart
             }
             # The seam is genuinely crossed: the left monitor's hole runs to its
             # right edge and the primary's starts at its left edge.
-            Should-Be ($left.Dimmer.Clip.Geometry2.Rect.X +
-                $left.Dimmer.Clip.Geometry2.Rect.Width) $left.Layout.DipWidth
-            Should-Be $primary.Dimmer.Clip.Geometry2.Rect.X 0
+            Should-Be $left.Visual.Cutout.Right $left.Bounds.Width
+            Should-Be $primary.Visual.Cutout.X 0
             # And the monitor the pointer is on stays lighter than the others.
-            Should-Be $primary.Dimmer.Fill.Color.A 102
-            Should-Be $left.Dimmer.Fill.Color.A 128
+            Should-BeTrue $primary.Visual.Focused
+            Should-BeFalse $left.Visual.Focused
+            Should-Be $kit.Session.FocusIndex $primary.Index
         }
     }
 
@@ -3659,42 +3933,46 @@ Describe 'Per-monitor Smart overlay set' {
         $fixture.State.CursorY = 100
         $result = Show-SmartOverlay -Services $fixture.Services -TestAction {
             param($kit)
-            $left = @($kit.Overlays | Where-Object { $_.Layout.Id -eq 'left-125' })[0]
-            $primary = @($kit.Overlays | Where-Object { $_.Layout.Id -eq 'primary-100' })[0]
-            & $kit.BeginDrag $primary
-            $fixture.State.CursorX = 600
+            $left = Get-SnipOverlayTestWindow $kit 'left-125'
+            $primary = Get-SnipOverlayTestWindow $kit 'primary-100'
+            & $kit.BeginDrag
+            $fixture.State.CursorX = -300
             $fixture.State.CursorY = 500
-            & $kit.QueuePointer $primary
+            & $kit.QueuePointer
             & $kit.RenderTick
-            Should-BeTrue ($primary.Dimmer.Clip -is [System.Windows.Media.CombinedGeometry])
-            Should-Be $left.Dimmer.Clip $null
-            Should-Be $left.SizeChip.Visibility 'Collapsed'
-            Should-Be $primary.SizeChip.Visibility 'Visible'
+            Should-BeFalse $left.Visual.Cutout.IsEmpty
+            $fixture.State.CursorX = 600
+            & $kit.QueuePointer
+            & $kit.RenderTick
+            Should-BeFalse $primary.Visual.Cutout.IsEmpty
+            Should-BeTrue $left.Visual.Cutout.IsEmpty
+            Should-BeTrue $left.Visual.Chip.IsEmpty
+            Should-BeFalse $primary.Visual.Chip.IsEmpty
             & $kit.Cancel
         }.GetNewClosure()
 
         Assert-SnipOverlayCancelled -Result $result
     }
 
-    It 'keeps the instruction banner on the pointer monitor only before a drag' {
+    It 'keeps the instruction pill on the pointer monitor only before a drag' {
         $fixture = New-SnipOverlayTestFixture
         $fixture.State.CursorX = 100
         $fixture.State.CursorY = 100
         $result = Show-SmartOverlay -Services $fixture.Services -TestAction {
             param($kit)
-            $left = @($kit.Overlays | Where-Object { $_.Layout.Id -eq 'left-125' })[0]
-            $primary = @($kit.Overlays | Where-Object { $_.Layout.Id -eq 'primary-100' })[0]
-            & $kit.QueuePointer $primary
+            $left = Get-SnipOverlayTestWindow $kit 'left-125'
+            $primary = Get-SnipOverlayTestWindow $kit 'primary-100'
+            & $kit.QueuePointer
             & $kit.RenderTick
-            Should-Be $primary.HintBorder.Visibility 'Visible'
-            Should-Be $left.HintBorder.Visibility 'Collapsed'
-            Should-Be $primary.SizeChip.Visibility 'Collapsed'
+            Should-BeFalse $primary.Visual.Hint.IsEmpty
+            Should-BeTrue $left.Visual.Hint.IsEmpty
+            Should-BeTrue $primary.Visual.Chip.IsEmpty
 
             $fixture.State.CursorX = -800
-            & $kit.QueuePointer $left
+            & $kit.QueuePointer
             & $kit.RenderTick
-            Should-Be $left.HintBorder.Visibility 'Visible'
-            Should-Be $primary.HintBorder.Visibility 'Collapsed'
+            Should-BeFalse $left.Visual.Hint.IsEmpty
+            Should-BeTrue $primary.Visual.Hint.IsEmpty
             & $kit.Cancel
         }.GetNewClosure()
 
@@ -3703,164 +3981,73 @@ Describe 'Per-monitor Smart overlay set' {
 
     It 'reads out the pointer position and the colour of the pixel under it' {
         $fixture = New-SnipOverlayTestFixture
-        # Paint one known pixel at physical (900,600): virtual-screen origin is
-        # -1600, so that is column 2500 of the snapshot.
-        $painted = [System.Windows.Media.Imaging.WriteableBitmap]::new(
-            3520, 1080, 96, 96, [System.Windows.Media.PixelFormats]::Bgra32, $null)
-        $painted.WritePixels([System.Windows.Int32Rect]::new(2500, 600, 1, 1),
-            [byte[]](0x52, 0x42, 0x3B, 0xFF), 4, 0)
-        $painted.Freeze()
-        $fixture.State.SnapshotSource = $painted
-        $observed = @{ Coords=$null; Hex=$null; Swatch=$null; SwatchVisible=$null; Pixel=$null
-            Strip=$null; Chrome=$null; Ink=$null }
+        $snapshot = New-SnipOverlayTestSnapshot
+        # Physical (900,600) is snapshot column 2500: virtual origin is -1600.
+        $snapshot.SetPixel(2500, 600, [System.Drawing.Color]::FromArgb(255, 0x3B, 0x42, 0x52))
+        $fixture.State.Snapshot = $snapshot
+        $observed = @{}
         $result = Show-SmartOverlay -Services $fixture.Services -TestAction {
             param($kit)
-            $primary = @($kit.Overlays | Where-Object {
-                $_.Layout.Id -eq 'primary-100'
-            })[0]
+            $primary = Get-SnipOverlayTestWindow $kit 'primary-100'
             $fixture.State.CursorX = 900
             $fixture.State.CursorY = 600
-            & $kit.QueuePointer $primary
+            & $kit.QueuePointer
             & $kit.RenderTick
-            $observed.Coords = $primary.LoupeText.Text
-            $observed.Hex = $primary.LoupeHexText.Text
-            $observed.Swatch = $primary.LoupeSwatch.Background
-            $observed.SwatchVisible = $primary.LoupeSwatch.Visibility
-            $observed.Pixel = $primary.LoupePixel
-            $observed.Strip = $primary.Window.FindName('LoupeReadout').Background
-            $observed.Chrome = $primary.Window.TryFindResource('SnipChromeBrush')
-            $observed.Ink = $primary.Window.TryFindResource('SnipInkBrush')
-            $observed.TextInk = $primary.LoupeText.Foreground
+            $observed.Coords = $kit.Session.LoupeCoordinates
+            $observed.Hex = $kit.Session.LoupeHex
+            $observed.Pixel = $kit.Session.LoupePixel
+            $observed.Loupe = $primary.Visual.Loupe
+            $font = $null
+            $observed.Layout = $kit.Session.ReadoutLayout($observed.Coords, $observed.Hex, 1.0, [ref]$font)
+            $observed.Bitmap = $kit.Session.Render($primary.Index)
             & $kit.Cancel
         }.GetNewClosure()
 
-        Assert-SnipOverlayCancelled -Result $result
-        Should-Be $observed.Coords '900, 600'
-        Should-Be $observed.Hex '#3B4252'
-        Should-Be ([string]$observed.SwatchVisible) 'Visible'
-        Should-Be $observed.Swatch.Color.ToString() '#FF3B4252'
-        Should-Be $observed.Pixel.R 0x3B
-        # The strip is chrome with ink text, by token.
-        Should-Be $observed.Strip.Color.ToString() $observed.Chrome.Color.ToString()
-        Should-Be $observed.TextInk.Color.ToString() $observed.Ink.Color.ToString()
-    }
-
-    It 'keeps the loupe coordinates clear of the swatch and the caption inside the loupe' {
-        $fixture = New-SnipOverlayTestFixture
-        $layouts = [System.Collections.Generic.List[object]]::new()
-        $result = Show-SmartOverlay -Services $fixture.Services -TestAction {
-            param($kit)
-            $primary = @($kit.Overlays | Where-Object {
-                $_.Layout.Id -eq 'primary-100'
-            })[0]
-            $fixture.State.CursorX = 900
-            $fixture.State.CursorY = 600
-            & $kit.QueuePointer $primary
-            & $kit.RenderTick
-            $readout = $primary.Window.FindName('LoupeReadout')
-            $boundsOf = {
-                param($element)
-                $element.TransformToAncestor($readout).TransformBounds(
-                    [System.Windows.Rect]::new(0, 0, $element.ActualWidth, $element.ActualHeight))
-            }
-            # A typical readout, then the widest the brief names, then wider.
-            foreach ($case in @(@('900, 600', '#FFFFFF'), @('-3440, 1440', '#FFFFFF'),
-                    @('-3440, -1440', '#DDDDDD'))) {
-                $primary.LoupeText.Text = $case[0]
-                $primary.LoupeHexText.Text = $case[1]
-                $primary.LoupeSwatch.Visibility = 'Visible'
-                $primary.Window.UpdateLayout()
-                $text = & $boundsOf $primary.LoupeText
-                $swatch = & $boundsOf $primary.LoupeSwatch
-                $hex = & $boundsOf $primary.LoupeHexText
-                $layouts.Add([pscustomobject]@{
-                    Case = $case -join ' / '
-                    CoordsGap = $swatch.Left - $text.Right
-                    HexGap = $hex.Left - $swatch.Right
-                    Left = $text.Left; Right = $hex.Right; Width = $readout.ActualWidth
-                })
-            }
-            & $kit.Cancel
-        }.GetNewClosure()
-
-        Assert-SnipOverlayCancelled -Result $result
-        Should-Be $layouts.Count 3
-        foreach ($layout in $layouts) {
-            # Never run together, and never tighter than swatch-to-hex.
-            if ($layout.CoordsGap -lt ($layout.HexGap - 0.01)) {
-                throw "Loupe '$($layout.Case)': coordinates gap $($layout.CoordsGap) < hex gap $($layout.HexGap)"
-            }
-            Should-BeGreaterThan $layout.HexGap 4.5
-            # The whole caption stays on the strip.
-            Should-BeTrue ($layout.Left -ge 0)
-            Should-BeTrue ($layout.Right -le $layout.Width)
+        try {
+            Assert-SnipOverlayCancelled -Result $result
+            Should-Be $observed.Coords '900, 600'
+            Should-Be $observed.Hex '#3B4252'
+            Should-Be $observed.Pixel.R 0x3B
+            # The swatch shows the sampled colour on the chrome strip.
+            $palette = Get-SnipOverlayPalette
+            $chrome = [System.Drawing.Color]::FromArgb($palette[2])
+            $swatch = $observed.Layout[1]
+            $stripTop = $observed.Loupe.Y + 1 + 120
+            Should-BeRgb (Get-SnipTestRgb $observed.Bitmap ([int]($observed.Loupe.X + $swatch.X + $swatch.Width / 2)) `
+                ([int]($stripTop + $swatch.Y + $swatch.Height / 2))) @(0x3B, 0x42, 0x52)
+            Should-BeRgb (Get-SnipTestRgb $observed.Bitmap ($observed.Loupe.X + 3) ($stripTop + 2)) `
+                @($chrome.R, $chrome.G, $chrome.B)
+        } finally {
+            if ($null -ne $observed.Bitmap) { $observed.Bitmap.Dispose() }
         }
-        # At its natural size the gap is a full 6 DIP.
-        Should-BeTrue ($layouts[0].CoordsGap -ge 6)
-        Should-Be $layouts[0].HexGap 6 -Tol 0.01
-    }
-
-    It 'samples single pixels from any snapshot pixel format' {
-        $bgr = [System.Windows.Media.Imaging.WriteableBitmap]::new(
-            4, 4, 96, 96, [System.Windows.Media.PixelFormats]::Bgr24, $null)
-        $bgr.WritePixels([System.Windows.Int32Rect]::new(1, 2, 1, 1),
-            [byte[]](0x10, 0x20, 0x30), 3, 0)
-        $bgr.Freeze()
-        $pixel = Get-SnipBitmapSourcePixel -Source $bgr -X 1 -Y 2
-        Should-Be $pixel.Hex '#302010'
-        Should-Be (Get-SnipBitmapSourcePixel -Source $bgr -X 4 -Y 0) $null
-        Should-Be (Get-SnipBitmapSourcePixel -Source $bgr -X 0 -Y -1) $null
     }
 
     It 'shows a hint pill at the bottom centre naming only keys that work' {
         $fixture = New-SnipOverlayTestFixture
         $fixture.State.CursorX = 100
         $fixture.State.CursorY = 100
-        $observed = @{ Overlay=$null; EscHandled=$null; Result=$null }
+        $observed = @{}
         $result = Show-SmartOverlay -Services $fixture.Services -TestAction {
             param($kit)
-            $primary = @($kit.Overlays | Where-Object { $_.Layout.Id -eq 'primary-100' })[0]
-            & $kit.QueuePointer $primary
+            $primary = Get-SnipOverlayTestWindow $kit 'primary-100'
+            & $kit.QueuePointer
             & $kit.RenderTick
-            $observed.Overlay = $primary
+            $observed.Hint = $primary.Visual.Hint
+            $observed.Width = $primary.Bounds.Width
+            $observed.Height = $primary.Bounds.Height
             # The one key the pill advertises really cancels the capture.
-            $escape = New-RoutedKeyEvent -Target $primary.Window `
-                -Key ([System.Windows.Input.Key]::Escape) `
-                -RoutedEvent ([System.Windows.Input.Keyboard]::KeyDownEvent)
-            $primary.Window.RaiseEvent($escape)
-            $observed.EscHandled = $escape.Handled
+            [void][SnipOverlayNative]::SendMessage($primary.Hwnd, 0x0100, [IntPtr]0x1B, [IntPtr]::Zero)
             $observed.Closing = $kit.Context.Closing
         }.GetNewClosure()
 
         Assert-SnipOverlayCancelled -Result $result
-        $overlay = $observed.Overlay
-        Should-Be ([string]$overlay.HintBorder.VerticalAlignment) 'Bottom'
-        Should-Be ([string]$overlay.HintBorder.HorizontalAlignment) 'Center'
-        Should-BeTrue ($overlay.HintBorder.Margin.Bottom -gt 0)
-        Should-Be $overlay.HintText.Text 'Drag a region or click a window'
-        Should-Be $overlay.HintCancelKeyText.Text 'Esc'
-        Should-Be $overlay.HintCancelText.Text 'cancel'
-        # Keycap: raised fill with a Line border, ink text.
-        $window = $overlay.Window
-        Should-Be $overlay.HintCancelKey.Background.Color.ToString() `
-            $window.TryFindResource('SnipRaisedBrush').Color.ToString()
-        Should-Be $overlay.HintText.Foreground.Color.ToString() `
-            $window.TryFindResource('SnipInkBrush').Color.ToString()
-        # No other keycaps: every TextBlock in the pill is one of those three.
-        $texts = [System.Collections.Generic.List[string]]::new()
-        $pending = [System.Collections.Generic.Queue[object]]::new()
-        $pending.Enqueue($overlay.HintBorder)
-        while ($pending.Count) {
-            $node = $pending.Dequeue()
-            if ($node -is [System.Windows.Controls.TextBlock]) { $texts.Add($node.Text) }
-            if ($node -is [System.Windows.DependencyObject]) {
-                foreach ($child in [System.Windows.LogicalTreeHelper]::GetChildren($node)) {
-                    $pending.Enqueue($child)
-                }
-            }
-        }
-        Should-Be (($texts | Sort-Object) -join '|') 'cancel|Drag a region or click a window|Esc'
-        Should-BeTrue $observed.EscHandled
+        $hint = $observed.Hint
+        Should-Be $hint.Height 32
+        Should-Be ([math]::Abs(($hint.X + $hint.Width / 2) - $observed.Width / 2) -le 1) $true
+        Should-Be $hint.Bottom ($observed.Height - 24)
+        Should-Be ([SnipOverlaySession]::HintMessage) 'Drag a region or click a window'
+        Should-Be ([SnipOverlaySession]::HintKey) 'Esc'
+        Should-Be ([SnipOverlaySession]::HintAction) 'cancel'
         Should-BeTrue $observed.Closing
     }
 
@@ -3869,122 +4056,91 @@ Describe 'Per-monitor Smart overlay set' {
         $observed = @{ Loupe=$null; Hint=$null }
         $result = Show-SmartOverlay -Services $fixture.Services -TestAction {
             param($kit)
-            $primary = @($kit.Overlays | Where-Object { $_.Layout.Id -eq 'primary-100' })[0]
+            $primary = Get-SnipOverlayTestWindow $kit 'primary-100'
             # Just left of the pill and low: the loupe's first choice (right
             # of and above the pointer) would clip the pill's left end.
             $fixture.State.CursorX = 700
             $fixture.State.CursorY = 1040
-            & $kit.QueuePointer $primary
+            & $kit.QueuePointer
             & $kit.RenderTick
-            $primary.Window.UpdateLayout()
-            $origin = $primary.HintBorder.TranslatePoint(
-                [System.Windows.Point]::new(0, 0), $primary.Window.Content)
-            $observed.Hint = [pscustomobject]@{
-                X = $origin.X; Y = $origin.Y
-                Width = $primary.HintBorder.ActualWidth
-                Height = $primary.HintBorder.ActualHeight
-            }
-            $observed.Loupe = $primary.LoupeBounds
+            $observed.Hint = $primary.Visual.Hint
+            $observed.Loupe = $primary.Visual.Loupe
             & $kit.Cancel
         }.GetNewClosure()
 
         Assert-SnipOverlayCancelled -Result $result
-        # Primary is 100 %, at the origin: physical == DIP here.
-        $hint = $observed.Hint
-        $loupe = $observed.Loupe
-        Should-BeTrue ($hint.Width -gt 0)
-        $overlapWidth = [math]::Min($hint.X + $hint.Width, $loupe.X + $loupe.Width) -
-            [math]::Max($hint.X, $loupe.X)
-        $overlapHeight = [math]::Min($hint.Y + $hint.Height, $loupe.Y + $loupe.Height) -
-            [math]::Max($hint.Y, $loupe.Y)
-        Should-BeTrue ($overlapWidth -le 0 -or $overlapHeight -le 0)
+        Should-BeTrue ($observed.Hint.Width -gt 0)
+        Should-BeFalse (Test-SnipRectanglesOverlap $observed.Hint $observed.Loupe)
     }
 
     It 'draws cyan guides through the pointer, across the seam it crosses' {
         $fixture = New-SnipOverlayTestFixture
+        $fixture.State.Snapshot = New-SnipOverlayTestSnapshot
         $observed = @{}
         $result = Show-SmartOverlay -Services $fixture.Services -TestAction {
             param($kit)
-            $left = @($kit.Overlays | Where-Object { $_.Layout.Id -eq 'left-125' })[0]
-            $primary = @($kit.Overlays | Where-Object { $_.Layout.Id -eq 'primary-100' })[0]
-            $fixture.State.CursorX = 200
+            $left = Get-SnipOverlayTestWindow $kit 'left-125'
+            $primary = Get-SnipOverlayTestWindow $kit 'primary-100'
+            $fixture.State.CursorX = 1200
             $fixture.State.CursorY = 400
-            & $kit.QueuePointer $primary
+            & $kit.QueuePointer
             & $kit.RenderTick
-            foreach ($name in 'GuideH','GuideV') {
-                foreach ($pair in @(@('Primary', $primary), @('Left', $left))) {
-                    $guide = $pair[1].$name
-                    $observed["$($pair[0])$name"] = [pscustomobject]@{
-                        Visibility = [string]$guide.Visibility
-                        Left = [System.Windows.Controls.Canvas]::GetLeft($guide)
-                        Top = [System.Windows.Controls.Canvas]::GetTop($guide)
-                        Width = $guide.Width; Height = $guide.Height
-                        Opacity = $guide.Opacity
-                        Fill = $guide.Fill.Color.ToString()
-                        Accent = $pair[1].Window.TryFindResource('SnipAccentBrush').Color.ToString()
-                        DipWidth = $pair[1].Layout.DipWidth
-                        DipHeight = $pair[1].Layout.DipHeight
-                    }
-                }
-            }
+            $observed.PrimaryH = $primary.Visual.GuideH
+            $observed.PrimaryV = $primary.Visual.GuideV
+            $observed.LeftH = $left.Visual.GuideH
+            $observed.LeftV = $left.Visual.GuideV
+            $observed.Bitmap = $kit.Session.Render($primary.Index)
             & $kit.Cancel
         }.GetNewClosure()
 
-        Assert-SnipOverlayCancelled -Result $result
-        $h = $observed.PrimaryGuideH
-        $v = $observed.PrimaryGuideV
-        Should-Be $h.Visibility 'Visible'
-        Should-Be $v.Visibility 'Visible'
-        Should-Be $h.Top 400
-        Should-Be $h.Width $h.DipWidth
-        Should-Be $v.Left 200
-        Should-Be $v.Height $v.DipHeight
-        Should-Be $h.Fill $h.Accent
-        # Subtle, not full-strength glare.
-        Should-BeTrue ($h.Opacity -gt 0.3 -and $h.Opacity -lt 1)
-        # y=400 is inside the 125 % left monitor too, so the row carries on
-        # there at its own DIP scale; x=200 is not, so no column.
-        Should-Be $observed.LeftGuideH.Visibility 'Visible'
-        Should-Be $observed.LeftGuideH.Top 320
-        Should-Be $observed.LeftGuideV.Visibility 'Collapsed'
+        try {
+            Assert-SnipOverlayCancelled -Result $result
+            Should-Be $observed.PrimaryH ([System.Drawing.Rectangle]::new(0, 400, 1920, 1))
+            Should-Be $observed.PrimaryV ([System.Drawing.Rectangle]::new(1200, 0, 1, 1080))
+            # y=400 is inside the left monitor too, so the row carries on there
+            # (physical pixels, one each); x=1200 is not, so no column.
+            Should-Be $observed.LeftH ([System.Drawing.Rectangle]::new(0, 400, 1600, 1))
+            Should-BeTrue $observed.LeftV.IsEmpty
+            # Accent at 55 %, over the 40 % scrim: subtle, not full-strength.
+            $accent = [System.Drawing.Color]::FromArgb((Get-SnipOverlayPalette)[0])
+            $mix = { param($top, $under) [int][math]::Round($top * 140 / 255 + $under * 115 / 255) }
+            Should-BeRgb (Get-SnipTestRgb $observed.Bitmap 1700 400) `
+                @((& $mix $accent.R 120), (& $mix $accent.G 60), (& $mix $accent.B 30)) -Tol 2
+            Should-BeRgb (Get-SnipTestRgb $observed.Bitmap 1700 402) @(120, 60, 30)
+        } finally {
+            if ($null -ne $observed.Bitmap) { $observed.Bitmap.Dispose() }
+        }
     }
 
-    It 'leaves local mode unthrottled with guides and a live drag cut-out' {
+    It 'keeps guides and a live drag cut-out in a local session' {
         $fixture = New-SnipOverlayTestFixture
         $fixture.State.CursorX = 100
         $fixture.State.CursorY = 100
         $observed = @{}
         $result = Show-SmartOverlay -Services $fixture.Services -TestAction {
             param($kit)
-            $primary = @($kit.Overlays | Where-Object { $_.Layout.Id -eq 'primary-100' })[0]
+            $primary = Get-SnipOverlayTestWindow $kit 'primary-100'
             $observed.Remote = $kit.Context.RemoteSession
-            & $kit.QueuePointer $primary
-            & $kit.RenderTick
-            $before = $kit.Context.RenderCount
-            # Same pixel, back to back: local mode still renders every tick.
-            & $kit.QueuePointer $primary
-            & $kit.RenderTick
-            & $kit.QueuePointer $primary
-            & $kit.RenderTick
-            $observed.SamePixelRenders = $kit.Context.RenderCount - $before
-            & $kit.BeginDrag $primary
+            & $kit.BeginDrag
             $fixture.State.CursorX = 500
             $fixture.State.CursorY = 400
-            & $kit.QueuePointer $primary
+            & $kit.QueuePointer
             & $kit.RenderTick
-            $observed.Clip = $primary.Dimmer.Clip
-            $observed.Guide = [string]$primary.GuideH.Visibility
+            $observed.Cutout = $primary.Visual.Cutout
+            $observed.Selection = $primary.SelectionPart
+            $observed.Guide = $primary.Visual.GuideH
+            $observed.Loupe = $primary.Visual.Loupe
             & $kit.Cancel
         }.GetNewClosure()
 
         Assert-SnipOverlayCancelled -Result $result
         Should-BeFalse $observed.Remote
-        Should-Be $observed.SamePixelRenders 2
-        Should-BeTrue ($observed.Clip -is [System.Windows.Media.CombinedGeometry])
-        Should-Be $observed.Guide 'Visible'
+        Should-Be $observed.Cutout $observed.Selection
+        Should-BeFalse $observed.Guide.IsEmpty
+        Should-BeFalse $observed.Loupe.IsEmpty
     }
 
-    It 'runs lean in a remote session: no guides, throttled redraws, whole scrim' {
+    It 'runs lean in a remote session: no guides, loupe on pause, whole scrim' {
         $fixture = New-SnipOverlayTestFixture
         $fixture.Services.RemoteSession = $true
         $fixture.State.CursorX = 100
@@ -3992,87 +4148,77 @@ Describe 'Per-monitor Smart overlay set' {
         $observed = @{}
         $result = Show-SmartOverlay -Services $fixture.Services -TestAction {
             param($kit)
-            $context = $kit.Context
-            $primary = @($kit.Overlays | Where-Object { $_.Layout.Id -eq 'primary-100' })[0]
-            $observed.Remote = $context.RemoteSession
-            & $kit.QueuePointer $primary
-            & $kit.RenderTick
-            $observed.FirstRenders = $context.RenderCount
-            $observed.GuideH = [string]$primary.GuideH.Visibility
-            $observed.GuideV = [string]$primary.GuideV.Visibility
-            $observed.HoverClip = $primary.Dimmer.Clip
-            $windowReads = $fixture.State.WindowAtPointCount
+            $session = $kit.Session
+            $primary = Get-SnipOverlayTestWindow $kit 'primary-100'
+            $observed.Remote = $kit.Context.RemoteSession
+            $observed.SessionRemote = $session.Remote
+            $observed.GuideH = $primary.Visual.GuideH
+            $observed.GuideV = $primary.Visual.GuideV
+            $observed.HoverCutout = $primary.Visual.Cutout
+            $observed.FirstLoupe = $primary.Visual.Loupe
+            $frames = $session.FrameCount
 
             # Same physical pixel: the queued work is dropped, nothing redraws.
-            $context.LastRenderUtc = [datetime]::UtcNow.AddSeconds(-1)
-            & $kit.QueuePointer $primary
+            & $kit.QueuePointer
             & $kit.RenderTick
-            $observed.SameRenders = $context.RenderCount - $observed.FirstRenders
-            $observed.SameDirty = $context.PointerDirty
-            $observed.SameWindowReads = $fixture.State.WindowAtPointCount - $windowReads
+            $observed.SameFrames = $session.FrameCount - $frames
 
-            # A new pixel inside the ~33 ms window waits for a later tick...
+            # A move hides the loupe until the pointer rests...
             $fixture.State.CursorX = 101
-            $context.LastRenderUtc = [datetime]::UtcNow
-            & $kit.QueuePointer $primary
+            & $kit.QueuePointer
             & $kit.RenderTick
-            $observed.SoonRenders = $context.RenderCount - $observed.FirstRenders
-            $observed.SoonDirty = $context.PointerDirty
-            # ...and draws once the interval has passed.
-            $context.LastRenderUtc = [datetime]::UtcNow.AddMilliseconds(-50)
-            & $kit.RenderTick
-            $observed.LaterRenders = $context.RenderCount - $observed.FirstRenders
+            $observed.MovingLoupe = $primary.Visual.Loupe
+            # ...and the pause timer brings it back where the pointer stopped.
+            $timerWindow = $session.Windows[0].Hwnd
+            [void][SnipOverlayNative]::SendMessage($timerWindow, 0x0113,
+                [IntPtr][SnipOverlaySession]::LoupeTimer, [IntPtr]::Zero)
+            $observed.RestingLoupe = $primary.Visual.Loupe
+            $observed.Coords = $session.LoupeCoordinates
 
-            # A drag starting always draws, and the scrim stays whole under it.
-            & $kit.BeginDrag $primary
+            # A drag keeps the scrim whole and outlines the selection.
+            & $kit.BeginDrag
             $fixture.State.CursorX = 600
             $fixture.State.CursorY = 500
-            $context.LastRenderUtc = [datetime]::UtcNow.AddSeconds(-1)
-            & $kit.QueuePointer $primary
+            & $kit.QueuePointer
             & $kit.RenderTick
-            $observed.DragClip = $primary.Dimmer.Clip
-            $observed.DragRect = [string]$primary.DragRect.Visibility
-            $observed.Chip = $primary.SizeChipText.Text
-            $observed.ChipVisible = [string]$primary.SizeChip.Visibility
-            $observed.Loupe = [string]$primary.LoupeBorder.Visibility
-            $observed.DragGuide = [string]$primary.GuideH.Visibility
+            $observed.DragCutout = $primary.Visual.Cutout
+            $observed.DragMarquee = $primary.Visual.Marquee
+            $observed.Chip = $primary.ChipText
+            $observed.DragGuide = $primary.Visual.GuideH
             & $kit.Cancel
         }.GetNewClosure()
 
         Assert-SnipOverlayCancelled -Result $result
         Should-BeTrue $observed.Remote
-        Should-Be $observed.FirstRenders 1
-        Should-Be $observed.GuideH 'Collapsed'
-        Should-Be $observed.GuideV 'Collapsed'
+        Should-BeTrue $observed.SessionRemote
+        Should-BeTrue $observed.GuideH.IsEmpty
+        Should-BeTrue $observed.GuideV.IsEmpty
         # The hover cut-out is kept: it changes only when the window does.
-        Should-BeTrue ($observed.HoverClip -is [System.Windows.Media.CombinedGeometry])
-        Should-Be $observed.SameRenders 0
-        Should-BeFalse $observed.SameDirty
-        Should-Be $observed.SameWindowReads 0
-        Should-Be $observed.SoonRenders 0
-        Should-BeTrue $observed.SoonDirty
-        Should-Be $observed.LaterRenders 1
-        Should-Be $observed.DragClip $null
-        Should-Be $observed.DragRect 'Visible'
+        Should-BeFalse $observed.HoverCutout.IsEmpty
+        Should-BeFalse $observed.FirstLoupe.IsEmpty
+        Should-Be $observed.SameFrames 0
+        Should-BeTrue $observed.MovingLoupe.IsEmpty
+        Should-BeFalse $observed.RestingLoupe.IsEmpty
+        Should-Be $observed.Coords '101, 100'
+        Should-BeTrue $observed.DragCutout.IsEmpty
+        Should-BeFalse $observed.DragMarquee.IsEmpty
         # The anchor is where the pointer was at the press, x=101.
         Should-Be $observed.Chip "499 $([char]0x00D7) 400"
-        Should-Be $observed.ChipVisible 'Visible'
-        Should-Be $observed.Loupe 'Visible'
-        Should-Be $observed.DragGuide 'Collapsed'
+        Should-BeTrue $observed.DragGuide.IsEmpty
     }
 
     It 'commits the hovered window on a remote click without waiting for a frame' {
         $fixture = New-SnipOverlayTestFixture
         $fixture.Services.RemoteSession = $true
-        $fixture.State.CursorX = 100
-        $fixture.State.CursorY = 100
+        $fixture.State.CursorX = -700
+        $fixture.State.CursorY = 600
         $result = Show-SmartOverlay -Services $fixture.Services -TestAction {
             param($kit)
-            $primary = @($kit.Overlays | Where-Object { $_.Layout.Id -eq 'primary-100' })[0]
-            # No render tick at all before the press: BeginDrag's own flush
-            # must still find the window under the pointer.
-            $kit.Context.LastRenderUtc = [datetime]::UtcNow
-            & $kit.BeginDrag $primary
+            # The overlay opened off the window; the pointer then moves onto
+            # it and presses with no frame in between.
+            $fixture.State.CursorX = 100
+            $fixture.State.CursorY = 100
+            & $kit.BeginDrag
             & $kit.CompleteDrag
         }.GetNewClosure()
 
@@ -4095,7 +4241,7 @@ Describe 'Per-monitor Smart overlay set' {
                 $observed.Context = $kit.Context
                 # Nothing has touched the overlay for longer than the timeout,
                 # and $state.ForegroundHwnd is zero, so no overlay owns focus.
-                $kit.Context.LastInputUtc = [datetime]::UtcNow.AddSeconds(-5)
+                $kit.Session.LastInputUtc = [datetime]::UtcNow.AddSeconds(-5)
                 & $kit.RenderTick
             }.GetNewClosure()
 
@@ -4105,7 +4251,7 @@ Describe 'Per-monitor Smart overlay set' {
         Should-Be $fixture.State.Diagnostics.Count 1
         Should-BeTrue ($fixture.State.Diagnostics[0] -match 'self-cancelled')
         Should-Be $fixture.State.Snapshot.DisposeCount 1
-        Should-Be $fixture.State.RenderingRemoves.Count 1
+        Should-Be $fixture.State.UnregisterHandles.Count 2
     }
 
     It 'leaves an idle overlay alone while one of its windows holds the foreground' {
@@ -4115,8 +4261,8 @@ Describe 'Per-monitor Smart overlay set' {
             -IdleTimeout ([timespan]::FromMilliseconds(50)) -TestAction {
                 param($kit)
                 $observed.Context = $kit.Context
-                $fixture.State.ForegroundHwnd = [IntPtr]$kit.Overlays[0].Lifecycle.Handle
-                $kit.Context.LastInputUtc = [datetime]::UtcNow.AddSeconds(-5)
+                $fixture.State.ForegroundHwnd = $kit.Session.Windows[0].Hwnd
+                $kit.Session.LastInputUtc = [datetime]::UtcNow.AddSeconds(-5)
                 & $kit.RenderTick
                 Should-BeFalse $kit.Context.Closing
                 & $kit.Cancel
@@ -4136,11 +4282,8 @@ Describe 'Per-monitor Smart overlay set' {
             -IdleTimeout ([timespan]::FromMilliseconds(50)) -TestAction {
                 param($kit)
                 $observed.Context = $kit.Context
-                $primary = @($kit.Overlays | Where-Object {
-                    $_.Layout.Id -eq 'primary-100'
-                })[0]
-                & $kit.BeginDrag $primary
-                $kit.Context.LastInputUtc = [datetime]::UtcNow.AddSeconds(-5)
+                & $kit.BeginDrag
+                $kit.Session.LastInputUtc = [datetime]::UtcNow.AddSeconds(-5)
                 & $kit.RenderTick
                 Should-BeFalse $kit.Context.Closing
                 & $kit.Cancel
@@ -4151,53 +4294,72 @@ Describe 'Per-monitor Smart overlay set' {
         Should-Be $fixture.State.Diagnostics.Count 0
     }
 
-    It 'refreshes the idle clock on pointer and drag input' {
+    It 'refreshes the idle clock on pointer, key and drag input' {
         $fixture = New-SnipOverlayTestFixture
-        $observed = @{ Before=$null; After=$null }
+        $observed = @{}
         $result = Show-SmartOverlay -Services $fixture.Services -TestAction {
             param($kit)
-            $primary = @($kit.Overlays | Where-Object {
-                $_.Layout.Id -eq 'primary-100'
-            })[0]
-            $kit.Context.LastInputUtc = [datetime]::UtcNow.AddHours(-1)
-            $observed.Before = $kit.Context.LastInputUtc
-            & $kit.QueuePointer $primary
-            $observed.After = $kit.Context.LastInputUtc
+            $session = $kit.Session
+            $stale = [datetime]::UtcNow.AddHours(-1)
+            $session.LastInputUtc = $stale
+            & $kit.QueuePointer
+            $observed.Queue = $session.LastInputUtc -gt $stale
+            $session.LastInputUtc = $stale
+            [void][SnipOverlayNative]::SendMessage($session.Windows[0].Hwnd, 0x0200, [IntPtr]::Zero, [IntPtr]::Zero)
+            $observed.Move = $session.LastInputUtc -gt $stale
+            $session.LastInputUtc = $stale
+            [void][SnipOverlayNative]::SendMessage($session.Windows[0].Hwnd, 0x0100, [IntPtr]0x10, [IntPtr]::Zero)
+            $observed.Key = $session.LastInputUtc -gt $stale
+            $session.LastInputUtc = $stale
+            & $kit.BeginDrag
+            $observed.Drag = $session.LastInputUtc -gt $stale
             & $kit.Cancel
         }.GetNewClosure()
 
         Assert-SnipOverlayCancelled -Result $result
-        Should-BeTrue ($observed.After -gt $observed.Before)
+        Should-BeTrue $observed.Queue
+        Should-BeTrue $observed.Move
+        Should-BeTrue $observed.Key
+        Should-BeTrue $observed.Drag
     }
 
-    It 'uses system overlay fills and no shadow in High Contrast' {
+    It 'uses system overlay fills in High Contrast' {
         $fixture = New-SnipOverlayTestFixture
         $fixture.Services.HighContrast = $true
-        $observed = @{ Overlay=$null }
-        Show-SmartOverlay -Services $fixture.Services -TestAction {
+        $fixture.State.Snapshot = New-SnipOverlayTestSnapshot
+        $fixture.State.CursorX = 300
+        $fixture.State.CursorY = 300
+        $observed = @{}
+        $result = Show-SmartOverlay -Services $fixture.Services -TestAction {
             param($kit)
-            $observed.Overlay = $kit.Overlays[0]
+            $primary = Get-SnipOverlayTestWindow $kit 'primary-100'
+            & $kit.BeginDrag
+            $fixture.State.CursorX = 900
+            $fixture.State.CursorY = 800
+            & $kit.QueuePointer
+            & $kit.RenderTick
+            $observed.Bitmap = $kit.Session.Render($primary.Index)
             & $kit.Cancel
-        }.GetNewClosure() | Out-Null
+        }.GetNewClosure()
 
-        Should-BeTrue ([object]::ReferenceEquals(
-            $observed.Overlay.Dimmer.Fill,
-            [System.Windows.SystemColors]::WindowBrush))
-        Should-BeTrue ([object]::ReferenceEquals(
-            $observed.Overlay.DragRect.Fill,
-            [System.Windows.SystemColors]::HighlightBrush))
-        Should-Be $observed.Overlay.HintBorder.Effect $null
-        Should-Be $observed.Overlay.LoupeBorder.Effect $null
+        try {
+            Assert-SnipOverlayCancelled -Result $result
+            $window = [System.Drawing.SystemColors]::Window
+            $highlight = [System.Drawing.SystemColors]::Highlight
+            Should-BeRgb (Get-SnipTestRgb $observed.Bitmap 1500 200) @($window.R, $window.G, $window.B)
+            Should-BeRgb (Get-SnipTestRgb $observed.Bitmap 500 500) @($highlight.R, $highlight.G, $highlight.B)
+        } finally {
+            if ($null -ne $observed.Bitmap) { $observed.Bitmap.Dispose() }
+        }
     }
 
-    It 'detaches rendering closes windows and disposes the snapshot for every surface result' {
+    It 'closes windows, unregisters them and frees the snapshot for every surface result' {
         foreach ($surfaceResult in 'Completed','UserCancelled','Preempted','Failed','Shutdown') {
             $fixture = New-SnipOverlayTestFixture
-            $observed = @{ Context=$null; Overlays=$null }
+            $observed = @{ Session=$null }
             $result = Show-SmartOverlay -Services $fixture.Services -TestAction {
                 param($kit)
-                $observed.Context = $kit.Context
-                $observed.Overlays = @($kit.Overlays)
+                $observed.Session = $kit.Session
                 if ($surfaceResult -eq 'Completed') {
                     $kit.Context.Selection = [pscustomobject][ordered]@{
                         X=-20; Y=10; Width=40; Height=30
@@ -4207,77 +4369,72 @@ Describe 'Per-monitor Smart overlay set' {
             }.GetNewClosure()
 
             Should-Be $result.Result $surfaceResult
-            Should-Be $fixture.State.RenderingAdds.Count 1
-            Should-Be $fixture.State.RenderingRemoves.Count 1
             Should-Be $fixture.State.RegisterHandles.Count 2
             Should-Be $fixture.State.UnregisterHandles.Count 2
             Should-Be $fixture.State.Snapshot.DisposeCount 1
-            Should-BeFalse $observed.Context.RenderingAttached
-            foreach ($overlay in $observed.Overlays) {
-                Should-BeFalse $overlay.Window.IsVisible
-                Should-BeFalse $overlay.EventsAttached
-                Should-BeFalse $overlay.Lifecycle.Connected
+            Should-BeTrue $observed.Session.Closing
+            foreach ($window in $observed.Session.Windows) {
+                Should-BeTrue $window.Closed
+                Should-BeFalse ([SnipOverlayNative]::IsWindowVisible($window.Hwnd))
             }
         }
     }
 
-    It 'closes and detaches a readiness-declined overlay set before any HWND is shown' {
+    It 'closes a readiness-declined overlay set before any HWND exists' {
         $fixture = New-SnipOverlayTestFixture
-        $observed = @{ Context=$null; Overlays=$null }
+        $observed = @{ Session=$null }
         $result = Show-SmartOverlay -Services $fixture.Services -OnSurfaceReady {
             param($surface)
-            $observed.Context = $surface.Context
-            $observed.Overlays = @($surface.Context.Overlays)
+            $observed.Session = $surface.Session
             & $surface.Close 'Preempted'
             $false
         }.GetNewClosure()
 
         Should-Be $result.Result 'Preempted'
-        Should-Be $fixture.State.RenderingAdds.Count 0
-        Should-Be $fixture.State.RenderingRemoves.Count 0
         Should-Be $fixture.State.RegisterHandles.Count 0
         Should-Be $fixture.State.UnregisterHandles.Count 0
+        Should-Be $fixture.State.PositionCalls 0
         Should-Be $fixture.State.Snapshot.DisposeCount 1
-        foreach ($overlay in $observed.Overlays) {
-            Should-BeTrue $overlay.Closed
-            Should-BeFalse $overlay.EventsAttached
-            Should-BeFalse $overlay.Lifecycle.Connected
+        foreach ($window in $observed.Session.Windows) {
+            Should-BeFalse $window.Created
         }
     }
 
-    It 'detaches a partially attached render delegate when subscription reports failure' {
+    It 'fails and cleans the complete overlay set when registering an HWND fails' {
         $fixture = New-SnipOverlayTestFixture
-        $fixture.Services.AddRenderingHandler = {
-            param($handler)
-            [void]$fixture.State.RenderingAdds.Add($handler)
-            throw 'render subscription failed after attach'
+        $fixture.Services.RegisterWindow = {
+            param($hwnd)
+            [void]$fixture.State.RegisterHandles.Add([Int64]$hwnd)
+            throw 'registry rejected the overlay'
         }.GetNewClosure()
-        $result = Show-SmartOverlay -Services $fixture.Services -TestAction {
-            throw 'test action must not run'
-        }
+        $observed = @{ Session=$null }
+        $result = Show-SmartOverlay -Services $fixture.Services `
+            -OnSurfaceReady { param($surface) $observed.Session = $surface.Session; $true }.GetNewClosure() `
+            -TestAction { throw 'test action must not run' }
 
         Should-Be $result.Result 'Failed'
-        Should-Be $fixture.State.RenderingAdds.Count 1
-        Should-Be $fixture.State.RenderingRemoves.Count 1
+        Should-BeTrue ($result.ErrorRecord.Exception.Message -match 'registry rejected')
+        Should-Be $fixture.State.RegisterHandles.Count 1
+        Should-Be $fixture.State.UnregisterHandles.Count 1
         Should-Be $fixture.State.Snapshot.DisposeCount 1
+        foreach ($window in $observed.Session.Windows) { Should-BeTrue $window.Closed }
     }
 
     It 'fails and cleans the complete overlay set when physical HWND positioning fails' {
         foreach ($failureMode in 'False','Throw') {
             $fixture = New-SnipOverlayTestFixture
             $fixture.State.TestActionRuns = 0
-            $observed = @{ Context=$null; Overlays=$null }
+            $observed = @{ Session=$null }
             $fixture.Services.PositionWindow = {
                 param($hwnd,$layout)
                 $fixture.State.PositionCalls++
-                if ($failureMode -eq 'Throw') { throw 'native position exploded' }
+                if ($failureMode -eq 'Throw') { throw "SetWindowPos failed for monitor '$($layout.Id)'." }
                 $false
             }.GetNewClosure()
             $result = Show-SmartOverlay -Services $fixture.Services `
                 -OnSurfaceReady {
                     param($surface)
-                    $observed.Context = $surface.Context
-                    $observed.Overlays = @($surface.Context.Overlays)
+                    $observed.Session = $surface.Session
                     $true
                 }.GetNewClosure() `
                 -TestAction {
@@ -4291,18 +4448,28 @@ Describe 'Per-monitor Smart overlay set' {
             Should-Be $fixture.State.TestActionRuns 0
             Should-BeTrue ($result.ErrorRecord.Exception.Message -match
                 'SetWindowPos.*left-125')
-            Should-Be $fixture.State.RenderingAdds.Count 1
-            Should-Be $fixture.State.RenderingRemoves.Count 1
             Should-Be $fixture.State.Snapshot.DisposeCount 1
             Should-BeGreaterThan $fixture.State.RegisterHandles.Count 0
             Should-Be $fixture.State.UnregisterHandles.Count `
                 $fixture.State.RegisterHandles.Count
-            foreach ($overlay in $observed.Overlays) {
-                Should-BeTrue $overlay.Closed
-                Should-BeFalse $overlay.EventsAttached
-                Should-BeFalse $overlay.Lifecycle.Connected
-            }
+            foreach ($window in $observed.Session.Windows) { Should-BeTrue $window.Closed }
         }
+    }
+
+    It 'fails the capture with the fault when a native overlay callback throws' {
+        $fixture = New-SnipOverlayTestFixture
+        $result = Show-SmartOverlay -Services $fixture.Services -TestAction {
+            param($kit)
+            $kit.Session.PointerSource = [Func[System.Drawing.Point]]{ throw 'pointer probe exploded' }
+            # The window procedure catches it and fails the whole set.
+            [void][SnipOverlayNative]::SendMessage($kit.Session.Windows[0].Hwnd, 0x0201, [IntPtr]::Zero, [IntPtr]::Zero)
+        }.GetNewClosure()
+
+        Should-Be $result.Result 'Failed'
+        Should-BeTrue ($null -ne $result.ErrorRecord)
+        Should-BeTrue ($result.ErrorRecord.Exception.ToString() -match 'pointer probe exploded')
+        Should-Be $fixture.State.UnregisterHandles.Count 2
+        Should-Be $fixture.State.Snapshot.DisposeCount 1
     }
 
     It 'lets the runtime coordinator create the Smart crop from returned geometry' {
