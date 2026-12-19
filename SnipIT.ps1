@@ -1420,6 +1420,12 @@ public sealed class SnipOverlaySession : IDisposable
         bright = dark = chipDib = loupeDib = black1 = accent1 = null;
         foreach (var b in new[] { accentBrush, windowBrush, highlightBrush }) if (b != IntPtr.Zero) SnipOverlayNative.DeleteObject(b);
         accentBrush = windowBrush = highlightBrush = IntPtr.Zero;
+        foreach (var f in fonts.Values) f.Dispose();
+        fonts.Clear();
+        foreach (var b in brushes.Values) b.Dispose();
+        brushes.Clear();
+        if (measure != null) { measure.Dispose(); measureBitmap.Dispose(); measure = null; }
+        typographic.Dispose();
     }
 
     // ---- input ----------------------------------------------------------------
@@ -1813,6 +1819,7 @@ public sealed class SnipOverlaySession : IDisposable
     readonly Dictionary<int, SolidBrush> brushes = new Dictionary<int, SolidBrush>();
     readonly StringFormat typographic = MakeFormat();
     Graphics measure;
+    Bitmap measureBitmap;
 
     static StringFormat MakeFormat()
     {
@@ -1842,7 +1849,7 @@ public sealed class SnipOverlaySession : IDisposable
 
     float TextWidth(string text, Font font)
     {
-        if (measure == null) measure = Graphics.FromImage(new Bitmap(1, 1));
+        if (measure == null) { measureBitmap = new Bitmap(1, 1); measure = Graphics.FromImage(measureBitmap); }
         measure.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
         return measure.MeasureString(text, font, PointF.Empty, typographic).Width;
     }
