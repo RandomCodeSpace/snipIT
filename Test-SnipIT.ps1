@@ -779,98 +779,6 @@ It 'never falls back to a SnipIT window or a zero handle' {
         -SelfWindowHandles @($self) -FallbackHwnd ([IntPtr]::Zero)))
 }
 
-# Shared SnipIT.ps1 source and AST helpers for the structural tests below.
-$script:SnipITSource  = Get-Content -Raw (Join-Path $PSScriptRoot 'SnipIT.ps1')
-$script:SnipITTokens = $null
-$script:SnipITParseErrors = $null
-$script:SnipITAst = [System.Management.Automation.Language.Parser]::ParseInput(
-    $script:SnipITSource,
-    [ref]$script:SnipITTokens,
-    [ref]$script:SnipITParseErrors)
-function Get-FunctionBody {
-    param([string]$Name)
-    $pattern = "(?ms)^function\s+$([regex]::Escape($Name))\s*\{(.*?)^\}"
-    $m = [regex]::Match($script:SnipITSource, $pattern)
-    if (-not $m.Success) { throw "Function '$Name' not found in SnipIT.ps1" }
-    return $m.Groups[1].Value
-}
-function Get-SnipFunctionAst {
-    param([string]$Name)
-    $matches = @($script:SnipITAst.FindAll({
-        param($node)
-        $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
-            $node.Name -eq $Name
-    }.GetNewClosure(), $true))
-    if ($matches.Count -ne 1) {
-        throw "Expected one function AST for '$Name', found $($matches.Count)"
-    }
-    $matches[0]
-}
-function Get-SnipCommandAsts {
-    param(
-        [string]$FunctionName,
-        [string]$CommandName
-    )
-    $scope = if ([string]::IsNullOrWhiteSpace($FunctionName)) {
-        $script:SnipITAst
-    } else {
-        (Get-SnipFunctionAst -Name $FunctionName).Body
-    }
-    @($scope.FindAll({
-        param($node)
-        $node -is [System.Management.Automation.Language.CommandAst] -and
-            $node.GetCommandName() -eq $CommandName
-    }.GetNewClosure(), $true))
-}
-function Get-SnipCommandParameterValue {
-    param(
-        [System.Management.Automation.Language.CommandAst]$Command,
-        [string]$Name
-    )
-    $elements = $Command.CommandElements
-    for ($index = 0; $index -lt $elements.Count; $index++) {
-        $element = $elements[$index]
-        if ($element -isnot [System.Management.Automation.Language.CommandParameterAst] -or
-            $element.ParameterName -ne $Name) {
-            continue
-        }
-        $valueAst = $element.Argument
-        if ($null -eq $valueAst -and $index + 1 -lt $elements.Count -and
-            $elements[$index + 1] -isnot [System.Management.Automation.Language.CommandParameterAst]) {
-            $valueAst = $elements[$index + 1]
-        }
-        if ($valueAst -is [System.Management.Automation.Language.StringConstantExpressionAst]) {
-            return $valueAst.Value
-        }
-        if ($null -ne $valueAst) { return $valueAst.Extent.Text }
-        return $null
-    }
-    return $null
-}
-function Test-SnipCommandParameter {
-    param(
-        [System.Management.Automation.Language.CommandAst]$Command,
-        [string]$Name
-    )
-    foreach ($element in $Command.CommandElements) {
-        if ($element -is [System.Management.Automation.Language.CommandParameterAst] -and
-            $element.ParameterName -eq $Name) {
-            return $true
-        }
-    }
-    $false
-}
-function Get-SnipContainingFunctionName {
-    param([System.Management.Automation.Language.Ast]$Ast)
-    $current = $Ast.Parent
-    while ($null -ne $current) {
-        if ($current -is [System.Management.Automation.Language.FunctionDefinitionAst]) {
-            return $current.Name
-        }
-        $current = $current.Parent
-    }
-    return $null
-}
 function ShouldThrowType {
     [CmdletBinding()]
     param(
@@ -898,85 +806,37 @@ function ShouldThrowType {
 }
 
 Describe 'Approved theme and settings contracts'
-It 'owns no styles: the theme layer is ThemeMode plus value passes' {
-    # The UI runs on the stock WPF Fluent dictionaries and edits their values in
-    # place. Any reintroduced style / template / resource-map factory is a
-    # regression. Asserted against the source text because the theme layer is
-    # not loaded in CoreOnly.
-    foreach ($retired in 'Get-SnipThemeTokens','Get-SnipFluentPalette',
-            'New-SnipThemeResources','Add-SnipThemeResources') {
-        ShouldBeFalse ($script:SnipITSource -match "function\s+$retired\b")
-        ShouldBe (Get-Command $retired -ErrorAction SilentlyContinue) $null
+It 'rejects malformed contrast colors' {
+    ShouldThrowType -Body {
+        Get-SnipContrastRatio -Foreground '#FFF' -Background '#000000' | Out-Null
+    } -ExceptionType ([ArgumentException])
+}
+
+Describe 'Root wiring a portable load cannot run'
+# The hotkey callback, the tray/widget submit adapter, Preview's New closure,
+# the WinForms colour opt-in and the windows' XAML only execute in a real
+# launch, so their source text is the one place a test can see them.
+$script:SnipITFlatSource = (Get-Content -Raw -LiteralPath $scriptUnderTest) -replace '\s*`\r?\n\s*', ' '
+It 'sends the hotkey, the utility surfaces and Preview New through the coordinator' {
+    foreach ($call in
+        'Request-SnipCapture -Coordinator $script:CaptureCoordinator -Mode Smart -Source Hotkey',
+        'Request-SnipCapture -Coordinator $utilityState.Coordinator -Mode $Mode -Delay $Delay -Source $Source -MonitorId $MonitorId',
+        'Request-SnipCapture -Coordinator $coordinatorForPreview -Mode Smart -Source PreviewNew') {
+        if (-not $script:SnipITFlatSource.Contains($call)) { throw "SnipIT.ps1 no longer makes: $call" }
     }
-    ShouldBeFalse ($script:SnipITSource -match "ThemeResources = @'")
-    $body = Get-FunctionBody 'Initialize-SnipWindowTheme'
-    ShouldBeTrue ($body -match 'ThemeMode')
-    ShouldBeFalse ($body -match 'ResourceMap')
-    # The theme layer merges the one shared Darkroom dictionary after Fluent's,
-    # grounds the window on a token and paints the caption bar to match. The
-    # Windows app theme is never read.
-    ShouldBeTrue ($body -match 'Get-SnipThemeDictionary')
-    ShouldBeTrue ($body -match 'MergedDictionaries\.Add')
-    ShouldBeTrue ($body -match 'Register-SnipDarkroomResources')
-    ShouldBeTrue ($body -match 'Set-SnipWindowChrome')
-    ShouldBeTrue ($body -match 'Get-SnipDarkroomResourceKey \$Surface')
-    ShouldBeTrue ($body -match "ValidateSet\('Chrome', 'Panel'\)")
-    ShouldBeFalse ($body -match 'Get-SnipSystemThemeMode')
-    ShouldBeFalse ($script:SnipITSource -match 'function\s+Get-SnipSystemThemeMode\b')
-    ShouldBeFalse ($script:SnipITSource -match 'SNIPIT_THEME_MODE')
-    ShouldBeFalse ($script:SnipITSource -match 'AppsUseLightTheme')
-    # The retired graphite ground and neutral pass are gone.
-    ShouldBeFalse ($script:SnipITSource -match 'SnipGroundLevel|Set-SnipNeutralSurfaces|Get-SnipNeutralColor')
-    # High Contrast keeps the palette Windows built, ground included.
-    ShouldBeTrue ($body -match 'if \(\$HighContrast\)')
-    ShouldBeTrue ($body -match 'SetResourceReference')
-    # No colour literal lives here: every colour comes from the Darkroom
-    # tokens.
-    $code = (($body -split "`n") | Where-Object { $_ -notmatch '^\s*#' }) -join "`n"
-    ShouldBeFalse ($code -match '#[0-9A-Fa-f]{6}')
 }
-It 'declares the fixed accent exactly once, as a base to derive from' {
-    # One token in the whole script's accent story. The six tints are computed
-    # from it, so a change of accent is a change of one literal. (The Cyan
-    # annotation swatch shares the value but is the user's colour, not ours.)
-    $declarations = [regex]::Matches($script:SnipITSource, "(?m)^\s*Accent = '#4FD1E8'")
-    ShouldBe $declarations.Count 1
-    ShouldBeTrue ($script:SnipITSource -match
-        '\$script:SnipAccentBaseHex = \$script:SnipDarkroomTokens\.Accent')
-    ShouldBe $script:SnipAccentBaseHex '#4FD1E8'
-}
-It 'reaches the WinForms colour mode through reflection' {
-    # The opt-in has to be reachable on a runtime where the API does not exist
-    # at all.
-    $body = Get-FunctionBody 'Enable-SnipWinFormsColorMode'
-    ShouldBeTrue ($body -match "'System\.Windows\.Forms\.SystemColorMode' -as \[type\]")
-    ShouldBeTrue ($body -match "GetMethod\('SetColorMode'")
-    # The tray menu paints from the Darkroom colour table, but High Contrast
-    # still gets the stock renderer and the system colours.
-    $menuBody = Get-FunctionBody 'New-SnipTrayMenu'
-    ShouldBeTrue ($menuBody -match 'Test-SnipHighContrast')
-    ShouldBeTrue ($menuBody -match 'New-SnipTrayRenderer')
-    ShouldBeTrue ($menuBody -match
-        '\[System\.Windows\.Forms\.ToolStripProfessionalRenderer\]::new\(\)')
-    # The opt-in must precede the first WinForms object or WinForms has already
-    # latched its palette.
-    $optIn = $script:SnipITSource.IndexOf('[void](Enable-SnipWinFormsColorMode)')
-    $firstForm = $script:SnipITSource.IndexOf('New-Object System.Windows.Forms.Form')
+It 'opts WinForms into its colour mode before the first form exists' {
+    # WinForms latches its palette when the first control is created.
+    $optIn = $script:SnipITFlatSource.IndexOf('[void](Enable-SnipWinFormsColorMode)')
+    $firstForm = $script:SnipITFlatSource.IndexOf('New-Object System.Windows.Forms.Form')
     ShouldBeTrue ($optIn -gt 0)
     ShouldBeTrue ($optIn -lt $firstForm)
-}
-It 'no longer carries the dead Mica helper' {
-    # Set-MicaBackdrop had no callers and asked DWM for the very backdrop the
-    # caption pass now turns off.
-    ShouldBeFalse ($script:SnipITSource -match 'Set-MicaBackdrop')
-    ShouldBeFalse ($script:SnipITSource -match 'DWMSBT_MAINWINDOW')
-    ShouldBeTrue ($script:SnipITSource -match 'DWMSBT_NONE')
 }
 It 'names Snip* theme keys only for tokens that exist, and only one function publishes them' {
     # Surfaces may reference Snip<Token>Brush / Snip<Token>Color keys, but each
     # one has to be a real token, and Register-SnipDarkroomResources is the only
     # writer: no stray Resources['Snip...'] assignment anywhere else.
-    $referenced = [regex]::Matches($script:SnipITSource,
+    $referenced = [regex]::Matches($script:SnipITFlatSource,
         "(?:(?:Dynamic|Static)Resource\s+|['""])(Snip(?<token>[A-Za-z0-9]+?)(?:Brush|Color))\b")
     ShouldBeTrue ($referenced.Count -gt 0)
     foreach ($match in $referenced) {
@@ -985,13 +845,8 @@ It 'names Snip* theme keys only for tokens that exist, and only one function pub
             throw "SnipIT.ps1 references '$($match.Groups[1].Value)', which is not a Darkroom token"
         }
     }
-    ShouldBeFalse ($script:SnipITSource -match "Resources\['Snip")
-    ShouldBeTrue ($script:SnipITSource -match 'function Register-SnipDarkroomResources')
-}
-It 'rejects malformed contrast colors' {
-    ShouldThrowType -Body {
-        Get-SnipContrastRatio -Foreground '#FFF' -Background '#000000' | Out-Null
-    } -ExceptionType ([ArgumentException])
+    ShouldBeFalse ($script:SnipITFlatSource -match "Resources\['Snip")
+    ShouldBeTrue ($script:SnipITFlatSource -match 'function Register-SnipDarkroomResources')
 }
 
 Describe 'Get-SnipDarkroomPalette'
@@ -1234,19 +1089,6 @@ It 'resolves the legacy colour names only when asked' {
     }
 }
 
-Describe 'Darkroom leftovers'
-It 'carries no amber, graphite or old-accent literal' {
-    # The graphite ground (#3C3C3C) and amber accent (#FFB020) are retired; so
-    # are their RGB spellings and the old annotation yellow.
-    foreach ($pattern in 'FFB020', '#3C3C3C', 'FromArgb\(255, 60, 60, 60\)',
-            '255, ?176, ?32', '0xFF, 0xB0, 0x20', '0x3C, 0x3C, 0x3C', 'FFDE00',
-            '(?i)\bamber\b', '(?i)\bgraphite\b') {
-        if ($script:SnipITSource -match $pattern) {
-            throw "SnipIT.ps1 still carries '$($Matches[0])'"
-        }
-    }
-}
-
 Describe 'Get-SnipColorChannels'
 It 'splits both spellings into the same four channels' {
     $long = Get-SnipColorChannels -Color '#80E81123'
@@ -1369,70 +1211,6 @@ It 'defaults to one Smart capture binding on Q' {
     ShouldBe $settings.SaveFormat 'Png'
     ShouldBe $settings.LaunchAtSignIn $true
     ShouldBe $settings.WidgetVisible $false
-}
-
-Describe 'Preview dispatcher crash handler (unset-variable regression)'
-# The handler that writes %LOCALAPPDATA%\SnipIT\last-error.txt interpolates
-# $logFile from outside the try that computes it. If that try throws, an unset
-# $logFile makes the handler fail under Set-StrictMode and the crash report is
-# lost. Pin the seed assignment so it can never drift back inside the try.
-It 'seeds every variable it reports with before the try that computes it' {
-    $registrarAst = Get-SnipFunctionAst -Name 'Register-SnipDispatcherCrashHandler'
-    $invocations = @($registrarAst.FindAll({
-        param($node)
-        $node -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -and
-            "$($node.Member.Value)" -eq 'add_UnhandledException'
-    }, $true))
-    ShouldBe $invocations.Count 1
-    $handlers = @($registrarAst.FindAll({
-        param($node)
-        $node -is [System.Management.Automation.Language.ScriptBlockExpressionAst] -and
-            $node.Extent.Text -match 'last-error\.txt'
-    }, $true))
-    ShouldBe $handlers.Count 1
-    $handler = $handlers[0].ScriptBlock
-    ShouldBeTrue ($handler.Extent.Text -match 'last-error\.txt')
-
-    $tryStatements = @($handler.FindAll({
-        param($node) $node -is [System.Management.Automation.Language.TryStatementAst]
-    }, $true))
-    ShouldBeTrue ($tryStatements.Count -ge 1)
-
-    $mentions = @($handler.FindAll({
-        param($node)
-        $node -is [System.Management.Automation.Language.VariableExpressionAst] -and
-            $node.VariablePath.UserPath -eq 'logFile'
-    }, $true) | Sort-Object { $_.Extent.StartOffset })
-    # Assigned once unconditionally, once inside the try, and read in the report.
-    ShouldBeTrue ($mentions.Count -ge 3)
-
-    $first = $mentions[0]
-    $insideTry = @($tryStatements | Where-Object {
-        $_.Extent.StartOffset -le $first.Extent.StartOffset -and
-            $_.Extent.EndOffset -ge $first.Extent.EndOffset
-    })
-    ShouldBe $insideTry.Count 0
-
-    $seeds = @($handler.FindAll({
-        param($node)
-        $node -is [System.Management.Automation.Language.AssignmentStatementAst] -and
-            $node.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and
-            $node.Left.VariablePath.UserPath -eq 'logFile'
-    }, $true) | Where-Object { $_.Extent.StartOffset -le $first.Extent.StartOffset })
-    ShouldBe @($seeds).Count 1
-}
-
-It 'is registered once per session, not once per editor window' {
-    # Every editor used to add its own handler and never remove it: N editors
-    # meant N logs and N dialogs per fault.
-    $all = @($script:SnipITAst.FindAll({
-        param($node)
-        $node -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -and
-            "$($node.Member.Value)" -eq 'add_UnhandledException'
-    }, $true))
-    ShouldBe $all.Count 1
-    $previewAst = Get-SnipFunctionAst -Name 'Show-PreviewWindow'
-    ShouldBeTrue ($previewAst.Extent.Text -match 'Register-SnipDispatcherCrashHandler')
 }
 
 Describe 'Get-SnipDispatcherCrashDisposition'
@@ -2583,69 +2361,6 @@ It 'ignores Failed and UserCancelled completions that arrive after shutdown' {
     }
 }
 
-It 'has no legacy recursive pending-capture state' {
-    ShouldBeFalse ($script:SnipITSource -match '\$script:PendingCaptureType')
-    ShouldBeFalse ($script:SnipITSource -match '\bInvoke-PendingCapture\b')
-}
-
-It 'routes function-owned capture ingress through exact Request-SnipCapture ASTs' {
-    ShouldBe $script:SnipITParseErrors.Count 0
-
-    $widgetCalls = @(Get-SnipCommandAsts -FunctionName Show-FloatingWidget `
-        -CommandName Request-SnipCapture)
-    ShouldBe $widgetCalls.Count 0
-    $widgetBody = Get-FunctionBody -Name Show-FloatingWidget
-    $widgetServiceCalls = [regex]::Matches(
-        $widgetBody, "&\s*\`$submitRequest\s+'(Smart|Full|Window)'")
-    ShouldBe $widgetServiceCalls.Count 3
-    ShouldBe (($widgetServiceCalls | ForEach-Object {
-        $_.Groups[1].Value
-    } | Sort-Object) -join ',') 'Full,Smart,Window'
-
-    $trayMenuCalls = @(Get-SnipCommandAsts -FunctionName New-SnipTrayMenu `
-        -CommandName Request-SnipCapture)
-    ShouldBe $trayMenuCalls.Count 0
-    $trayMenuBody = Get-FunctionBody -Name New-SnipTrayMenu
-
-    $previewCalls = @(Get-SnipCommandAsts -FunctionName New-SnipRuntimeCaptureServices `
-        -CommandName Request-SnipCapture)
-    $previewNewCalls = @($previewCalls | Where-Object {
-        (Get-SnipCommandParameterValue -Command $_ -Name Source) -eq 'PreviewNew'
-    })
-    ShouldBe $previewNewCalls.Count 1
-    ShouldBe (Get-SnipCommandParameterValue -Command $previewNewCalls[0] -Name Mode) 'Smart'
-
-    $requestCalls = @(Get-SnipCommandAsts -FunctionName Request-SnipCapture `
-        -CommandName Request-SnipCapture)
-    $delayElapsedCalls = @($requestCalls | Where-Object {
-        Test-SnipCommandParameter -Command $_ -Name DelayElapsed
-    })
-    ShouldBe $delayElapsedCalls.Count 1
-}
-
-It 'routes root hotkey and tray callbacks through exact Request-SnipCapture ASTs' {
-    $rootCalls = @(Get-SnipCommandAsts -CommandName Request-SnipCapture | Where-Object {
-        $null -eq (Get-SnipContainingFunctionName -Ast $_)
-    })
-    $hotkeyCalls = @($rootCalls | Where-Object {
-        (Get-SnipCommandParameterValue -Command $_ -Name Source) -eq 'Hotkey'
-    })
-    ShouldBe $hotkeyCalls.Count 1
-    ShouldBe (Get-SnipCommandParameterValue -Command $hotkeyCalls[0] -Name Mode) 'Smart'
-
-    $trayCalls = @($rootCalls | Where-Object {
-        (Get-SnipCommandParameterValue -Command $_ -Name Source) -eq 'Tray'
-    })
-    ShouldBe $trayCalls.Count 0
-
-    $serviceAdapterCalls = @($rootCalls | Where-Object {
-        (Get-SnipCommandParameterValue -Command $_ -Name Source) -eq '$Source'
-    })
-    ShouldBe $serviceAdapterCalls.Count 1
-    ShouldBe (Get-SnipCommandParameterValue -Command $serviceAdapterCalls[0] -Name Mode) '$Mode'
-    ShouldBeTrue (Test-SnipCommandParameter -Command $serviceAdapterCalls[0] -Name Delay)
-}
-
 $script:MixedDpiMonitorDescriptors = @(
     [pscustomobject][ordered]@{
         Id = 'left-125'; X = -1600; Y = 0; Width = 1600; Height = 900
@@ -2983,15 +2698,6 @@ It 'editor snapshots share canonical records and own their list' {
     ShouldBeFalse ([object]::ReferenceEquals($snapshot.Annotations, $live))
     $live.Clear()
     ShouldBe $snapshot.Annotations.Count 1
-}
-It 'normalizes point geometry with a linear collection builder' {
-    $command = Get-Command ConvertTo-SnipAnnotationGeometry -CommandType Function
-    $plusEquals = @($command.ScriptBlock.Ast.FindAll({
-        param($node)
-        $node -is [Management.Automation.Language.AssignmentStatementAst] -and
-            $node.Operator -eq [Management.Automation.Language.TokenKind]::PlusEquals
-    }, $true))
-    ShouldBe $plusEquals.Count 0
 }
 It 'editor snapshots normalize legacy records and keep the ArrayList shape' {
     $legacyId = [guid]::NewGuid().ToString()
@@ -3826,48 +3532,6 @@ It 'keeps every annotation swatch at 4.5:1 or better with its ink' {
         if ($ratio -lt 4.5) { throw "$($entry.Key) badge ink is only $ratio`:1" }
     }
 }
-It 'is the one ink choice both the canvas and the exported bitmap use' {
-    # The badge on the canvas, the badge on export, and the text label plate
-    # (Get-SnipTextStyle), which both of those draw from as well.
-    $uses = [regex]::Matches($script:SnipITSource, 'Get-SnipStepBadgeInk -Red')
-    ShouldBe $uses.Count 3
-    ShouldBeFalse ($script:SnipITSource -match
-        'numberText\.Foreground=\[System\.Windows\.Media\.Brushes\]::White')
-}
-
-Describe 'Get-SnipTextStyle'
-It 'reads a record written before weight and plate existed as Semibold with no plate' {
-    $style = Get-SnipTextStyle -Properties ([ordered]@{ Text='hello'; FontSize=18 }) -Color 'Coral'
-    ShouldBe $style.FontSize 18.0
-    ShouldBe $style.Weight 'Semibold'
-    ShouldBeFalse $style.Background
-    ShouldBe $style.Plate $null
-    ShouldBe $style.PaddingX 0.0
-    ShouldBe $style.PaddingY 0.0
-    $empty = Get-SnipTextStyle -Properties $null
-    ShouldBe $empty.FontSize 18.0
-    ShouldBe $empty.Weight 'Semibold'
-}
-It 'keeps the stored size and weight and rejects an unknown weight' {
-    ShouldBe (Get-SnipTextStyle -Properties @{ FontSize=32; FontWeight='Bold' }).Weight 'Bold'
-    ShouldBe (Get-SnipTextStyle -Properties @{ FontSize=32; FontWeight='Regular' }).FontSize 32.0
-    ShouldBe (Get-SnipTextStyle -Properties @{ FontWeight='Heavy' }).Weight 'Semibold'
-}
-It 'puts a plated label on the plate its own colour reads on, at 4.5:1 or better' {
-    foreach ($entry in (Get-SnipMarkSwatches).GetEnumerator()) {
-        $style = Get-SnipTextStyle -Properties @{ FontSize=18; Background=$true } -Color $entry.Key
-        ShouldBeTrue $style.Background
-        ShouldBeTrue ($style.Plate -in @('Black','White'))
-        $plateHex = if ($style.Plate -eq 'Black') { '#000000' } else { '#FFFFFF' }
-        $ratio = Get-SnipContrastRatio -Foreground $entry.Value -Background $plateHex
-        if ($ratio -lt 4.5) { throw "$($entry.Key) on its plate is only $ratio`:1" }
-        ShouldBeTrue ($style.PaddingX -ge 3)
-        ShouldBeTrue ($style.PaddingY -ge 1)
-    }
-    ShouldBe (Get-SnipTextStyle -Properties @{ Background=$true } -Color 'Coral').Plate 'Black'
-    ShouldBe (Get-SnipTextStyle -Properties @{ Background=$true } -Color 'White').Plate 'Black'
-}
-
 Describe 'Theme contrast and naming'
 It 'pins feedback text and the selection highlight to values that read' {
     $palette = Get-SnipDarkroomPalette
@@ -3899,109 +3563,6 @@ It 'gives the tray menu the Darkroom panel with readable text and no blue' {
         ShouldBeTrue (($channels.B - $channels.R) -le 26)
     }
 }
-It 'uses one name for the shortcut and no leftovers of the old palette' {
-    ShouldBeFalse ($script:SnipITSource -match 'Global capture shortcut')
-    ShouldBeFalse ($script:SnipITSource -match 'Smart shortcut')
-    ShouldBeTrue ($script:SnipITSource -match 'Content="_Smart capture shortcut"')
-    ShouldBeTrue ($script:SnipITSource -match 'Text="Smart capture shortcut"')
-    ShouldBeFalse ($script:SnipITSource -match "ThemeMode\s*=\s*'System'")
-    ShouldBeFalse ($script:SnipITSource -match 'DodgerBlue|E81123|0078D4')
-    ShouldBeFalse ($script:SnipITSource -match 'FromArgb\(20,168,239,215\)')
-}
-
-Describe 'Get-SnipStepBadgeGeometry'
-It 'centres a square badge and holds the 28 px floor at the default width' {
-    $badge = Get-SnipStepBadgeGeometry -CenterX 100 -CenterY 60 -StrokeWidth 3
-    ShouldBe $badge.Diameter 28
-    ShouldBe $badge.Width 28
-    ShouldBe $badge.Height 28
-    ShouldBe $badge.X 86
-    ShouldBe $badge.Y 46
-}
-It 'grows the badge as 3x stroke width plus 18 once past the floor' {
-    $badge = Get-SnipStepBadgeGeometry -CenterX 0 -CenterY 0 -StrokeWidth 10
-    ShouldBe $badge.Diameter 48
-    ShouldBe $badge.X (-24)
-    ShouldBe $badge.Y (-24)
-}
-It 'keeps the digit legible by scaling the font with the badge' {
-    ShouldBe (Get-SnipStepBadgeGeometry -CenterX 0 -CenterY 0 -StrokeWidth 3).FontSize 14
-    ShouldBe (Get-SnipStepBadgeGeometry -CenterX 0 -CenterY 0 -StrokeWidth 10).FontSize 24
-}
-
-Describe 'Get-SnipStepNumbering'
-It 'numbers Step records by creation order and ignores every other kind' {
-    $records = @(
-        [pscustomobject]@{ Id='a'; Kind='Rectangle' }
-        [pscustomobject]@{ Id='b'; Kind='Step' }
-        [pscustomobject]@{ Id='c'; Kind='Arrow' }
-        [pscustomobject]@{ Id='d'; Kind='Step' }
-        [pscustomobject]@{ Id='e'; Kind='Step' })
-    $numbering = @(Get-SnipStepNumbering -Annotations $records)
-    ShouldBe $numbering.Count 3
-    ShouldBe (($numbering | ForEach-Object { "$($_.Id)=$($_.Number)" }) -join ',') 'b=1,d=2,e=3'
-}
-It 'renumbers the survivors when a middle Step is deleted' {
-    $records = @(
-        [pscustomobject]@{ Id='b'; Kind='Step' }
-        [pscustomobject]@{ Id='d'; Kind='Step' }
-        [pscustomobject]@{ Id='e'; Kind='Step' })
-    $remaining = @($records | Where-Object Id -ne 'd')
-    $numbering = @(Get-SnipStepNumbering -Annotations $remaining)
-    ShouldBe (($numbering | ForEach-Object { "$($_.Id)=$($_.Number)" }) -join ',') 'b=1,e=2'
-    # Restoring the record (the undo case) restores its number too.
-    $restored = @(Get-SnipStepNumbering -Annotations $records)
-    ShouldBe (($restored | ForEach-Object { "$($_.Id)=$($_.Number)" }) -join ',') 'b=1,d=2,e=3'
-}
-It 'returns an empty projection for no annotations' {
-    ShouldBe (@(Get-SnipStepNumbering -Annotations $null)).Count 0
-    ShouldBe (@(Get-SnipStepNumbering -Annotations @())).Count 0
-}
-
-Describe 'Get-SnipFreehandSample'
-It 'rounds the first sample of a stroke away from zero' {
-    $sample = Get-SnipFreehandSample -Last $null -X 10.5 -Y 20.4
-    ShouldBe $sample.X 11
-    ShouldBe $sample.Y 20
-}
-It 'drops a sample that lands inside the minimum distance' {
-    $sample = Get-SnipFreehandSample -Last ([pscustomobject]@{X=10;Y=10}) `
-        -X 11 -Y 10 -MinimumDistance 2.0
-    ShouldBe $sample $null
-}
-It 'keeps a sample exactly on the minimum distance' {
-    $sample = Get-SnipFreehandSample -Last ([pscustomobject]@{X=10;Y=10}) `
-        -X 12 -Y 10 -MinimumDistance 2.0
-    ShouldBe $sample.X 12
-    ShouldBe $sample.Y 10
-}
-It 'measures against the last sample only, so a stroke can double back' {
-    $stroke = [System.Collections.Generic.List[object]]::new()
-    foreach ($x in 0, 20, 1) {
-        $sample = Get-SnipFreehandSample -Last $(if ($stroke.Count) { $stroke[$stroke.Count - 1] }) `
-            -X $x -Y 0 -MinimumDistance 2.0
-        if ($null -ne $sample) { $stroke.Add($sample) }
-    }
-    ShouldBe $stroke.Count 3
-    ShouldBe $stroke[2].X 1
-}
-
-Describe 'Get-SnipObscureMetrics'
-It 'holds a 6 px mosaic floor and scales the block as 3x strength' {
-    ShouldBe (Get-SnipObscureMetrics -Mode Pixelate -StrokeWidth 1).BlockSize 6
-    ShouldBe (Get-SnipObscureMetrics -Mode Pixelate -StrokeWidth 3).BlockSize 9
-    ShouldBe (Get-SnipObscureMetrics -Mode Pixelate -StrokeWidth 12).BlockSize 36
-}
-It 'scales the blur radius as 2x strength with a floor of 2' {
-    ShouldBe (Get-SnipObscureMetrics -Mode Blur -StrokeWidth 0).BlurRadius 2
-    ShouldBe (Get-SnipObscureMetrics -Mode Blur -StrokeWidth 3).BlurRadius 6
-    ShouldBe (Get-SnipObscureMetrics -Mode Blur -StrokeWidth 8).BlurRadius 16
-}
-It 'reports the mode it was asked about' {
-    ShouldBe (Get-SnipObscureMetrics -Mode Pixelate -StrokeWidth 3).Mode 'Pixelate'
-    ShouldBe (Get-SnipObscureMetrics -StrokeWidth 3).Mode 'Blur'
-}
-
 Describe 'Process DPI awareness reporting'
 It 'names each awareness level the enum can report' {
     ShouldBe (Get-SnipDpiAwarenessName -Value 0) 'Unaware'

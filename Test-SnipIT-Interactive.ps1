@@ -7971,6 +7971,21 @@ Describe 'Session-wide dispatcher crash handler' {
             $script:SnipDispatcherCrashRegistration.Dispatcher, $dispatcher))
     }
 
+    It 'seeds the crash-report path before the try that can fail to compute it' {
+        # Only the Report path reads $logFile, and it ends in a modal dialog, so
+        # the seed is checked in the handler's syntax rather than by faulting.
+        # An unset $logFile there fails under StrictMode and loses the report.
+        $ast = (Get-Command Register-SnipDispatcherCrashHandler).ScriptBlock.Ast
+        $seed = $ast.Find({ param($node)
+            $node -is [Management.Automation.Language.AssignmentStatementAst] -and
+                "$($node.Left)" -eq '$logFile' }, $true)
+        $try = $ast.Find({ param($node)
+            $node -is [Management.Automation.Language.TryStatementAst] -and
+                $node.Extent.Text -match 'last-error\.txt' }, $true)
+        Should-BeTrue ($null -ne $seed -and $null -ne $try)
+        Should-BeTrue ($seed.Extent.EndOffset -lt $try.Extent.StartOffset)
+    }
+
     It 'lets a fault inside a Smart overlay frame unwind instead of swallowing it' {
         $dispatcher = [System.Windows.Threading.Dispatcher]::CurrentDispatcher
         [void](Register-SnipDispatcherCrashHandler -Dispatcher $dispatcher)
