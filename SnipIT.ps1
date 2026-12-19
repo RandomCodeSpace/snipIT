@@ -7085,6 +7085,143 @@ function Get-SnipThemeDictionary {
     $dictionary
 }
 
+# Pays the theme's one-time costs ahead of the first window a user opens:
+# loading the Fluent assembly and its Dark dictionary, building the Darkroom
+# dictionary and decoding the window icon. Shows nothing; safe to call again.
+function Initialize-SnipThemeWarmup {
+    [CmdletBinding()]
+    param()
+
+    $window = [System.Windows.Window]::new()
+    try {
+        [void](Initialize-SnipWindowTheme -Window $window)
+    } catch {
+        Write-SnipDiag -Message 'theme warm-up failed' -ErrorRecord $_
+    } finally { $window.Close() }
+}
+
+# Windows 11 21H2 is where the caption, border and backdrop attributes below
+# arrived. Below it DWM ignores them and the caption stays the system's.
+$script:SnipChromeBuildFloor = 22000
+
+# Paints the chrome WPF does not own -- the caption bar, its text, the window
+# border and the system backdrop behind them.
+#
+# ThemeMode opts every window into Mica, which composites the desktop wallpaper
+# through the caption. On a coloured desktop that reads as a tinted band above
+# the client area, and in a Citrix session it is a translucent surface the
+# remoting codec has to re-encode on every wallpaper change. DWMSBT_NONE turns
+# the backdrop off; the caption is then filled with the Darkroom chrome, its
+# text with Ink, and the one-pixel window border takes Line -- structure, not
+# a signal, so not the accent.
+#
+# COLORREF is 0x00BBGGRR, not RGB. Everything here is best-effort by design: the
+# attributes are Windows 11 only, DWM rejects them on a window with no caption,
+# and a machine that is simply older wants the system chrome anyway.
+function Set-SnipWindowChrome {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)] [IntPtr]$Hwnd,
+        $Caption = $script:SnipDarkroomTokens.Chrome,
+        $CaptionText = $script:SnipDarkroomTokens.Ink,
+        $Border = $script:SnipDarkroomTokens.Line,
+        [version]$OSVersion = [Environment]::OSVersion.Version
+    )
+
+    if ($Hwnd -eq [IntPtr]::Zero) { return $false }
+    if ($OSVersion.Major -lt 10 -or $OSVersion.Build -lt $script:SnipChromeBuildFloor) {
+        return $false
+    }
+
+    $toColorRef = {
+        param($Color)
+        $channels = Get-SnipColorChannels -Color $Color
+        ($channels.B -shl 16) -bor ($channels.G -shl 8) -bor $channels.R
+    }
+    # The backdrop goes first: on some builds DWM keeps compositing Mica over
+    # the caption fill unless it has already been told there is no backdrop.
+    $attributes = @(
+        [pscustomobject]@{
+            Name = 'DWMWA_SYSTEMBACKDROP_TYPE'
+            Id = [Native]::DWMWA_SYSTEMBACKDROP_TYPE
+            Value = [Native]::DWMSBT_NONE
+        }
+        [pscustomobject]@{
+            Name = 'DWMWA_USE_IMMERSIVE_DARK_MODE'
+            Id = [Native]::DWMWA_USE_IMMERSIVE_DARK_MODE
+            Value = 1
+        }
+        [pscustomobject]@{
+            Name = 'DWMWA_CAPTION_COLOR'
+            Id = [Native]::DWMWA_CAPTION_COLOR
+            Value = (& $toColorRef $Caption)
+        }
+        [pscustomobject]@{
+            Name = 'DWMWA_TEXT_COLOR'
+            Id = [Native]::DWMWA_TEXT_COLOR
+            Value = (& $toColorRef $CaptionText)
+        }
+        [pscustomobject]@{
+            Name = 'DWMWA_BORDER_COLOR'
+            Id = [Native]::DWMWA_BORDER_COLOR
+            Value = (& $toColorRef $Border)
+        })
+
+    $applied = $true
+    foreach ($attribute in $attributes) {
+        try {
+            $value = [int]$attribute.Value
+            if ([Native]::DwmSetWindowAttribute($Hwnd, [int]$attribute.Id, [ref]$value, 4) -ne 0) {
+                $applied = $false
+            }
+        } catch {
+            $applied = $false
+            Write-SnipDiag -Message "window chrome attribute '$($attribute.Name)' failed" `
+                -ErrorRecord $_
+        }
+    }
+    $applied
+}
+
+# The SnipIT mark as a WPF window icon: decoded once from the embedded PNG
+# (the 32 px artwork drawn for small sizes, else the master), frozen so any
+# thread's window can share it, and cached. A failed decode is cached too, so
+# a broken logo costs one diagnostic line rather than a retry per window, and
+# the window simply keeps its default icon.
+$script:SnipWindowIconSource = $null
+
+function Get-SnipWindowIconSource {
+    [CmdletBinding()]
+    param()
+
+    if ($null -ne $script:SnipWindowIconSource) {
+        if ($script:SnipWindowIconSource -is [System.Windows.Media.ImageSource]) {
+            return $script:SnipWindowIconSource
+        }
+        return $null
+    }
+    $script:SnipWindowIconSource = $false
+    try {
+        $iconBytes = Get-SnipLogoPngBytes -Variant Small
+        if ($null -eq $iconBytes) { $iconBytes = Get-SnipLogoPngBytes -Variant Master }
+        if ($null -eq $iconBytes) { return $null }
+        $iconStream = [System.IO.MemoryStream]::new([byte[]]$iconBytes)
+        try {
+            $iconImage = [System.Windows.Media.Imaging.BitmapImage]::new()
+            $iconImage.BeginInit()
+            $iconImage.StreamSource = $iconStream
+            $iconImage.CacheOption = [System.Windows.Media.Imaging.BitmapCacheOption]::OnLoad
+            $iconImage.EndInit()
+            $iconImage.Freeze()
+        } finally { $iconStream.Dispose() }
+        $script:SnipWindowIconSource = $iconImage
+        return $iconImage
+    } catch {
+        Write-SnipDiag -Message 'Window icon could not be decoded; keeping the default icon' -ErrorRecord $_
+        return $null
+    }
+}
+
 # Applies the Darkroom theme to one window and returns the mode used.
 #
 # This is the whole theme layer. SnipIT owns no styles and no control

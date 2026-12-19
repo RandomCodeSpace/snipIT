@@ -673,6 +673,17 @@ Describe 'Fluent theme foundation' {
             Should-BeFalse $dictionary.Contains([System.Windows.Controls.PasswordBox])
         } finally { $window.Close() }
     }
+    It 'warms the theme up front without showing a window' {
+        $saved = $script:SnipThemeDictionary
+        try {
+            $script:SnipThemeDictionary = $null
+            Initialize-SnipThemeWarmup
+            Should-BeTrue ($script:SnipThemeDictionary -is [System.Windows.ResourceDictionary])
+            $built = $script:SnipThemeDictionary
+            Initialize-SnipThemeWarmup
+            Should-BeTrue ([object]::ReferenceEquals($built, $script:SnipThemeDictionary))
+        } finally { $script:SnipThemeDictionary = $saved }
+    }
     It 'merges one shared Darkroom dictionary after Fluent and writes into neither' {
         # The retired implementation rewrote ~500 keys inside Fluent's own
         # dictionaries on every window, twice. Now every window merges the same
