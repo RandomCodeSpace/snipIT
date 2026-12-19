@@ -4232,15 +4232,6 @@ It 'keeps each body intact and in order' {
     ShouldBe $merged ("using System.IO;`nusing System.Text;`nusing System;`n`n" +
         "public static class A { }`n`npublic static class B { }")
 }
-It 'keys the cache on the sources and changes the key when they change' {
-    $key = Get-SnipNativeCacheKey -Source 'public class A { }'
-    ShouldBeTrue ($key -match '^[0-9A-F]{16}$')
-    ShouldBe (Get-SnipNativeCacheKey -Source 'public class A { }') $key
-    ShouldBeFalse ((Get-SnipNativeCacheKey -Source 'public class A { int x; }') -eq $key)
-}
-It 'places the cache under the app folder' {
-    ShouldBe (Get-SnipNativeCacheDirectory -LocalAppData 'base') ([IO.Path]::Combine('base', 'SnipIT', 'cache'))
-}
 It 'loads nothing native in a -CoreOnly load' {
     ShouldBe $script:SnipNativeLoadResult $null
 }

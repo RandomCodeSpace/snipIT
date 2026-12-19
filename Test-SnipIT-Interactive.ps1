@@ -2106,102 +2106,22 @@ Describe 'Desktop shortcut rewrite gating' {
     Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
 }
 
-Describe 'Native assembly cache' {
-    # Types cannot be unloaded, so every launch is its own child process that
-    # dot-sources the script -CoreOnly and imports into a private cache folder.
-    $root = Join-Path ([IO.Path]::GetTempPath()) ('snipit-native-' + [guid]::NewGuid())
-    $cache = Join-Path $root 'cache'
-    $probe = Join-Path $root 'probe.ps1'
-    New-Item -ItemType Directory -Force -Path $root | Out-Null
-    Set-Content -LiteralPath $probe -Encoding utf8 -Value @'
-param([string]$Script, [string]$Cache)
-$winFormsBefore = [bool]([AppDomain]::CurrentDomain.GetAssemblies() |
-    Where-Object { $_.GetName().Name -eq 'System.Windows.Forms' })
-. $Script -CoreOnly
-$result = Import-SnipNativeAssembly -CacheDirectory $Cache
-$winFormsAfter = [bool]([AppDomain]::CurrentDomain.GetAssemblies() |
-    Where-Object { $_.GetName().Name -eq 'System.Windows.Forms' })
-$missing = @('SnipDpiBootstrap', 'ConsoleHider', 'Native', 'SnipForegroundTracker', 'SnipPixels',
-    'SnipTrayColorTable', 'SnipTrayRenderer', 'HotkeyWindow' | Where-Object { $null -eq ($_ -as [type]) })
-[pscustomobject]@{
-    Result = $result
-    CacheError = [string]$script:SnipNativeCacheError
-    Missing = $missing -join ','
-    WinFormsBefore = $winFormsBefore
-    WinFormsAfter = $winFormsAfter
-} | ConvertTo-Json -Compress
-'@
-    $launch = {
-        $json = & ([Environment]::ProcessPath) -NoProfile -NonInteractive -File $probe `
-            -Script $scriptUnderTest -Cache $cache
-        $json | Select-Object -Last 1 | ConvertFrom-Json
-    }.GetNewClosure()
-    $assemblies = { @(Get-ChildItem -LiteralPath $cache -Filter 'SnipIT.Native.*' -ErrorAction Ignore) }.GetNewClosure()
-
-    It 'builds the assembly on a miss and only loads it on the next launch' {
-        $first = & $launch
-        Should-Be $first.Result 'Built'
-        Should-Be $first.Missing ''
-        Should-Be $first.CacheError ''
-        Should-Be @(& $assemblies).Count 1
-        $built = @(& $assemblies)[0]
-
-        $second = & $launch
-        Should-Be $second.Result 'Cached'
-        Should-Be $second.Missing ''
-        Should-Be @(& $assemblies).Count 1
-        Should-Be @(& $assemblies)[0].LastWriteTimeUtc $built.LastWriteTimeUtc
-        # Read from bytes, never locked: the file can go while a launch runs.
-        Remove-Item -LiteralPath $built.FullName
-    }
-
-    It 'does not load WinForms, so the DPI request still comes first' {
-        $run = & $launch
-        Should-Be $run.Missing ''
-        # Hosts such as Citrix preload WinForms; then there is nothing to prove.
-        if (-not $run.WinFormsBefore) { Should-BeFalse $run.WinFormsAfter }
-    }
-
-    It 'sweeps builds left over from other sources or runtimes' {
-        $stale = Join-Path $cache 'SnipIT.Native.0000000000000000.dll'
-        Set-Content -LiteralPath $stale -Value 'old build'
-        Get-ChildItem -LiteralPath $cache -Filter 'SnipIT.Native.*.dll' |
-            Where-Object FullName -ne $stale | Remove-Item
-        Should-Be (& $launch).Result 'Built'
-        Should-BeFalse (Test-Path -LiteralPath $stale)
-        Should-Be @(& $assemblies).Count 1
-    }
-
-    It 'falls back to an in-memory compile when the cached file is unusable, then rebuilds' {
-        $current = @(& $assemblies)[0].FullName
-        [IO.File]::WriteAllBytes($current, [byte[]](77, 90, 0, 1))
-        $broken = & $launch
-        Should-Be $broken.Result 'InMemory'
-        Should-Be $broken.Missing ''
-        Should-BeTrue ($broken.CacheError -ne '')
-        Should-BeFalse (Test-Path -LiteralPath $current)
-        Should-Be (& $launch).Result 'Built'
-    }
-
-    It 'falls back to an in-memory compile when the cache folder cannot be written' {
-        Remove-Item -LiteralPath $cache -Recurse -Force
-        # A file where the folder should be makes every write fail.
-        Set-Content -LiteralPath $cache -Value 'not a folder'
-        try {
-            $blocked = & $launch
-            Should-Be $blocked.Result 'InMemory'
-            Should-Be $blocked.Missing ''
-            Should-BeTrue ($blocked.CacheError -ne '')
-        } finally {
-            Remove-Item -LiteralPath $cache -Force
-        }
-    }
-
-    It 'compiles in memory in test mode, which must not write to the real cache' {
+Describe 'Native code compile' {
+    It 'compiles every native type in memory in one pass' {
         Should-Be $script:SnipNativeLoadResult 'InMemory'
+        foreach ($type in 'SnipDpiBootstrap', 'ConsoleHider', 'Native', 'SnipForegroundTracker',
+            'SnipPixels', 'SnipTrayColorTable', 'SnipTrayRenderer', 'HotkeyWindow') {
+            Should-BeTrue ($null -ne ($type -as [type]))
+        }
+        # All from the one compile.
+        $assemblies = @('SnipDpiBootstrap', 'Native', 'SnipPixels', 'HotkeyWindow' |
+            ForEach-Object { ($_ -as [type]).Assembly.FullName } | Select-Object -Unique)
+        Should-Be $assemblies.Count 1
     }
 
-    Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
+    It 'does not compile again when the script runs again in the same process' {
+        Should-Be (Import-SnipNativeAssembly) 'Present'
+    }
 }
 
 Describe 'Blur kernel' {

@@ -24,12 +24,10 @@
 param([switch]$CoreOnly)
 
 #region Native code (C#) =======================================================
-# Every C# type SnipIT uses, compiled together into one assembly. Compiling C#
-# is the slowest single thing a launch does -- the first Add-Type in a process
-# also loads the Roslyn compiler -- so a normal launch does it at most once per
-# change: Import-SnipNativeAssembly writes the assembly to
-# %LOCALAPPDATA%\SnipIT\cache under a name derived from these sources and the
-# PowerShell and .NET versions, and every later launch only reads it back.
+# Every C# type SnipIT uses, compiled in memory by one Add-Type. Each compile
+# pays a fixed cost on top of its source, and the first one in a process also
+# loads the Roslyn compiler, so one merged compile is less than half the price
+# of one per type. Nothing is written to disk.
 # Each part keeps its own using directives; Get-SnipNativeSource hoists them
 # into one header. To add C#, put its here-string in this region and add its
 # variable to $script:SnipNativeSources at the end of the region.
@@ -703,10 +701,9 @@ $script:SnipNativeSources = @(
     $script:SnipHotkeyWindowSource
 )
 
-# 'Cached', 'Built', 'InMemory', 'Present' or 'Failed': how this launch got its
-# native types. The two errors say why the cache or the compile was passed over.
+# 'InMemory', 'Present' (already compiled in this process) or 'Failed', with the
+# compiler's message in $script:SnipNativeCompileError.
 $script:SnipNativeLoadResult = $null
-$script:SnipNativeCacheError = $null
 $script:SnipNativeCompileError = $null
 
 # One compilation unit from the parts: every leading using directive is lifted
@@ -729,29 +726,6 @@ function Get-SnipNativeSource {
     (@($usings) + @('') + @($bodies)) -join "`n"
 }
 
-# Names the cached assembly. Any change to the C#, to PowerShell or to the .NET
-# runtime yields a new name, so a stale build is never loaded.
-function Get-SnipNativeCacheKey {
-    [CmdletBinding()]
-    [OutputType([string])]
-    param([Parameter(Mandatory)] [AllowEmptyString()] [string]$Source)
-
-    $material = "$Source`n$($PSVersionTable.PSVersion)`n$([Environment]::Version)"
-    $hash = [System.Security.Cryptography.SHA256]::HashData([System.Text.Encoding]::UTF8.GetBytes($material))
-    [Convert]::ToHexString($hash).Substring(0, 16)
-}
-
-function Get-SnipNativeCacheDirectory {
-    [CmdletBinding()]
-    [OutputType([string])]
-    param([string]$LocalAppData = $env:LOCALAPPDATA)
-
-    if ([string]::IsNullOrWhiteSpace($LocalAppData)) {
-        $LocalAppData = [Environment]::GetFolderPath('LocalApplicationData')
-    }
-    [System.IO.Path]::Combine($LocalAppData, 'SnipIT', 'cache')
-}
-
 # The compiler's references, as file paths under $PSHOME. Never resolve them as
 # [SomeType].Assembly.Location: naming a WinForms type loads WinForms, and this
 # runs before the DPI awareness request, which must come before any UI assembly.
@@ -769,69 +743,18 @@ function Get-SnipNativeReferencePath {
     }
 }
 
-# Loads the native types: from the cached assembly when -CacheDirectory is
-# given, building it first on a miss, and compiled in memory otherwise or when
-# anything about the cache fails (a blocked write, an antivirus quarantine, a
-# policy that refuses the load). The cache can only ever cost a fallback; it
-# never fails a launch. Returns how the types got here (see above).
+# Compiles every part in memory, once per process. The compile does not load the
+# assemblies it references, and the types are only resolved by name, so the DPI
+# request can still follow it before any UI assembly loads.
 function Import-SnipNativeAssembly {
     [CmdletBinding()]
     [OutputType([string])]
-    param([string]$CacheDirectory)
+    param()
 
     if ($null -ne ('SnipDpiBootstrap' -as [type])) { return 'Present' }
-
-    if (-not [string]::IsNullOrWhiteSpace($CacheDirectory)) {
-        $assemblyPath = $null
-        try {
-            # Keyed on the raw parts: merging them costs more than hashing them.
-            $key = Get-SnipNativeCacheKey -Source ($script:SnipNativeSources -join "`n")
-            $assemblyPath = [System.IO.Path]::Combine($CacheDirectory, "SnipIT.Native.$key.dll")
-            $result = 'Cached'
-            if (-not [System.IO.File]::Exists($assemblyPath)) {
-                # Building to a file is refused once any of these types already
-                # exists in the process, so on a miss it has to come first.
-                $result = 'Built'
-                [void][System.IO.Directory]::CreateDirectory($CacheDirectory)
-                # Written under a temporary name and renamed, so a launch that dies
-                # mid-write never leaves a truncated assembly under the real name.
-                $temporaryPath = '{0}.{1}.tmp' -f $assemblyPath, $PID
-                try {
-                    Add-Type -TypeDefinition (Get-SnipNativeSource) -ReferencedAssemblies @(Get-SnipNativeReferencePath) `
-                        -OutputAssembly $temporaryPath -OutputType Library -ErrorAction Stop
-                    try { [System.IO.File]::Move($temporaryPath, $assemblyPath) }
-                    catch { if (-not [System.IO.File]::Exists($assemblyPath)) { throw } }
-                } finally {
-                    if ([System.IO.File]::Exists($temporaryPath)) {
-                        try { [System.IO.File]::Delete($temporaryPath) } catch {}
-                    }
-                }
-                # Builds for older sources or runtimes are dead weight now.
-                foreach ($file in [System.IO.Directory]::GetFiles($CacheDirectory, 'SnipIT.Native.*')) {
-                    if ($file -ne $assemblyPath) { try { [System.IO.File]::Delete($file) } catch {} }
-                }
-            }
-            # Loaded from bytes, not from the path, so the file is never locked:
-            # Uninstall and the sweep above can delete it while SnipIT runs.
-            $bytes = [System.IO.File]::ReadAllBytes($assemblyPath)
-            [void][System.Runtime.Loader.AssemblyLoadContext]::Default.LoadFromStream(
-                [System.IO.MemoryStream]::new($bytes))
-            if ($null -ne ('SnipDpiBootstrap' -as [type])) { return $result }
-            throw "The cached assembly '$assemblyPath' does not define SnipIT's types."
-        } catch {
-            $script:SnipNativeCacheError = $_.Exception.Message
-            # A cached file that would not load is dropped so the next launch
-            # rebuilds it instead of failing over to the slow path every time.
-            if ($null -ne $assemblyPath -and $null -eq ('SnipDpiBootstrap' -as [type]) -and
-                [System.IO.File]::Exists($assemblyPath)) {
-                try { [System.IO.File]::Delete($assemblyPath) } catch {}
-            }
-        }
-    }
-
     try {
-        Add-Type -TypeDefinition (Get-SnipNativeSource) -ReferencedAssemblies @(Get-SnipNativeReferencePath) `
-            -ErrorAction Stop
+        Add-Type -TypeDefinition (Get-SnipNativeSource) `
+            -ReferencedAssemblies @(Get-SnipNativeReferencePath) -ErrorAction Stop
         'InMemory'
     } catch {
         $script:SnipNativeCompileError = $_.Exception.Message
@@ -920,15 +843,15 @@ function Resolve-SnipMonitorDpi {
     }
 }
 
+if (-not $CoreOnly -and $IsWindows) {
+    $script:SnipNativeLoadResult = Import-SnipNativeAssembly
+}
+
 # The request itself is a no-op for portable core loads, for test mode, and off
 # Windows — all three either have no display subsystem to configure or must not
 # mutate the host process that is running the suite.
 if (-not $CoreOnly -and -not $env:SNIPIT_TEST_MODE -and $IsWindows) {
     try {
-        if ($null -eq ('SnipDpiBootstrap' -as [type])) {
-            $script:SnipNativeLoadResult = Import-SnipNativeAssembly `
-                -CacheDirectory (Get-SnipNativeCacheDirectory)
-        }
         $script:SnipDpiAwarenessGranted = [bool][SnipDpiBootstrap]::SetProcessDpiAwarenessContext(
             [SnipDpiBootstrap]::PerMonitorAwareV2)
     } catch {
@@ -6569,16 +6492,9 @@ if ([System.Threading.Thread]::CurrentThread.GetApartmentState() -ne 'STA') {
     return
 }
 
-# A normal launch loaded the native types at the top of the file. Test mode
-# skips that (it must not write to the real cache), so it compiles them here.
-if ($null -eq ('ConsoleHider' -as [type])) {
-    $script:SnipNativeLoadResult = Import-SnipNativeAssembly
-}
+# The native types were compiled at the top of the file, before the DPI request.
 if ($script:SnipNativeLoadResult -eq 'Failed') {
     throw "SnipIT could not compile its native helpers: $script:SnipNativeCompileError"
-}
-if ($script:SnipNativeCacheError) {
-    Write-SnipDiag -Message "Native assembly cache unavailable, compiled in memory instead: $script:SnipNativeCacheError"
 }
 
 $h = [ConsoleHider]::GetConsoleWindow()
