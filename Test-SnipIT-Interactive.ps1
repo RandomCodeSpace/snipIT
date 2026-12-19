@@ -2238,6 +2238,60 @@ Describe 'Blur kernel' {
     }
 }
 
+Describe 'Idle warm-up' {
+    # Pumps the dispatcher until everything above SystemIdle has run, which
+    # includes every ApplicationIdle step the warm-up keeps re-queuing.
+    $drain = {
+        $frame = [System.Windows.Threading.DispatcherFrame]::new()
+        [void][System.Windows.Threading.Dispatcher]::CurrentDispatcher.BeginInvoke(
+            [System.Windows.Threading.DispatcherPriority]::SystemIdle,
+            [Action]{ $frame.Continue = $false }.GetNewClosure())
+        [System.Windows.Threading.Dispatcher]::PushFrame($frame)
+    }
+
+    It 'runs each action once, in order, after the caller returns, and survives a failing one' {
+        $ran = [System.Collections.Generic.List[string]]::new()
+        Start-SnipIdleWarmup -Actions @(
+            { $ran.Add('first') }.GetNewClosure(),
+            { throw 'warm-up failure' },
+            { $ran.Add('third') }.GetNewClosure())
+        # Nothing runs inside the call: the launch path is not held up.
+        Should-Be $ran.Count 0
+        & $drain
+        Should-Be ($ran -join ',') 'first,third'
+        & $drain
+        Should-Be $ran.Count 2
+    }
+
+    It 'yields to queued work between actions' {
+        $order = [System.Collections.Generic.List[string]]::new()
+        Start-SnipIdleWarmup -Actions @(
+            { $order.Add('warm-1') }.GetNewClosure(),
+            { $order.Add('warm-2') }.GetNewClosure())
+        # Work queued after the warm-up started, at any priority above idle,
+        # still runs before the first warm-up action.
+        [void][System.Windows.Threading.Dispatcher]::CurrentDispatcher.BeginInvoke(
+            [System.Windows.Threading.DispatcherPriority]::Background,
+            [Action]{ $order.Add('user') }.GetNewClosure())
+        & $drain
+        Should-Be ($order -join ',') 'user,warm-1,warm-2'
+    }
+
+    It 'starts nothing new once SnipIT is shutting down' {
+        $ran = [System.Collections.Generic.List[string]]::new()
+        Start-SnipIdleWarmup -Actions @(
+            { $ran.Add('first'); Set-SnipShuttingDown }.GetNewClosure(),
+            { $ran.Add('second') }.GetNewClosure())
+        try { & $drain } finally { Set-SnipShuttingDown -Value $false }
+        Should-Be ($ran -join ',') 'first'
+    }
+
+    It 'ships with no actions registered by default' {
+        Should-Be $script:SnipIdleWarmupActions.Count 0
+        Start-SnipIdleWarmup
+    }
+}
+
 Describe 'Diagnostics log routing under SNIPIT_TEST_MODE' {
     It 'defaults to a temp log instead of the installed app log' {
         $testLog = Join-Path ([IO.Path]::GetTempPath()) 'snipit-test-logs\snipit.log'

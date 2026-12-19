@@ -6490,6 +6490,11 @@ $script:SnipMonitorNameCache = $null
 
 $script:SingleInstanceMutex = $null
 
+# Work that makes a first capture, editor or Settings window open faster but
+# that nothing needs at launch: add a scriptblock here and Start-SnipIdleWarmup
+# runs it once the tray is up, one action per idle moment of the UI thread.
+$script:SnipIdleWarmupActions = [System.Collections.Generic.List[scriptblock]]::new()
+
 $script:SnipBootstrapInitializer = {
 
     param([ValidateSet('Bootstrap', 'Settings')][string]$Phase)
@@ -15759,6 +15764,39 @@ function Set-SnipShuttingDown {
 
 function Test-SnipShuttingDown { [bool]$script:SnipShuttingDown }
 
+# Runs the warm-up actions one at a time at ApplicationIdle priority: each one
+# waits until the dispatcher has no input or other work pending, and the next
+# is only queued once it returns, so a click or key press never waits for more
+# than the single action already running. A failing action is logged and the
+# rest still run; nothing more starts once SnipIT is shutting down.
+function Start-SnipIdleWarmup {
+    [CmdletBinding()]
+    param(
+        [AllowEmptyCollection()] [scriptblock[]]$Actions = @($script:SnipIdleWarmupActions),
+        [System.Windows.Threading.Dispatcher]$Dispatcher =
+            [System.Windows.Threading.Dispatcher]::CurrentDispatcher
+    )
+
+    if (@($Actions).Count -eq 0) { return }
+    $state = [pscustomobject]@{
+        Pending = [System.Collections.Generic.Queue[scriptblock]]::new([scriptblock[]]$Actions)
+        Dispatcher = $Dispatcher
+        Step = $null
+    }
+    $state.Step = [Action]{
+        if ($state.Pending.Count -eq 0 -or (Test-SnipShuttingDown)) { return }
+        $action = $state.Pending.Dequeue()
+        try { & $action }
+        catch { Write-SnipDiag -Message 'Idle warm-up action failed' -ErrorRecord $_ }
+        if ($state.Pending.Count -gt 0) {
+            [void]$state.Dispatcher.BeginInvoke(
+                [System.Windows.Threading.DispatcherPriority]::ApplicationIdle, $state.Step)
+        }
+    }.GetNewClosure()
+    [void]$Dispatcher.BeginInvoke(
+        [System.Windows.Threading.DispatcherPriority]::ApplicationIdle, $state.Step)
+}
+
 function Show-SettingsWindow {
     [CmdletBinding()]
     param(
@@ -17765,6 +17803,9 @@ $processExitHandler = [EventHandler]{
 
 [System.Windows.Forms.Application]::add_ApplicationExit($applicationExitHandler)
 [AppDomain]::CurrentDomain.add_ProcessExit($processExitHandler)
+
+try { Start-SnipIdleWarmup }
+catch { Write-SnipDiag -Message 'Idle warm-up could not start' -ErrorRecord $_ }
 
 [System.Windows.Forms.Application]::Run()
 }
