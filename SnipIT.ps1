@@ -1553,20 +1553,18 @@ function Get-SnipRecordValue {
     return $Default
 }
 
+# Semantic records currently need only immutable text, booleans, characters,
+# and numeric scalars. An explicit list prevents arbitrary structs from
+# smuggling mutable or disposable references into history snapshots.
+$script:SnipAtomicSemanticTypes = [System.Collections.Generic.HashSet[type]]::new([type[]]@(
+    [string], [bool], [char], [sbyte], [byte], [int16], [uint16],
+    [int32], [uint32], [int64], [uint64], [single], [double], [decimal]))
+
 function Test-SnipAtomicSemanticValue {
     param([AllowNull()] $Value)
 
     if ($null -eq $Value) { return $false }
-    # Semantic records currently need only immutable text, booleans, characters,
-    # and numeric scalars. An explicit list prevents arbitrary structs from
-    # smuggling mutable or disposable references into history snapshots.
-    $typeName = $Value.GetType().FullName
-    $typeName -in @(
-        'System.String', 'System.Boolean', 'System.Char',
-        'System.SByte', 'System.Byte', 'System.Int16', 'System.UInt16',
-        'System.Int32', 'System.UInt32', 'System.Int64', 'System.UInt64',
-        'System.Single', 'System.Double', 'System.Decimal'
-    )
+    $script:SnipAtomicSemanticTypes.Contains($Value.GetType())
 }
 
 function Copy-SnipSemanticKey {
@@ -1648,6 +1646,55 @@ function Copy-SnipSemanticValue {
 
 function ConvertTo-SnipAnnotationGeometry {
     param([Parameter(Mandatory)] $Geometry)
+
+    # Fast path for a geometry object with every field present: the same
+    # property reads Get-SnipRecordValue makes, without a call per field.
+    # Anything else takes the general path below, errors included.
+    if ($Geometry -isnot [System.Collections.IDictionary]) {
+        $fields = $Geometry.PSObject.Properties
+        $typeField = $fields['Type']
+        $fastType = if ($null -ne $typeField) { ([string]$typeField.Value).ToLowerInvariant() } else { '' }
+        if ($fastType -eq 'bounds' -or $fastType -eq 'textbounds' -or $fastType -eq 'stepbounds') {
+            $xField = $fields['X']; $yField = $fields['Y']
+            $widthField = $fields['Width']; $heightField = $fields['Height']
+            if ($null -ne $xField -and $null -ne $yField -and
+                $null -ne $widthField -and $null -ne $heightField) {
+                return [pscustomobject][ordered]@{
+                    Type = if ($fastType -eq 'bounds') { 'Bounds' }
+                        elseif ($fastType -eq 'textbounds') { 'TextBounds' } else { 'StepBounds' }
+                    X = [int]$xField.Value
+                    Y = [int]$yField.Value
+                    Width = [int]$widthField.Value
+                    Height = [int]$heightField.Value
+                }
+            }
+        } elseif ($fastType -eq 'line') {
+            $startField = $fields['Start']; $endField = $fields['End']
+            if ($null -ne $startField -and $null -ne $endField -and
+                $null -ne $startField.Value -and $null -ne $endField.Value -and
+                $startField.Value -isnot [System.Collections.IDictionary] -and
+                $endField.Value -isnot [System.Collections.IDictionary]) {
+                $startFields = $startField.Value.PSObject.Properties
+                $endFields = $endField.Value.PSObject.Properties
+                $startX = $startFields['X']; $startY = $startFields['Y']
+                $endX = $endFields['X']; $endY = $endFields['Y']
+                if ($null -ne $startX -and $null -ne $startY -and
+                    $null -ne $endX -and $null -ne $endY) {
+                    return [pscustomobject][ordered]@{
+                        Type = 'Line'
+                        Start = [pscustomobject][ordered]@{
+                            X = [int]$startX.Value
+                            Y = [int]$startY.Value
+                        }
+                        End = [pscustomobject][ordered]@{
+                            X = [int]$endX.Value
+                            Y = [int]$endY.Value
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     $type = [string](Get-SnipRecordValue -InputObject $Geometry -Name Type -Required)
     switch ($type.ToLowerInvariant()) {
@@ -1767,6 +1814,32 @@ function New-SnipAnnotation {
 
 function Copy-SnipAnnotation {
     param([Parameter(Mandatory)] $Annotation)
+
+    # Fast path for a canonical record object: the same reads the general path
+    # makes through Get-SnipRecordValue, without a call per field.
+    if ($Annotation -isnot [System.Collections.IDictionary]) {
+        $fields = $Annotation.PSObject.Properties
+        $kindField = $fields['Kind']; $geometryField = $fields['Geometry']; $idField = $fields['Id']
+        if ($null -ne $kindField -and $null -ne $geometryField -and $null -ne $idField -and
+            $null -ne $geometryField.Value -and
+            -not [string]::IsNullOrWhiteSpace([string]$kindField.Value) -and
+            -not [string]::IsNullOrWhiteSpace([string]$idField.Value)) {
+            $colorField = $fields['Color']; $strokeField = $fields['StrokeWidth']
+            $opacityField = $fields['Opacity']; $propertiesField = $fields['Properties']
+            $zField = $fields['Z']
+            $arguments = @{
+                Kind = [string]$kindField.Value
+                Geometry = $geometryField.Value
+                Color = if ($null -ne $colorField) { [string]$colorField.Value } else { '' }
+                StrokeWidth = if ($null -ne $strokeField) { [double]$strokeField.Value } else { 1.0 }
+                Opacity = if ($null -ne $opacityField) { [double]$opacityField.Value } else { 1.0 }
+                Properties = if ($null -ne $propertiesField) { $propertiesField.Value } else { [ordered]@{} }
+                Z = if ($null -ne $zField) { [double]$zField.Value } else { [double]0 }
+                Id = [string]$idField.Value
+            }
+            return New-SnipAnnotation @arguments
+        }
+    }
 
     $kind = Get-SnipRecordValue -InputObject $Annotation -Name Kind
     $geometry = Get-SnipRecordValue -InputObject $Annotation -Name Geometry
@@ -2328,6 +2401,26 @@ function Select-SnipAnnotation {
     [string]$annotation.Id
 }
 
+# The integer extent of a point list, as Measure-Object -Minimum/-Maximum
+# reported it, in one pass.
+function Get-SnipPointExtent {
+    param([Parameter(Mandatory)] [object[]]$Points)
+
+    $minimumX = [double]$Points[0].X; $maximumX = $minimumX
+    $minimumY = [double]$Points[0].Y; $maximumY = $minimumY
+    foreach ($point in $Points) {
+        $pointX = [double]$point.X; $pointY = [double]$point.Y
+        if ($pointX -lt $minimumX) { $minimumX = $pointX }
+        if ($pointX -gt $maximumX) { $maximumX = $pointX }
+        if ($pointY -lt $minimumY) { $minimumY = $pointY }
+        if ($pointY -gt $maximumY) { $maximumY = $pointY }
+    }
+    [pscustomobject]@{
+        MinimumX = [int]$minimumX; MaximumX = [int]$maximumX
+        MinimumY = [int]$minimumY; MaximumY = [int]$maximumY
+    }
+}
+
 function Move-SnipAnnotation {
     [CmdletBinding()]
     param(
@@ -2361,10 +2454,9 @@ function Move-SnipAnnotation {
         }
         'Line' {
             $points = @($geometry.Start, $geometry.End)
-            $minimumX = [int](($points | Measure-Object X -Minimum).Minimum)
-            $maximumX = [int](($points | Measure-Object X -Maximum).Maximum)
-            $minimumY = [int](($points | Measure-Object Y -Minimum).Minimum)
-            $maximumY = [int](($points | Measure-Object Y -Maximum).Maximum)
+            $extent = Get-SnipPointExtent -Points $points
+            $minimumX = $extent.MinimumX; $maximumX = $extent.MaximumX
+            $minimumY = $extent.MinimumY; $maximumY = $extent.MaximumY
             if (($maximumX - $minimumX) -gt ($SourceWidth - 1) -or
                 ($maximumY - $minimumY) -gt ($SourceHeight - 1)) {
                 throw [ArgumentException]::new(
@@ -2380,10 +2472,9 @@ function Move-SnipAnnotation {
         'Points' {
             $points = @($geometry.Points)
             if ($points.Count -gt 0) {
-                $minimumX = [int](($points | Measure-Object X -Minimum).Minimum)
-                $maximumX = [int](($points | Measure-Object X -Maximum).Maximum)
-                $minimumY = [int](($points | Measure-Object Y -Minimum).Minimum)
-                $maximumY = [int](($points | Measure-Object Y -Maximum).Maximum)
+                $extent = Get-SnipPointExtent -Points $points
+                $minimumX = $extent.MinimumX; $maximumX = $extent.MaximumX
+                $minimumY = $extent.MinimumY; $maximumY = $extent.MaximumY
                 if (($maximumX - $minimumX) -gt ($SourceWidth - 1) -or
                     ($maximumY - $minimumY) -gt ($SourceHeight - 1)) {
                     throw [ArgumentException]::new(
@@ -2399,6 +2490,68 @@ function Move-SnipAnnotation {
         }
     }
     $copy
+}
+
+# Shifts a point list inside the source, failing when it has no extent or
+# cannot fit, and reports its new extent. Points are changed in place: the
+# caller passes a fresh copy.
+function Invoke-SnipPointGeometryNormalization {
+    param(
+        [AllowNull()][AllowEmptyCollection()][object[]]$Points,
+        [Parameter(Mandatory)][string]$Label,
+        [Parameter(Mandatory)][int]$SourceWidth,
+        [Parameter(Mandatory)][int]$SourceHeight
+    )
+
+    if ($null -eq $Points -or $Points.Count -eq 0) {
+        throw [ArgumentException]::new(
+            "$Label geometry must contain points.", 'Annotation')
+    }
+    $minimumX = [int]$Points[0].X
+    $maximumX = $minimumX
+    $minimumY = [int]$Points[0].Y
+    $maximumY = $minimumY
+    for ($index = 1; $index -lt $Points.Count; $index++) {
+        $pointX = [int]$Points[$index].X
+        $pointY = [int]$Points[$index].Y
+        $minimumX = [math]::Min($minimumX, $pointX)
+        $maximumX = [math]::Max($maximumX, $pointX)
+        $minimumY = [math]::Min($minimumY, $pointY)
+        $maximumY = [math]::Max($maximumY, $pointY)
+    }
+    $spanX = [long]$maximumX - [long]$minimumX
+    $spanY = [long]$maximumY - [long]$minimumY
+    if (($spanX -eq 0 -and $spanY -eq 0) -or
+        $spanX -gt ($SourceWidth - 1) -or $spanY -gt ($SourceHeight - 1)) {
+        throw [ArgumentException]::new(
+            "$Label geometry must have positive extent and fit inside the source.",
+            'Annotation')
+    }
+
+    $shiftX = 0L
+    if ($minimumX -lt 0) {
+        $shiftX = -[long]$minimumX
+    } elseif ($maximumX -gt ($SourceWidth - 1)) {
+        $shiftX = [long]($SourceWidth - 1) - [long]$maximumX
+    }
+    $shiftY = 0L
+    if ($minimumY -lt 0) {
+        $shiftY = -[long]$minimumY
+    } elseif ($maximumY -gt ($SourceHeight - 1)) {
+        $shiftY = [long]($SourceHeight - 1) - [long]$maximumY
+    }
+    foreach ($point in $Points) {
+        $point.X = [int]([long]$point.X + $shiftX)
+        $point.Y = [int]([long]$point.Y + $shiftY)
+    }
+
+    [pscustomobject]@{
+        Points = $Points
+        MinimumX = [int]([long]$minimumX + $shiftX)
+        MaximumX = [int]([long]$maximumX + $shiftX)
+        MinimumY = [int]([long]$minimumY + $shiftY)
+        MaximumY = [int]([long]$maximumY + $shiftY)
+    }
 }
 
 function Resize-SnipAnnotation {
@@ -2423,67 +2576,6 @@ function Resize-SnipAnnotation {
     $copy = Copy-SnipAnnotation -Annotation $Annotation
     $geometry = $copy.Geometry
     $boundsHandles = @('TopLeft','Top','TopRight','Right','BottomRight','Bottom','BottomLeft','Left')
-    $clampCoordinate = {
-        param([long]$Value, [long]$Maximum)
-        [int][math]::Max(0L, [math]::Min($Maximum, $Value))
-    }.GetNewClosure()
-    $normalizePointGeometry = {
-        param(
-            [AllowNull()][AllowEmptyCollection()][object[]]$Points,
-            [Parameter(Mandatory)][string]$Label
-        )
-
-        if ($null -eq $Points -or $Points.Count -eq 0) {
-            throw [ArgumentException]::new(
-                "$Label geometry must contain points.", 'Annotation')
-        }
-        $minimumX = [int]$Points[0].X
-        $maximumX = $minimumX
-        $minimumY = [int]$Points[0].Y
-        $maximumY = $minimumY
-        for ($index = 1; $index -lt $Points.Count; $index++) {
-            $pointX = [int]$Points[$index].X
-            $pointY = [int]$Points[$index].Y
-            $minimumX = [math]::Min($minimumX, $pointX)
-            $maximumX = [math]::Max($maximumX, $pointX)
-            $minimumY = [math]::Min($minimumY, $pointY)
-            $maximumY = [math]::Max($maximumY, $pointY)
-        }
-        $spanX = [long]$maximumX - [long]$minimumX
-        $spanY = [long]$maximumY - [long]$minimumY
-        if (($spanX -eq 0 -and $spanY -eq 0) -or
-            $spanX -gt ($SourceWidth - 1) -or $spanY -gt ($SourceHeight - 1)) {
-            throw [ArgumentException]::new(
-                "$Label geometry must have positive extent and fit inside the source.",
-                'Annotation')
-        }
-
-        $shiftX = 0L
-        if ($minimumX -lt 0) {
-            $shiftX = -[long]$minimumX
-        } elseif ($maximumX -gt ($SourceWidth - 1)) {
-            $shiftX = [long]($SourceWidth - 1) - [long]$maximumX
-        }
-        $shiftY = 0L
-        if ($minimumY -lt 0) {
-            $shiftY = -[long]$minimumY
-        } elseif ($maximumY -gt ($SourceHeight - 1)) {
-            $shiftY = [long]($SourceHeight - 1) - [long]$maximumY
-        }
-        foreach ($point in $Points) {
-            $point.X = [int]([long]$point.X + $shiftX)
-            $point.Y = [int]([long]$point.Y + $shiftY)
-        }
-
-        [pscustomobject]@{
-            Points = $Points
-            MinimumX = [int]([long]$minimumX + $shiftX)
-            MaximumX = [int]([long]$maximumX + $shiftX)
-            MinimumY = [int]([long]$minimumY + $shiftY)
-            MaximumY = [int]([long]$maximumY + $shiftY)
-        }
-    }.GetNewClosure()
-
     if ([string]$geometry.Type -in @('Bounds','TextBounds','StepBounds')) {
         if ($Handle -notin $boundsHandles) {
             throw [ArgumentException]::new("Handle '$Handle' cannot resize $($geometry.Type) geometry.", 'Handle')
@@ -2507,16 +2599,16 @@ function Resize-SnipAnnotation {
         $movesTop = $Handle -in @('TopLeft','Top','TopRight')
         $movesBottom = $Handle -in @('BottomLeft','Bottom','BottomRight')
         if ($movesLeft) {
-            $left = & $clampCoordinate ([long]$left + [long]$DeltaX) ([long]$SourceWidth)
+            $left = [int][math]::Max(0L, [math]::Min([long]$SourceWidth, [long]$left + [long]$DeltaX))
         }
         if ($movesRight) {
-            $right = & $clampCoordinate ([long]$right + [long]$DeltaX) ([long]$SourceWidth)
+            $right = [int][math]::Max(0L, [math]::Min([long]$SourceWidth, [long]$right + [long]$DeltaX))
         }
         if ($movesTop) {
-            $top = & $clampCoordinate ([long]$top + [long]$DeltaY) ([long]$SourceHeight)
+            $top = [int][math]::Max(0L, [math]::Min([long]$SourceHeight, [long]$top + [long]$DeltaY))
         }
         if ($movesBottom) {
-            $bottom = & $clampCoordinate ([long]$bottom + [long]$DeltaY) ([long]$SourceHeight)
+            $bottom = [int][math]::Max(0L, [math]::Min([long]$SourceHeight, [long]$bottom + [long]$DeltaY))
         }
 
         if ($left -eq $right) {
@@ -2554,11 +2646,13 @@ function Resize-SnipAnnotation {
         if ($Handle -notin @('Start','End')) {
             throw [ArgumentException]::new("Handle '$Handle' cannot resize Line geometry.", 'Handle')
         }
-        [void](& $normalizePointGeometry -Points @($geometry.Start, $geometry.End) -Label Line)
+        [void](Invoke-SnipPointGeometryNormalization -Points @($geometry.Start, $geometry.End) -Label Line `
+            -SourceWidth $SourceWidth -SourceHeight $SourceHeight)
         $point = if ($Handle -eq 'Start') { $geometry.Start } else { $geometry.End }
-        $point.X = & $clampCoordinate ([long]$point.X + [long]$DeltaX) ([long]($SourceWidth - 1))
-        $point.Y = & $clampCoordinate ([long]$point.Y + [long]$DeltaY) ([long]($SourceHeight - 1))
-        [void](& $normalizePointGeometry -Points @($geometry.Start, $geometry.End) -Label Line)
+        $point.X = [int][math]::Max(0L, [math]::Min([long]($SourceWidth - 1), [long]$point.X + [long]$DeltaX))
+        $point.Y = [int][math]::Max(0L, [math]::Min([long]($SourceHeight - 1), [long]$point.Y + [long]$DeltaY))
+        [void](Invoke-SnipPointGeometryNormalization -Points @($geometry.Start, $geometry.End) -Label Line `
+            -SourceWidth $SourceWidth -SourceHeight $SourceHeight)
         return $copy
     }
 
@@ -2566,7 +2660,8 @@ function Resize-SnipAnnotation {
         if ($Handle -notin $boundsHandles) {
             throw [ArgumentException]::new("Handle '$Handle' cannot resize Points geometry.", 'Handle')
         }
-        $normalized = & $normalizePointGeometry -Points @($geometry.Points) -Label Points
+        $normalized = Invoke-SnipPointGeometryNormalization -Points @($geometry.Points) -Label Points `
+            -SourceWidth $SourceWidth -SourceHeight $SourceHeight
         $points = @($normalized.Points)
         $minimumX = [double]$normalized.MinimumX
         $maximumX = [double]$normalized.MaximumX
@@ -2580,12 +2675,12 @@ function Resize-SnipAnnotation {
         $anchorX = if ($movesLeft) { $maximumX } else { $minimumX }
         $movingOriginalX = if ($movesLeft) { $minimumX } else { $maximumX }
         $movingNewX = if ($movesLeft -or $movesRight) {
-            & $clampCoordinate ([long]$movingOriginalX + [long]$DeltaX) ([long]($SourceWidth - 1))
+            [int][math]::Max(0L, [math]::Min([long]($SourceWidth - 1), [long]$movingOriginalX + [long]$DeltaX))
         } else { $movingOriginalX }
         $anchorY = if ($movesTop) { $maximumY } else { $minimumY }
         $movingOriginalY = if ($movesTop) { $minimumY } else { $maximumY }
         $movingNewY = if ($movesTop -or $movesBottom) {
-            & $clampCoordinate ([long]$movingOriginalY + [long]$DeltaY) ([long]($SourceHeight - 1))
+            [int][math]::Max(0L, [math]::Min([long]($SourceHeight - 1), [long]$movingOriginalY + [long]$DeltaY))
         } else { $movingOriginalY }
 
         foreach ($point in $points) {
@@ -2606,7 +2701,8 @@ function Resize-SnipAnnotation {
                     [math]::Round($scaledY, 0, [MidpointRounding]::AwayFromZero)))
             }
         }
-        [void](& $normalizePointGeometry -Points $points -Label Points)
+        [void](Invoke-SnipPointGeometryNormalization -Points $points -Label Points `
+            -SourceWidth $SourceWidth -SourceHeight $SourceHeight)
         return $copy
     }
 
@@ -13117,6 +13213,9 @@ function Show-PreviewWindow {
     $annotationLayer = $win.FindName('AnnotationLayer')
     $interactionLayer = $win.FindName('InteractionLayer')
     $selectionLayer = $win.FindName('SelectionLayer')
+    # Crop and selection outlines and handles, kept across redraws by role so
+    # a drag moves the same shapes instead of building new ones per sample.
+    $interactionVisuals = @{}
     $highlightBtn   = $win.FindName('HighlightBtn')
     $rectBtn        = $win.FindName('RectBtn')
     $arrowBtn       = $win.FindName('ArrowBtn')
@@ -13212,14 +13311,19 @@ function Show-PreviewWindow {
             'Points' {
                 $points = @($geometry.Points)
                 if ($points.Count -eq 0) { return $null }
-                $xs = @($points | ForEach-Object { [double]$_.X })
-                $ys = @($points | ForEach-Object { [double]$_.Y })
-                $left = [double](($xs | Measure-Object -Minimum).Minimum)
-                $top = [double](($ys | Measure-Object -Minimum).Minimum)
+                $left = [double]$points[0].X; $right = $left
+                $top = [double]$points[0].Y; $bottom = $top
+                foreach ($point in $points) {
+                    $pointX = [double]$point.X; $pointY = [double]$point.Y
+                    if ($pointX -lt $left) { $left = $pointX }
+                    if ($pointX -gt $right) { $right = $pointX }
+                    if ($pointY -lt $top) { $top = $pointY }
+                    if ($pointY -gt $bottom) { $bottom = $pointY }
+                }
                 return [pscustomobject]@{
                     X=$left; Y=$top
-                    Width=[math]::Max(1.0,[double](($xs | Measure-Object -Maximum).Maximum)-$left)
-                    Height=[math]::Max(1.0,[double](($ys | Measure-Object -Maximum).Maximum)-$top)
+                    Width=[math]::Max(1.0,$right-$left)
+                    Height=[math]::Max(1.0,$bottom-$top)
                 }
             }
         }
@@ -13229,10 +13333,9 @@ function Show-PreviewWindow {
     function script:Get-PreviewAnnotationById {
         param([AllowNull()][string]$Id)
         if ([string]::IsNullOrWhiteSpace($Id)) { return $null }
-        $matches=@($previewContext.Annotations | Where-Object {
-            [string]$_.Id -eq $Id
-        } | Select-Object -First 1)
-        if($matches.Count -gt 0){return $matches[0]}
+        foreach ($annotation in $previewContext.Annotations) {
+            if ([string]$annotation.Id -eq $Id) { return $annotation }
+        }
         $null
     }
 
@@ -13248,6 +13351,31 @@ function Show-PreviewWindow {
     function script:Test-PreviewAnnotationEqual {
         param($Left,$Right)
         if ($null -eq $Left -or $null -eq $Right) { return $null -eq $Left -and $null -eq $Right }
+        if ([object]::ReferenceEquals($Left, $Right)) { return $true }
+        # A long stroke is costly to serialise. Two point lists of the same
+        # length with a numeric coordinate that differs would differ in the
+        # JSON too, so that settles the answer; small records just serialise.
+        $leftGeometry = $Left.Geometry; $rightGeometry = $Right.Geometry
+        if ($leftGeometry -isnot [System.Collections.IDictionary] -and
+            $rightGeometry -isnot [System.Collections.IDictionary] -and
+            $null -ne $leftGeometry -and $null -ne $rightGeometry -and
+            [string]$leftGeometry.Type -ceq 'Points' -and
+            [string]$rightGeometry.Type -ceq 'Points') {
+            $leftPoints = $leftGeometry.Points; $rightPoints = $rightGeometry.Points
+            if ($leftPoints -is [array] -and $rightPoints -is [array] -and
+                $leftPoints.Length -eq $rightPoints.Length) {
+                for ($index = 0; $index -lt $leftPoints.Length; $index++) {
+                    $leftPoint = $leftPoints[$index]; $rightPoint = $rightPoints[$index]
+                    if ($null -eq $leftPoint -or $null -eq $rightPoint) { continue }
+                    foreach ($axis in 'X','Y') {
+                        $leftValue = $leftPoint.$axis; $rightValue = $rightPoint.$axis
+                        if (($leftValue -is [int] -or $leftValue -is [double]) -and
+                            ($rightValue -is [int] -or $rightValue -is [double]) -and
+                            [double]$leftValue -ne [double]$rightValue) { return $false }
+                    }
+                }
+            }
+        }
         (ConvertTo-Json $Left -Depth 32 -Compress) -ceq
             (ConvertTo-Json $Right -Depth 32 -Compress)
     }
@@ -13273,115 +13401,188 @@ function Show-PreviewWindow {
             [Parameter(Mandatory)] [System.Windows.Controls.Canvas]$Layer,
             [Parameter(Mandatory)] $Bounds,
             [Parameter(Mandatory)] [string]$Role,
-            [string[]]$Handles = @('TopLeft','Top','TopRight','Right','BottomRight','Bottom','BottomLeft','Left')
+            [string[]]$Handles = @('TopLeft','Top','TopRight','Right','BottomRight','Bottom','BottomLeft','Left'),
+            [System.Windows.Media.Brush]$Fill = $null,
+            [System.Windows.Media.Brush]$Stroke = $null,
+            # Collects the handles here instead of adding them to the layer.
+            [System.Collections.Generic.List[System.Windows.UIElement]]$Into = $null
         )
+        if ($null -eq $Fill) { $Fill = & $getSelectionBrush }
+        if ($null -eq $Stroke) { $Stroke = & $getSurfaceBrush }
         $zoom = if ($null -ne $layoutScale -and $layoutScale.ScaleX -gt 0) {
             [double]$layoutScale.ScaleX
         } else { 1.0 }
         $diameter = 10.0 / $zoom
         $half = $diameter / 2.0
-        $centers = @{
-            TopLeft=@(([double]$Bounds.X),([double]$Bounds.Y))
-            Top=@(([double]$Bounds.X + [double]$Bounds.Width/2.0),([double]$Bounds.Y))
-            TopRight=@(([double]$Bounds.X + [double]$Bounds.Width),([double]$Bounds.Y))
-            Right=@(([double]$Bounds.X + [double]$Bounds.Width),([double]$Bounds.Y + [double]$Bounds.Height/2.0))
-            BottomRight=@(([double]$Bounds.X + [double]$Bounds.Width),([double]$Bounds.Y + [double]$Bounds.Height))
-            Bottom=@(([double]$Bounds.X + [double]$Bounds.Width/2.0),([double]$Bounds.Y + [double]$Bounds.Height))
-            BottomLeft=@(([double]$Bounds.X),([double]$Bounds.Y + [double]$Bounds.Height))
-            Left=@(([double]$Bounds.X),([double]$Bounds.Y + [double]$Bounds.Height/2.0))
+        $left = [double]$Bounds.X; $top = [double]$Bounds.Y
+        $width = [double]$Bounds.Width; $height = [double]$Bounds.Height
+        # Size, brushes and stroke change only with zoom or theme: restyle a
+        # kept handle when they differ from the style it was last given.
+        $style = $interactionVisuals["$Role|Style"]
+        if ($null -eq $style -or $style.Zoom -ne $zoom -or
+            -not [object]::ReferenceEquals($style.Fill, $Fill) -or
+            -not [object]::ReferenceEquals($style.Stroke, $Stroke)) {
+            $style = [pscustomobject]@{ Zoom=$zoom; Fill=$Fill; Stroke=$Stroke }
+            $interactionVisuals["$Role|Style"] = $style
         }
         foreach ($handleName in $Handles) {
-            $handle = [System.Windows.Shapes.Ellipse]::new()
-            $handle.Width = $diameter; $handle.Height = $diameter
-            $handle.Fill = & $getSelectionBrush
-            $handle.Stroke = & $getSurfaceBrush
-            $handle.StrokeThickness = 1.0 / $zoom
-            $handle.IsHitTestVisible = $false
-            $handle.Tag = [pscustomobject]@{ Role=$Role; Handle=$handleName }
-            [System.Windows.Controls.Canvas]::SetLeft($handle,[double]$centers[$handleName][0]-$half)
-            [System.Windows.Controls.Canvas]::SetTop($handle,[double]$centers[$handleName][1]-$half)
-            $Layer.Children.Add($handle) | Out-Null
+            $key = "$Role|$handleName"
+            $handle = $interactionVisuals[$key]
+            if ($null -eq $handle) {
+                $handle = [System.Windows.Shapes.Ellipse]::new()
+                $handle.IsHitTestVisible = $false
+                $handle.Tag = [pscustomobject]@{ Role=$Role; Handle=$handleName }
+                $interactionVisuals[$key] = $handle
+            }
+            if (-not [object]::ReferenceEquals($interactionVisuals["$key|Style"], $style)) {
+                $handle.Width = $diameter; $handle.Height = $diameter
+                $handle.Fill = $Fill
+                $handle.Stroke = $Stroke
+                $handle.StrokeThickness = 1.0 / $zoom
+                $interactionVisuals["$key|Style"] = $style
+            }
+            if ($handleName -eq 'TopLeft' -or $handleName -eq 'BottomLeft' -or $handleName -eq 'Left') {
+                $centerX = $left
+            } elseif ($handleName -eq 'Top' -or $handleName -eq 'Bottom') {
+                $centerX = $left + $width/2.0
+            } else { $centerX = $left + $width }
+            if ($handleName -eq 'TopLeft' -or $handleName -eq 'Top' -or $handleName -eq 'TopRight') {
+                $centerY = $top
+            } elseif ($handleName -eq 'Right' -or $handleName -eq 'Left') {
+                $centerY = $top + $height/2.0
+            } else { $centerY = $top + $height }
+            [System.Windows.Controls.Canvas]::SetLeft($handle,$centerX-$half)
+            [System.Windows.Controls.Canvas]::SetTop($handle,$centerY-$half)
+            if ($null -ne $Into) { $Into.Add($handle) } else { $Layer.Children.Add($handle) | Out-Null }
         }
     }
 
+    # Lays out the crop and selection shapes, then makes each layer hold
+    # exactly its list. The shapes are kept by role across redraws and an
+    # unchanged layer is left alone, so a drag only moves shapes already there.
+    # Inline on purpose: each script function call costs a drag sample time
+    # and allocation.
     function script:Render-PreviewInteraction {
-        $interactionLayer.Children.Clear()
-        $selectionLayer.Children.Clear()
-        $zoom = if ($null -ne $layoutScale -and $layoutScale.ScaleX -gt 0) {
-            [double]$layoutScale.ScaleX
-        } else { 1.0 }
+        $visuals = $interactionVisuals
+        $interactionItems = [System.Collections.Generic.List[System.Windows.UIElement]]::new()
+        $selectionItems = [System.Collections.Generic.List[System.Windows.UIElement]]::new()
+        :layout do {
+            $zoom = if ($null -ne $layoutScale -and $layoutScale.ScaleX -gt 0) {
+                [double]$layoutScale.ScaleX
+            } else { 1.0 }
+            # One theme lookup per redraw, not one per shape.
+            $selectionBrush = $win.TryFindResource('SnipAccentBrush')
+            if ($selectionBrush -isnot [System.Windows.Media.Brush]) { $selectionBrush = $fallbackAccentBrush }
+            $surfaceBrush = $win.TryFindResource('SnipChromeBrush')
+            if ($surfaceBrush -isnot [System.Windows.Media.Brush]) { $surfaceBrush = $fallbackChromeBrush }
 
-        $crop = if ($null -ne $previewContext.Draft -and
-            $previewContext.Draft.Kind -eq 'Crop') {
-            $previewContext.Draft.Candidate
-        } else { $previewContext.CropRectangle }
-        if ($null -ne $crop) {
-            $cropOutline = [System.Windows.Shapes.Rectangle]::new()
-            $cropOutline.Width=[double]$crop.Width; $cropOutline.Height=[double]$crop.Height
-            $cropOutline.Stroke=(& $getSelectionBrush)
-            $cropOutline.StrokeThickness=2.0/$zoom
-            $cropOutline.Fill=$cropWashBrush
-            $cropOutline.IsHitTestVisible=$false
-            $cropOutline.Tag=[pscustomobject]@{ Role='CropOverlay' }
-            [System.Windows.Controls.Canvas]::SetLeft($cropOutline,[double]$crop.X)
-            [System.Windows.Controls.Canvas]::SetTop($cropOutline,[double]$crop.Y)
-            $interactionLayer.Children.Add($cropOutline) | Out-Null
-            Add-PreviewHandleSet -Layer $interactionLayer -Bounds $crop `
-                -Role CropHandle
-        }
+            $crop = if ($null -ne $previewContext.Draft -and
+                $previewContext.Draft.Kind -eq 'Crop') {
+                $previewContext.Draft.Candidate
+            } else { $previewContext.CropRectangle }
+            if ($null -ne $crop) {
+                $cropOutline = $visuals['CropOverlay']
+                if ($null -eq $cropOutline) {
+                    $cropOutline = [System.Windows.Shapes.Rectangle]::new(); $visuals['CropOverlay'] = $cropOutline
+                }
+                $cropOutline.Width=[double]$crop.Width; $cropOutline.Height=[double]$crop.Height
+                $cropOutline.Stroke=$selectionBrush
+                $cropOutline.StrokeThickness=2.0/$zoom
+                $cropOutline.Fill=$cropWashBrush
+                $cropOutline.IsHitTestVisible=$false
+                if ($null -eq $cropOutline.Tag) { $cropOutline.Tag=[pscustomobject]@{ Role='CropOverlay' } }
+                [System.Windows.Controls.Canvas]::SetLeft($cropOutline,[double]$crop.X)
+                [System.Windows.Controls.Canvas]::SetTop($cropOutline,[double]$crop.Y)
+                $interactionItems.Add($cropOutline)
+                Add-PreviewHandleSet -Layer $interactionLayer -Bounds $crop `
+                    -Role CropHandle -Fill $selectionBrush -Stroke $surfaceBrush -Into $interactionItems
+            }
 
-        $selected = Get-PreviewAnnotationById $previewContext.SelectedAnnotationId
-        if ($null -eq $selected) {
-            if ($null -ne $previewContext.SelectedAnnotationId) {
-                $previewContext.SelectedAnnotationId = $null
-                $state.SelectionId = $null
+            $selected = Get-PreviewAnnotationById $previewContext.SelectedAnnotationId
+            if ($null -eq $selected) {
+                if ($null -ne $previewContext.SelectedAnnotationId) {
+                    $previewContext.SelectedAnnotationId = $null
+                    $state.SelectionId = $null
+                }
+                break layout
             }
-            return
-        }
-        if ($null -ne $previewContext.Interaction -and
-            $previewContext.Interaction.Kind -eq 'Select' -and
-            $null -ne $previewContext.Interaction.Candidate) {
-            $selected = $previewContext.Interaction.Candidate
-        }
-        $geometry = $selected.Geometry
-        if ($geometry.Type -eq 'Line') {
-            $outline = [System.Windows.Shapes.Line]::new()
-            $outline.X1=[double]$geometry.Start.X; $outline.Y1=[double]$geometry.Start.Y
-            $outline.X2=[double]$geometry.End.X; $outline.Y2=[double]$geometry.End.Y
-            $outline.Stroke=(& $getSelectionBrush); $outline.StrokeThickness=2.0/$zoom
-            $outline.IsHitTestVisible=$false
-            $outline.Tag=[pscustomobject]@{ Role='SelectionOutline' }
-            $selectionLayer.Children.Add($outline) | Out-Null
-            foreach ($endpoint in @(
-                [pscustomobject]@{ Name='Start'; X=$geometry.Start.X; Y=$geometry.Start.Y },
-                [pscustomobject]@{ Name='End'; X=$geometry.End.X; Y=$geometry.End.Y })) {
-                $diameter=10.0/$zoom; $handle=[System.Windows.Shapes.Ellipse]::new()
-                $handle.Width=$diameter; $handle.Height=$diameter
-                $handle.Fill=(& $getSelectionBrush); $handle.IsHitTestVisible=$false
-                $handle.Tag=[pscustomobject]@{ Role='SelectionHandle'; Handle=$endpoint.Name }
-                [System.Windows.Controls.Canvas]::SetLeft($handle,[double]$endpoint.X-$diameter/2)
-                [System.Windows.Controls.Canvas]::SetTop($handle,[double]$endpoint.Y-$diameter/2)
-                $selectionLayer.Children.Add($handle) | Out-Null
+            if ($null -ne $previewContext.Interaction -and
+                $previewContext.Interaction.Kind -eq 'Select' -and
+                $null -ne $previewContext.Interaction.Candidate) {
+                $selected = $previewContext.Interaction.Candidate
             }
-            return
+            $geometry = $selected.Geometry
+            if ($geometry.Type -eq 'Line') {
+                $outline = $visuals['SelectionOutline|Line']
+                if ($null -eq $outline) {
+                    $outline = [System.Windows.Shapes.Line]::new(); $visuals['SelectionOutline|Line'] = $outline
+                }
+                $outline.X1=[double]$geometry.Start.X; $outline.Y1=[double]$geometry.Start.Y
+                $outline.X2=[double]$geometry.End.X; $outline.Y2=[double]$geometry.End.Y
+                $outline.Stroke=$selectionBrush; $outline.StrokeThickness=2.0/$zoom
+                $outline.IsHitTestVisible=$false
+                if ($null -eq $outline.Tag) { $outline.Tag=[pscustomobject]@{ Role='SelectionOutline' } }
+                $selectionItems.Add($outline)
+                foreach ($endpoint in @(
+                    [pscustomobject]@{ Name='Start'; X=$geometry.Start.X; Y=$geometry.Start.Y },
+                    [pscustomobject]@{ Name='End'; X=$geometry.End.X; Y=$geometry.End.Y })) {
+                    $diameter=10.0/$zoom
+                    $handle=$visuals["SelectionEndpoint|$($endpoint.Name)"]
+                    if ($null -eq $handle) {
+                        $handle=[System.Windows.Shapes.Ellipse]::new()
+                        $visuals["SelectionEndpoint|$($endpoint.Name)"]=$handle
+                    }
+                    $handle.Width=$diameter; $handle.Height=$diameter
+                    $handle.Fill=$selectionBrush; $handle.IsHitTestVisible=$false
+                    if ($null -eq $handle.Tag) {
+                        $handle.Tag=[pscustomobject]@{ Role='SelectionHandle'; Handle=$endpoint.Name }
+                    }
+                    [System.Windows.Controls.Canvas]::SetLeft($handle,[double]$endpoint.X-$diameter/2)
+                    [System.Windows.Controls.Canvas]::SetTop($handle,[double]$endpoint.Y-$diameter/2)
+                    $selectionItems.Add($handle)
+                }
+                break layout
+            }
+            $bounds = Get-PreviewAnnotationBounds $selected
+            if ($null -eq $bounds) { break layout }
+            $selectionOutline = $visuals['SelectionOutline|Bounds']
+            if ($null -eq $selectionOutline) {
+                $selectionOutline = [System.Windows.Shapes.Rectangle]::new()
+                $visuals['SelectionOutline|Bounds'] = $selectionOutline
+            }
+            $selectionOutline.Width=$bounds.Width; $selectionOutline.Height=$bounds.Height
+            $selectionOutline.Stroke=$selectionBrush
+            $selectionOutline.StrokeThickness=2.0/$zoom
+            $dashPattern=$selectionOutline.StrokeDashArray
+            if ($null -eq $dashPattern -or $dashPattern.Count -ne 2 -or
+                $dashPattern[0] -ne 3.0/$zoom -or $dashPattern[1] -ne 2.0/$zoom) {
+                $dashPattern=[System.Windows.Media.DoubleCollection]::new()
+                $dashPattern.Add(3.0/$zoom)
+                $dashPattern.Add(2.0/$zoom)
+                $selectionOutline.StrokeDashArray=$dashPattern
+            }
+            $selectionOutline.IsHitTestVisible=$false
+            if ($null -eq $selectionOutline.Tag) {
+                $selectionOutline.Tag=[pscustomobject]@{ Role='SelectionOutline' }
+            }
+            [System.Windows.Controls.Canvas]::SetLeft($selectionOutline,$bounds.X)
+            [System.Windows.Controls.Canvas]::SetTop($selectionOutline,$bounds.Y)
+            $selectionItems.Add($selectionOutline)
+            Add-PreviewHandleSet -Layer $selectionLayer -Bounds $bounds `
+                -Role SelectionHandle -Fill $selectionBrush -Stroke $surfaceBrush -Into $selectionItems
+        } while ($false)
+        foreach ($layerItems in @(
+            @($interactionLayer, $interactionItems), @($selectionLayer, $selectionItems))) {
+            $children = $layerItems[0].Children
+            $items = $layerItems[1]
+            $same = $children.Count -eq $items.Count
+            for ($index = 0; $same -and $index -lt $items.Count; $index++) {
+                $same = [object]::ReferenceEquals($children[$index], $items[$index])
+            }
+            if ($same) { continue }
+            $children.Clear()
+            foreach ($item in $items) { $children.Add($item) | Out-Null }
         }
-        $bounds = Get-PreviewAnnotationBounds $selected
-        if ($null -eq $bounds) { return }
-        $selectionOutline = [System.Windows.Shapes.Rectangle]::new()
-        $selectionOutline.Width=$bounds.Width; $selectionOutline.Height=$bounds.Height
-        $selectionOutline.Stroke=(& $getSelectionBrush)
-        $selectionOutline.StrokeThickness=2.0/$zoom
-        $dashPattern=[System.Windows.Media.DoubleCollection]::new()
-        $dashPattern.Add(3.0/$zoom)
-        $dashPattern.Add(2.0/$zoom)
-        $selectionOutline.StrokeDashArray=$dashPattern
-        $selectionOutline.IsHitTestVisible=$false
-        $selectionOutline.Tag=[pscustomobject]@{ Role='SelectionOutline' }
-        [System.Windows.Controls.Canvas]::SetLeft($selectionOutline,$bounds.X)
-        [System.Windows.Controls.Canvas]::SetTop($selectionOutline,$bounds.Y)
-        $selectionLayer.Children.Add($selectionOutline) | Out-Null
-        Add-PreviewHandleSet -Layer $selectionLayer -Bounds $bounds `
-            -Role SelectionHandle
     }
 
     # Both WPF composition and compatibility bitmap output consume this same
@@ -14634,10 +14835,12 @@ function Show-PreviewWindow {
         $previewContext.Interaction = [pscustomobject][ordered]@{
             Kind='Select'; Mode=if($null -ne $handle){'Resize'}else{'Move'}
             Handle=$handle; Start=$Point
-            Original=(Copy-SnipAnnotation -Annotation $original)
-            Candidate=(Copy-SnipAnnotation -Annotation $original)
+            Original=$null; Candidate=$null
             Changed=$false
         }
+        # Nothing changes the fresh copy, so it is also the first candidate.
+        $previewContext.Interaction.Original = Copy-SnipAnnotation -Annotation $original
+        $previewContext.Interaction.Candidate = $previewContext.Interaction.Original
         try { $highlightLayer.CaptureMouse() | Out-Null } catch {}
         Render-PreviewInteraction
     }.GetNewClosure()
