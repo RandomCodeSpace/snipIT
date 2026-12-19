@@ -15962,9 +15962,6 @@ function Show-PreviewWindow {
             SelectionLayer = $selectionLayer
             HighlightLayer = $highlightLayer
             PropertyIsland = $studioShell.PropertyIsland
-            ToolDock       = $studioShell.ToolDock
-            ViewportIsland = $studioShell.ViewportIsland
-            StatusIsland   = $studioShell.StatusIsland
             SplitControls  = $previewContext.SplitControls
             PropertyState  = $previewContext.PropertyState
             SetResponsiveMode = $setResponsiveMode
@@ -16008,7 +16005,6 @@ function Show-PreviewWindow {
             Redo           = ${function:script:Do-Redo}
             FindAt         = ${function:script:Find-AnnotationAt}
             Flatten        = ${function:script:Get-FlattenedBitmap}
-            Surface        = $previewSurface
             OwnershipState = $previewLifecycle
         }
         # The Loaded handler below is a GetNewClosure() block, where $script:
