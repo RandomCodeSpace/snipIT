@@ -3033,27 +3033,10 @@ function ConvertTo-SnipAnnotationGeometry {
 
     $type = [string](Get-SnipRecordValue -InputObject $Geometry -Name Type -Required)
     switch ($type.ToLowerInvariant()) {
-        'bounds' {
+        { $_ -in 'bounds', 'textbounds', 'stepbounds' } {
             return [pscustomobject][ordered]@{
-                Type = 'Bounds'
-                X = [int](Get-SnipRecordValue -InputObject $Geometry -Name X -Required)
-                Y = [int](Get-SnipRecordValue -InputObject $Geometry -Name Y -Required)
-                Width = [int](Get-SnipRecordValue -InputObject $Geometry -Name Width -Required)
-                Height = [int](Get-SnipRecordValue -InputObject $Geometry -Name Height -Required)
-            }
-        }
-        'textbounds' {
-            return [pscustomobject][ordered]@{
-                Type = 'TextBounds'
-                X = [int](Get-SnipRecordValue -InputObject $Geometry -Name X -Required)
-                Y = [int](Get-SnipRecordValue -InputObject $Geometry -Name Y -Required)
-                Width = [int](Get-SnipRecordValue -InputObject $Geometry -Name Width -Required)
-                Height = [int](Get-SnipRecordValue -InputObject $Geometry -Name Height -Required)
-            }
-        }
-        'stepbounds' {
-            return [pscustomobject][ordered]@{
-                Type = 'StepBounds'
+                Type = if ($_ -eq 'bounds') { 'Bounds' }
+                    elseif ($_ -eq 'textbounds') { 'TextBounds' } else { 'StepBounds' }
                 X = [int](Get-SnipRecordValue -InputObject $Geometry -Name X -Required)
                 Y = [int](Get-SnipRecordValue -InputObject $Geometry -Name Y -Required)
                 Width = [int](Get-SnipRecordValue -InputObject $Geometry -Name Width -Required)
@@ -3430,36 +3413,9 @@ function Get-SnipAnnotationHitView {
         }
     }
 
-    $legacyType = [string](Get-SnipRecordValue -InputObject $Annotation -Name Type -Required)
-    $x = [int](Get-SnipRecordValue -InputObject $Annotation -Name X -Required)
-    $y = [int](Get-SnipRecordValue -InputObject $Annotation -Name Y -Required)
-    $width = [int](Get-SnipRecordValue -InputObject $Annotation -Name W -Required)
-    $height = [int](Get-SnipRecordValue -InputObject $Annotation -Name H -Required)
-    $geometry = switch ($legacyType.ToLowerInvariant()) {
-        { $_ -in 'highlight', 'rect' } {
-            [pscustomobject]@{ Type='Bounds'; X=$x; Y=$y; Width=$width; Height=$height }
-            break
-        }
-        'arrow' {
-            [pscustomobject]@{
-                Type='Line'; Start=[pscustomobject]@{X=$x;Y=$y}
-                End=[pscustomobject]@{X=($x + $width);Y=($y + $height)}
-            }
-            break
-        }
-        'text' {
-            [pscustomobject]@{ Type='TextBounds'; X=$x; Y=$y; Width=$width; Height=$height }
-            break
-        }
-        default {
-            throw [ArgumentException]::new(
-                "Unsupported legacy annotation type '$legacyType'.", 'Annotation')
-        }
-    }
-    [pscustomobject]@{
-        Geometry = $geometry
-        Z = [double](Get-SnipRecordValue -InputObject $Annotation -Name Z -Default 0)
-    }
+    # A legacy record hits where its canonical form would.
+    $canonical = Copy-SnipAnnotation -Annotation $Annotation
+    [pscustomobject]@{ Geometry = $canonical.Geometry; Z = $canonical.Z }
 }
 
 # Solves one arrow into a shaft segment plus a filled triangular head.
