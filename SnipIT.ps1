@@ -17119,6 +17119,18 @@ function Show-FloatingWidget {
     $window
 }
 
+# What a hotkey (re)registration reports: it succeeded exactly when a binding
+# is active and no candidate error was recorded.
+function New-SnipHotkeyResult {
+    param($ActiveBinding, $CandidateError, $RollbackError)
+    [pscustomobject]@{
+        Success = $null -ne $ActiveBinding -and $null -eq $CandidateError
+        ActiveBinding = $ActiveBinding
+        CandidateError = $CandidateError
+        RollbackError = $RollbackError
+    }
+}
+
 function Register-SnipHotkeyBinding {
     [CmdletBinding()]
     param(
@@ -17148,12 +17160,8 @@ function Register-SnipHotkeyBinding {
         $candidateError = $_.Exception.Message
     }
 
-    [pscustomobject]@{
-        Success = $null -ne $activeBinding
-        ActiveBinding = $activeBinding
-        CandidateError = $candidateError
-        RollbackError = $null
-    }
+    New-SnipHotkeyResult -ActiveBinding $activeBinding `
+        -CandidateError $candidateError -RollbackError $null
 }
 
 function Set-SnipHotkeyBinding {
@@ -17191,12 +17199,8 @@ function Set-SnipHotkeyBinding {
             throw [ArgumentException]::new('The hotkey definition is not supported.')
         }
     } catch {
-        return [pscustomobject]@{
-            Success = $false
-            ActiveBinding = $previousBinding
-            CandidateError = $_.Exception.Message
-            RollbackError = $null
-        }
+        return New-SnipHotkeyResult -ActiveBinding $previousBinding `
+            -CandidateError $_.Exception.Message -RollbackError $null
     }
 
     if ($null -ne $previousBinding) {
@@ -17205,12 +17209,8 @@ function Set-SnipHotkeyBinding {
                 throw [InvalidOperationException]::new('Could not unregister the active hotkey.')
             }
         } catch {
-            return [pscustomobject]@{
-                Success = $false
-                ActiveBinding = $previousBinding
-                CandidateError = $_.Exception.Message
-                RollbackError = $null
-            }
+            return New-SnipHotkeyResult -ActiveBinding $previousBinding `
+                -CandidateError $_.Exception.Message -RollbackError $null
         }
     }
 
@@ -17241,12 +17241,8 @@ function Set-SnipHotkeyBinding {
         if ($rollbackError) { $message += " Rollback failed: $rollbackError" }
         Write-SnipDiag -Message $message -Path $diagPath
 
-        return [pscustomobject]@{
-            Success = $false
-            ActiveBinding = $activeBinding
-            CandidateError = $candidateError
-            RollbackError = $rollbackError
-        }
+        return New-SnipHotkeyResult -ActiveBinding $activeBinding `
+            -CandidateError $candidateError -RollbackError $rollbackError
     }
 
     $updatedSettings = [pscustomobject][ordered]@{
@@ -17298,22 +17294,14 @@ function Set-SnipHotkeyBinding {
         $message = "Hotkey persistence failed: $candidateError"
         if ($rollbackError) { $message += " Rollback failed: $rollbackError" }
         Write-SnipDiag -Message $message -Path $diagPath
-        return [pscustomobject]@{
-            Success = $false
-            ActiveBinding = $activeBinding
-            CandidateError = $candidateError
-            RollbackError = $rollbackError
-        }
+        return New-SnipHotkeyResult -ActiveBinding $activeBinding `
+            -CandidateError $candidateError -RollbackError $rollbackError
     }
 
     $Context.Settings.Hotkey = $candidateBinding
     $Context.RegisteredHotkey = $candidateBinding
-    [pscustomobject]@{
-        Success = $true
-        ActiveBinding = $candidateBinding
-        CandidateError = $null
-        RollbackError = $null
-    }
+    New-SnipHotkeyResult -ActiveBinding $candidateBinding `
+        -CandidateError $null -RollbackError $null
 }
 
 # One factory for every Display submenu entry, so the items seeded when the menu
