@@ -207,10 +207,11 @@ It 'never throws when the delete fails' {
 
 Describe 'Get-SnipHostPath'
 It 'uses pwsh.exe from $PSHOME when PowerShell runs inside dotnet.exe' {
-    ShouldBe (Get-SnipHostPath -ProcessPath 'C:\Program Files\dotnet\dotnet.exe') (Join-Path $PSHOME 'pwsh.exe')
+    ShouldBe (Get-SnipHostPath -ProcessPath (Join-Path 'tools' 'dotnet.exe')) (Join-Path $PSHOME 'pwsh.exe')
 }
 It 'returns the process path unchanged when it is pwsh.exe' {
-    ShouldBe (Get-SnipHostPath -ProcessPath 'C:\Program Files\PowerShell\7\pwsh.exe') 'C:\Program Files\PowerShell\7\pwsh.exe'
+    $p = Join-Path 'tools' 'pwsh.exe'
+    ShouldBe (Get-SnipHostPath -ProcessPath $p) $p
 }
 
 Describe 'Get-ShortcutArguments'
