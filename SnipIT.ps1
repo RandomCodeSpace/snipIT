@@ -11274,9 +11274,6 @@ function Set-SnipPreviewMenuStyle {
         Disconnect = $null
         WindowClosedHandler = $null
         PopupKeyRouteHandler = $null
-        PopupKeyRouteAttached = $false
-        PopupKeyRouteAttachCount = 0
-        LastPopupRouteHandled = $false
         HandlersAttached = $true
     }
     # Keys pressed while the menu's own popup has focus still reach the
@@ -11290,7 +11287,6 @@ function Set-SnipPreviewMenuStyle {
                 & $Context.RoutePreviewKeyDown $eventArgs
             }
         } finally {
-            $lifecycle.LastPopupRouteHandled = [bool]$eventArgs.Handled
             $Context.PopupRouteMenu = $previousRouteMenu
         }
     }.GetNewClosure())
@@ -11299,14 +11295,11 @@ function Set-SnipPreviewMenuStyle {
         [System.Windows.Input.Keyboard]::PreviewKeyDownEvent,
         $popupKeyRouteHandler,
         $true)
-    $lifecycle.PopupKeyRouteAttached = $true
-    $lifecycle.PopupKeyRouteAttachCount++
     $disconnect = {
-        if ($lifecycle.PopupKeyRouteAttached) {
+        if ($lifecycle.HandlersAttached) {
             $Menu.RemoveHandler(
                 [System.Windows.Input.Keyboard]::PreviewKeyDownEvent,
                 $lifecycle.PopupKeyRouteHandler)
-            $lifecycle.PopupKeyRouteAttached = $false
         }
         if ($null -ne $Context.Window -and
             $null -ne $lifecycle.WindowClosedHandler) {
@@ -11339,7 +11332,6 @@ function Connect-SnipPreviewTransientContextMenu {
     $state = [pscustomobject][ordered]@{
         IsExpanded = $false
         MenuHandle = [IntPtr]::Zero
-        IsMenuWindowRegistered = $false
         HandlersAttached = $false
         CleanupRan = $false
     }
@@ -11349,12 +11341,11 @@ function Connect-SnipPreviewTransientContextMenu {
     }.GetNewClosure()
     $close = {
         if ($Menu.IsOpen) { $Menu.IsOpen = $false }
-        if ($state.IsMenuWindowRegistered -and $state.MenuHandle -ne [IntPtr]::Zero) {
+        if ($state.MenuHandle -ne [IntPtr]::Zero) {
             & $Context.UnregisterWindow $state.MenuHandle
         }
         $state.IsExpanded = $false
         $state.MenuHandle = [IntPtr]::Zero
-        $state.IsMenuWindowRegistered = $false
         try { $PlacementTarget.Focus() | Out-Null } catch {}
     }.GetNewClosure()
     $registerMenuWindow = {
@@ -11362,16 +11353,15 @@ function Connect-SnipPreviewTransientContextMenu {
         $source = [System.Windows.PresentationSource]::FromVisual($Menu)
         if ($source -is [System.Windows.Interop.HwndSource] -and
             $source.Handle -ne [IntPtr]::Zero -and
-            -not $state.IsMenuWindowRegistered) {
+            $state.MenuHandle -eq [IntPtr]::Zero) {
             & $Context.RegisterWindow $source.Handle
             $state.MenuHandle = $source.Handle
-            $state.IsMenuWindowRegistered = $true
         }
     }.GetNewClosure()
     $openedHandler = {
         $state.IsExpanded = $true
         & $registerMenuWindow
-        if (-not $state.IsMenuWindowRegistered) {
+        if ($state.MenuHandle -eq [IntPtr]::Zero) {
             $retryRegistration = [Action]{ & $registerMenuWindow }.GetNewClosure()
             [void]$Menu.Dispatcher.BeginInvoke(
                 [System.Windows.Threading.DispatcherPriority]::Render,
@@ -13020,10 +13010,8 @@ function New-SnipPreviewWindow {
     $copyMenu.Items.Add($copyKeepOpenItem) | Out-Null
     $copy.ContextMenu = $copyMenu
     $Context.SplitControls.Copy = [pscustomobject]@{
-        Name='CopyAndClose'; DefaultCommand='CopyAndClose'; OptionOrder=@('CopyKeepOpen')
-        Root=$copy; PrimaryButton=$copy; OptionsButton=$null; Menu=$copyMenu
+        Name='CopyAndClose'; DefaultCommand='CopyAndClose'; PrimaryButton=$copy
         MenuItems=[ordered]@{ CopyKeepOpen=$copyKeepOpenItem }
-        State=[pscustomobject]@{ HandlersAttached=$false }
     }
     # A split tool's Label/Glyph point at the live content of its rail button,
     # so choosing the alternate shape restyles the button the user is looking
@@ -13033,15 +13021,9 @@ function New-SnipPreviewWindow {
         param([string]$Name,[string]$DefaultCommand,$Primary,$Segment)
         $content = $Primary.Content
         [pscustomobject]@{
-            Name=$Name; DefaultCommand=$DefaultCommand
-            OptionOrder=[string[]]@($Segment.Items.Keys)
-            Root=$Primary; PrimaryButton=$Primary
-            OptionsButton=$null; Menu=$null; MenuItems=$Segment.Items
-            Segment=$Segment.Panel
+            Name=$Name; DefaultCommand=$DefaultCommand; PrimaryButton=$Primary
+            MenuItems=$Segment.Items; Segment=$Segment.Panel
             Glyph=$content.Children[0]; Label=$content.Children[1]
-            Controller=$null
-            State=[pscustomobject]@{ IsExpanded=$false; HandlersAttached=$false }
-            OpenOptions=$null; CloseOptions=$null
         }
     }
     $Context.SplitControls.ArrowLine = & $newToolSplitControl `
@@ -14137,9 +14119,6 @@ function Show-PreviewWindow {
             $selectedSplit = $splitName
             $previewContext.SplitControls[$splitName].MenuItems[$subtype].Add_Click({
                 & $applySplitSubtype $selectedSplit $selectedSubtype
-                if ($null -ne $previewContext.SplitControls[$selectedSplit].CloseOptions) {
-                    & $previewContext.SplitControls[$selectedSplit].CloseOptions
-                }
                 & $setStudioTool $selectedSplit
             }.GetNewClosure())
         }

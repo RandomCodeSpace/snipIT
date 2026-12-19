@@ -6579,9 +6579,6 @@ Describe 'Floating Studio monitor placement review fixes' {
             Should-BeTrue $context.PlacementState.HandlersAttached
             $shell.Window.Close()
             Should-BeFalse $context.PlacementState.HandlersAttached
-            foreach ($split in $context.SplitControls.Values) {
-                Should-BeFalse $split.State.HandlersAttached
-            }
         } finally {
             if ($null -ne $shell -and $shell.Window.IsVisible) { $shell.Window.Close() }
             $bitmap.Dispose()
@@ -7108,12 +7105,12 @@ Describe 'Floating Studio isolated popup fixtures' {
                 Wait-SnipTestDispatcherCondition -Description 'annotation popup capture cleanup' `
                     -Condition {
                         -not $control.Menu.IsOpen -and
-                        -not $control.State.IsMenuWindowRegistered -and
+                        $control.State.MenuHandle -eq [IntPtr]::Zero -and
                         -not $selfWindowHandles.Contains($annotationHandle)
                     }.GetNewClosure()
                 & $kit.CommandRouter.CloseTransientMenus
                 Should-BeFalse $control.Menu.IsOpen
-                Should-BeFalse $control.State.IsMenuWindowRegistered
+                Should-Be $control.State.MenuHandle ([IntPtr]::Zero)
             } finally {
                 if ($null -ne $hidden) {
                     Show-OwnSnipITWindowsForCapture -Hidden $hidden
@@ -7230,7 +7227,7 @@ Describe 'Floating Studio isolated popup fixtures' {
                     -Condition {
                     $null -ne $kit.Context.AnnotationMenuControl -and
                     $kit.Context.AnnotationMenuControl.Menu.IsOpen -and
-                    $kit.Context.AnnotationMenuControl.State.IsMenuWindowRegistered
+                    $kit.Context.AnnotationMenuControl.State.MenuHandle -ne [IntPtr]::Zero
                 }.GetNewClosure()
                 Should-BeTrue $rightClick.Handled
                 $capturedRedAction = @($kit.Context.AnnotationMenuControl.Menu.Items |
@@ -7249,7 +7246,7 @@ Describe 'Floating Studio isolated popup fixtures' {
                     -Description 'stable-target annotation popup closure' `
                     -Condition {
                     -not $annotationMenu.Menu.IsOpen -and
-                    -not $annotationMenu.State.IsMenuWindowRegistered
+                    $annotationMenu.State.MenuHandle -eq [IntPtr]::Zero
                 }.GetNewClosure()
 
                 & $activateTool 'Select'
@@ -7300,11 +7297,10 @@ Describe 'Floating Studio isolated popup fixtures' {
                             $_ -is [System.Windows.Controls.MenuItem]
                         })[0]
                     $Control.State.IsExpanded -and
-                    $Control.State.IsMenuWindowRegistered -and
+                    $Control.State.MenuHandle -ne [IntPtr]::Zero -and
                     $null -ne [System.Windows.PresentationSource]::FromVisual($item)
                 }.GetNewClosure()
-                Should-BeTrue $lifecycle.PopupKeyRouteAttached
-                Should-Be $lifecycle.PopupKeyRouteAttachCount 1
+                Should-BeTrue $lifecycle.HandlersAttached
                 $item = @($menu.Items | Where-Object {
                         $_ -is [System.Windows.Controls.MenuItem]
                     })[0]
@@ -7314,13 +7310,13 @@ Describe 'Floating Studio isolated popup fixtures' {
                 $item.RaiseEvent($down)
                 Should-Be $Context.CommandRouter.ResolveCount ($before + 1)
                 Should-Be $Context.CommandRouter.LastCommand 'PopupNavigation'
-                Should-BeFalse $lifecycle.LastPopupRouteHandled
+                Should-BeFalse $down.Handled
                 & $Control.CloseOptions
                 Wait-SnipTestDispatcherCondition `
                     -Description 'rebuilt native popup closure' `
                     -Condition {
                     -not $Control.State.IsExpanded -and
-                    -not $Control.State.IsMenuWindowRegistered
+                    $Control.State.MenuHandle -eq [IntPtr]::Zero
                 }.GetNewClosure()
                 $lifecycle
             }.GetNewClosure()
@@ -7338,7 +7334,7 @@ Describe 'Floating Studio isolated popup fixtures' {
                     -Condition {
                     $null -ne $kit.Context.AnnotationMenuControl -and
                     $kit.Context.AnnotationMenuControl.Menu.IsOpen -and
-                    $kit.Context.AnnotationMenuControl.State.IsMenuWindowRegistered
+                    $kit.Context.AnnotationMenuControl.State.MenuHandle -ne [IntPtr]::Zero
                 }.GetNewClosure()
                 $firstAnnotation = $kit.Context.AnnotationMenuControl
                 $firstAnnotationLifecycle = & $assertNativePopupRoute $firstAnnotation `
@@ -7350,12 +7346,12 @@ Describe 'Floating Studio isolated popup fixtures' {
                 Wait-SnipTestDispatcherCondition `
                     -Description 'second rebuilt annotation popup replacement' `
                     -Condition {
-                    -not $firstAnnotationLifecycle.PopupKeyRouteAttached -and
+                    -not $firstAnnotationLifecycle.HandlersAttached -and
                     $null -ne $kit.Context.AnnotationMenuControl -and
                     -not [object]::ReferenceEquals(
                         $firstAnnotation, $kit.Context.AnnotationMenuControl)
                 }.GetNewClosure()
-                Should-BeFalse $firstAnnotationLifecycle.PopupKeyRouteAttached
+                Should-BeFalse $firstAnnotationLifecycle.HandlersAttached
                 $secondAnnotation = $kit.Context.AnnotationMenuControl
                 $secondAnnotationLifecycle = & $assertNativePopupRoute $secondAnnotation `
                     $kit.Context $newPopupKeyEvent
@@ -8344,8 +8340,6 @@ $null = Show-PreviewWindow -Bitmap $bmp -TestAction {
                     [pscustomobject]@{ Tool='BlurPixelate'; Options='Blur,Pixelate'
                         Alternate='Pixelate'; Glyph=0xECA5; Kind='Pixelate'; Default='Blur' })) {
                     $split = $kit.SplitControls[$case.Tool]
-                    Should-Be $split.OptionsButton $null
-                    Should-Be $split.Menu $null
                     Should-Be (($split.MenuItems.Keys) -join ',') $case.Options
                     foreach ($item in @($split.MenuItems.Values)) {
                         Should-BeTrue ($item -is [System.Windows.Controls.Primitives.ToggleButton])
