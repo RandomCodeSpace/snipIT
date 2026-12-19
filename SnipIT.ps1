@@ -8860,17 +8860,11 @@ function Test-SnipHighContrast {
 
 # Opts WinForms into the dark colour mode, so the one piece of chrome SnipIT
 # does not draw in WPF -- the tray context menu -- matches the fixed theme.
-#
-# That menu is a stock ContextMenuStrip on the stock ToolStripProfessionalRenderer
-# and it stays that way: no custom renderer, no colour table of ours. What it
-# needed was the opt-in, because WinForms renders its light palette whatever the
-# system theme says until an app asks otherwise, which is why the menu came up
-# white on a Dark desktop. SetColorMode is that vanilla opt-in and it has to run
-# before the first Form, NotifyIcon or ContextMenuStrip exists.
-#
-# It arrived in .NET 9 and is still marked experimental, so it is reached by
-# reflection: an absent type, an absent method or a host that refuses all land on
-# $false and the menu simply looks the way it did before.
+# WinForms renders its light palette until an app asks otherwise, and it latches
+# the choice, so this has to run before the first Form, NotifyIcon or
+# ContextMenuStrip exists. SetColorMode exists on every supported runtime
+# (.NET 9 and later); a host that refuses it lands on $false and the menu
+# keeps the light palette.
 function Enable-SnipWinFormsColorMode {
     [CmdletBinding()]
     param(
@@ -8878,13 +8872,9 @@ function Enable-SnipWinFormsColorMode {
         [string]$ColorMode = 'Dark'
     )
 
-    $modeType = 'System.Windows.Forms.SystemColorMode' -as [type]
-    $applicationType = 'System.Windows.Forms.Application' -as [type]
-    if ($null -eq $modeType -or $null -eq $applicationType) { return $false }
     try {
-        $method = $applicationType.GetMethod('SetColorMode', [type[]]@($modeType))
-        if ($null -eq $method) { return $false }
-        [void]$method.Invoke($null, @([Enum]::Parse($modeType, $ColorMode)))
+        [System.Windows.Forms.Application]::SetColorMode(
+            [System.Windows.Forms.SystemColorMode]$ColorMode)
         $true
     } catch {
         Write-SnipDiag -Message 'WinForms colour mode opt-in failed' -ErrorRecord $_
