@@ -3132,7 +3132,6 @@ Describe 'Smart overlay snapshot ownership' {
 }
 
 Describe 'Smart overlay native logic' {
-    Initialize-SnipOverlayNative
     $geometry = [SnipOverlayGeometry]
 
     It 'centres the loupe patch on the pointer and clamps it inside the snapshot' {
@@ -3527,7 +3526,7 @@ Describe 'Per-monitor Smart overlay set' {
 
     It 'exposes the required overlay interfaces and test seams' {
         foreach ($name in 'Get-SnipMonitorLayouts','New-SnipOverlayContext',
-            'Initialize-SnipOverlayNative','Initialize-SnipOverlayWarmup',
+            'Initialize-SnipOverlayWarmup',
             'Invoke-SnipOverlayWatchdog','Get-SnipOverlayPalette') {
             Should-BeTrue ($null -ne (Get-Command $name -ErrorAction SilentlyContinue))
         }

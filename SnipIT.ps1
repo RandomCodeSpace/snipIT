@@ -773,8 +773,7 @@ public static class SnipCaptureNative {
 '@
 
 # The Smart capture overlay's native half: window, input coalescing, hover,
-# dirty-region painting. Compiled with the rest of this region; the warm-up
-# and every capture reach it through Initialize-SnipOverlayNative.
+# dirty-region painting. Compiled with the rest of this region.
 $script:SnipOverlayNativeSource = @'
 using System;
 using System.Collections.Generic;
@@ -10010,17 +10009,6 @@ function Initialize-SnipCaptureWarmup {
     [pscustomobject]$timings
 }
 
-function Initialize-SnipOverlayNative {
-    # The native Smart overlay (the C# in $script:SnipOverlayNativeSource) is
-    # compiled with every other native type at load; this only confirms it is
-    # there, so a failed compile surfaces as one clear error at capture time.
-    [CmdletBinding()]
-    param()
-
-    if ($null -ne ('SnipOverlaySession' -as [type])) { return }
-    throw "SnipIT's native overlay is not compiled: $script:SnipNativeCompileError"
-}
-
 function Initialize-SnipOverlayWarmup {
     # Pays the native Smart overlay's one-time costs ahead of the first
     # capture without reading the screen (the session works on an in-memory
@@ -10039,12 +10027,10 @@ function Initialize-SnipOverlayWarmup {
 
     $steps = [ordered]@{
         Class = {
-            Initialize-SnipOverlayNative
             [SnipOverlayNative]::EnsureClass()
             [void][SnipOverlaySession]::SnapshotWindows([IntPtr[]]@())
         }
         Session = {
-            Initialize-SnipOverlayNative
             $area = [System.Drawing.Rectangle]::new(0, 0, 400, 300)
             $snapshot = [System.Drawing.Bitmap]::new(400, 300,
                 [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
@@ -10365,7 +10351,6 @@ function Show-SmartOverlaySet {
         if ($null -eq $virtualBounds) {
             throw [InvalidOperationException]::new('Virtual screen bounds are unavailable.')
         }
-        Initialize-SnipOverlayNative
 
         $hide = Get-SnipOverlayService -Services $overlayServices -Name HideWindows
         $restore = Get-SnipOverlayService -Services $overlayServices -Name RestoreWindows
