@@ -4143,34 +4143,32 @@ It 'returns an empty projection for no annotations' {
     ShouldBe (@(Get-SnipStepNumbering -Annotations @())).Count 0
 }
 
-Describe 'Add-SnipFreehandPoint'
-It 'seeds an empty path with the first sample' {
-    $path = @(Add-SnipFreehandPoint -Points @() -X 10.4 -Y 20.6)
-    ShouldBe $path.Count 1
-    ShouldBe $path[0].X 10
-    ShouldBe $path[0].Y 21
+Describe 'Get-SnipFreehandSample'
+It 'rounds the first sample of a stroke away from zero' {
+    $sample = Get-SnipFreehandSample -Last $null -X 10.5 -Y 20.4
+    ShouldBe $sample.X 11
+    ShouldBe $sample.Y 20
 }
 It 'drops a sample that lands inside the minimum distance' {
-    $path = @(Add-SnipFreehandPoint -Points @([pscustomobject]@{X=10;Y=10}) `
-        -X 11 -Y 10 -MinimumDistance 2.0)
-    ShouldBe $path.Count 1
+    $sample = Get-SnipFreehandSample -Last ([pscustomobject]@{X=10;Y=10}) `
+        -X 11 -Y 10 -MinimumDistance 2.0
+    ShouldBe $sample $null
 }
 It 'keeps a sample exactly on the minimum distance' {
-    $path = @(Add-SnipFreehandPoint -Points @([pscustomobject]@{X=10;Y=10}) `
-        -X 12 -Y 10 -MinimumDistance 2.0)
-    ShouldBe $path.Count 2
-    ShouldBe $path[1].X 12
+    $sample = Get-SnipFreehandSample -Last ([pscustomobject]@{X=10;Y=10}) `
+        -X 12 -Y 10 -MinimumDistance 2.0
+    ShouldBe $sample.X 12
+    ShouldBe $sample.Y 10
 }
-It 'measures against the last point only, so a path can double back' {
-    $path = @([pscustomobject]@{X=0;Y=0}, [pscustomobject]@{X=20;Y=0})
-    $extended = @(Add-SnipFreehandPoint -Points $path -X 1 -Y 0 -MinimumDistance 2.0)
-    ShouldBe $extended.Count 3
-    ShouldBe $extended[2].X 1
-}
-It 'does not mutate the path it was handed' {
-    $path = @([pscustomobject]@{X=0;Y=0})
-    $null = Add-SnipFreehandPoint -Points $path -X 50 -Y 50
-    ShouldBe $path.Count 1
+It 'measures against the last sample only, so a stroke can double back' {
+    $stroke = [System.Collections.Generic.List[object]]::new()
+    foreach ($x in 0, 20, 1) {
+        $sample = Get-SnipFreehandSample -Last $(if ($stroke.Count) { $stroke[$stroke.Count - 1] }) `
+            -X $x -Y 0 -MinimumDistance 2.0
+        if ($null -ne $sample) { $stroke.Add($sample) }
+    }
+    ShouldBe $stroke.Count 3
+    ShouldBe $stroke[2].X 1
 }
 
 Describe 'Get-SnipObscureMetrics'

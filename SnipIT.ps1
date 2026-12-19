@@ -1698,6 +1698,18 @@ function ConvertTo-SnipAnnotationGeometry {
             $points = [System.Collections.ArrayList]::new()
             if ($null -ne $sourcePoints) {
                 foreach ($point in $sourcePoints) {
+                    # Same lookup Get-SnipRecordValue makes, without a call per
+                    # field: a long pen stroke has hundreds of points.
+                    $pointX = $null; $pointY = $null
+                    if ($null -ne $point -and $point -isnot [System.Collections.IDictionary]) {
+                        $pointProperties = $point.PSObject.Properties
+                        $pointX = $pointProperties['X']; $pointY = $pointProperties['Y']
+                    }
+                    if ($null -ne $pointX -and $null -ne $pointY) {
+                        [void]$points.Add([pscustomobject][ordered]@{
+                            X = [int]$pointX.Value; Y = [int]$pointY.Value })
+                        continue
+                    }
                     [void]$points.Add([pscustomobject][ordered]@{
                         X = [int](Get-SnipRecordValue -InputObject $point -Name X -Required)
                         Y = [int](Get-SnipRecordValue -InputObject $point -Name Y -Required)
@@ -2190,40 +2202,30 @@ function Get-SnipStepNumbering {
     $numbering.ToArray()
 }
 
-# Appends one freehand sample to a Points path, dropping samples that land on
-# top of the previous one. Without the filter a slow drag produces thousands of
-# duplicate vertices, which is both a fat record and a visibly lumpy Polyline.
-function Add-SnipFreehandPoint {
-    [CmdletBinding()]
+# One freehand pointer sample as a {X;Y} record, or $null when it lands within
+# MinimumDistance of the previous sample. Without the filter a slow drag
+# produces thousands of duplicate vertices, which is both a fat record and a
+# visibly lumpy Polyline. The caller keeps the stroke in a list and appends,
+# so a sample costs the same however long the stroke already is.
+function Get-SnipFreehandSample {
     param(
-        [AllowNull()][AllowEmptyCollection()] $Points,
-        [Parameter(Mandatory)] [double]$X,
-        [Parameter(Mandatory)] [double]$Y,
+        [AllowNull()] $Last,
+        [double]$X,
+        [double]$Y,
         [double]$MinimumDistance = 2.0
     )
 
-    $path = [System.Collections.ArrayList]::new()
-    if ($null -ne $Points) {
-        foreach ($point in $Points) {
-            [void]$path.Add([pscustomobject][ordered]@{
-                X = [int](Get-SnipRecordValue -InputObject $point -Name X -Required)
-                Y = [int](Get-SnipRecordValue -InputObject $point -Name Y -Required)
-            })
-        }
-    }
     $nextX = [int][math]::Round($X, 0, [MidpointRounding]::AwayFromZero)
     $nextY = [int][math]::Round($Y, 0, [MidpointRounding]::AwayFromZero)
-    if ($path.Count -gt 0) {
-        $last = $path[$path.Count - 1]
-        $deltaX = $nextX - [int]$last.X
-        $deltaY = $nextY - [int]$last.Y
+    if ($null -ne $Last) {
+        $deltaX = $nextX - [int]$Last.X
+        $deltaY = $nextY - [int]$Last.Y
         $threshold = [math]::Max(0.0, $MinimumDistance)
         if ((($deltaX * $deltaX) + ($deltaY * $deltaY)) -lt ($threshold * $threshold)) {
-            return $path.ToArray()
+            return $null
         }
     }
-    [void]$path.Add([pscustomobject][ordered]@{ X = $nextX; Y = $nextY })
-    $path.ToArray()
+    [pscustomobject][ordered]@{ X = $nextX; Y = $nextY }
 }
 
 # One source of truth for how hard Blur and Pixelate obscure, so the WPF preview
@@ -13879,10 +13881,10 @@ function Show-PreviewWindow {
                 End=[pscustomobject]@{ X=$P.X; Y=$P.Y }
             }
         } elseif ($Tool -eq 'pen') {
-            [pscustomobject][ordered]@{
-                Type='Points'
-                Points=@([pscustomobject]@{ X=$P.X; Y=$P.Y })
-            }
+            # A list the stroke appends to; the record is built once on commit.
+            $penPoints = [System.Collections.Generic.List[object]]::new()
+            $penPoints.Add([pscustomobject]@{ X=[int]$P.X; Y=[int]$P.Y })
+            [pscustomobject][ordered]@{ Type='Points'; Points=$penPoints }
         } else {
             [pscustomobject][ordered]@{
                 Type='Bounds'; X=$P.X; Y=$P.Y; Width=0.0; Height=0.0
@@ -13976,18 +13978,13 @@ function Show-PreviewWindow {
         if ($draft.Tool -eq 'pen') {
             # Sampled in canvas space so the min-distance filter stays honest at
             # any zoom; the record is converted to image space once on commit.
-            $before = @($draft.Candidate.Geometry.Points).Count
-            $draft.Candidate.Geometry = [pscustomobject][ordered]@{
-                Type='Points'
-                Points=@(Add-SnipFreehandPoint `
-                    -Points @($draft.Candidate.Geometry.Points) `
-                    -X $P.X -Y $P.Y -MinimumDistance 2.0)
-            }
-            $points = @($draft.Candidate.Geometry.Points)
-            if ($points.Count -ne $before) {
-                $last = $points[$points.Count - 1]
+            $points = $draft.Candidate.Geometry.Points
+            $sample = Get-SnipFreehandSample -Last $points[$points.Count - 1] `
+                -X $P.X -Y $P.Y -MinimumDistance 2.0
+            if ($null -ne $sample) {
+                $points.Add($sample)
                 $draft.Visual.Points.Add(
-                    [System.Windows.Point]::new([double]$last.X,[double]$last.Y))
+                    [System.Windows.Point]::new([double]$sample.X,[double]$sample.Y))
             }
             return
         }
@@ -14205,13 +14202,13 @@ function Show-PreviewWindow {
             return
         }
         if ($draft.Tool -eq 'pen') {
-            $canvasPoints = @($candidate.Geometry.Points)
-            $imagePoints = [System.Collections.ArrayList]::new()
-            foreach ($point in $canvasPoints) {
-                [void]$imagePoints.Add([pscustomobject]@{
-                    X = [int][math]::Max(0,[math]::Min($Bitmap.Width - 1,
+            $imagePoints = [System.Collections.Generic.List[object]]::new()
+            $maxX = $Bitmap.Width - 1; $maxY = $Bitmap.Height - 1
+            foreach ($point in $candidate.Geometry.Points) {
+                $imagePoints.Add([pscustomobject]@{
+                    X = [int][math]::Max(0,[math]::Min($maxX,
                         [math]::Round(([double]$point.X - $b.X) / $b.Scale)))
-                    Y = [int][math]::Max(0,[math]::Min($Bitmap.Height - 1,
+                    Y = [int][math]::Max(0,[math]::Min($maxY,
                         [math]::Round(([double]$point.Y - $b.Y) / $b.Scale)))
                 })
             }
