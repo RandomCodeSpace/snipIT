@@ -2886,16 +2886,27 @@ $script:SnipRemoteRedrawInterval = [timespan]::FromMilliseconds(33)
 $script:SnipOverlayLoggedMode = $null
 
 function Test-SnipRemoteSession {
-    # True when this process draws into a remote desktop session.
-    # SNIPIT_REMOTE_SESSION=1 / 0 forces the answer either way (the suite, and a
-    # user who wants the full overlay on a fast LAN session or the lean one
-    # locally); anything else falls through to the system's own answer, which is
-    # GetSystemMetrics(SM_REMOTESESSION) and covers Citrix as well as RDP.
+    # True when this process draws into a remote session. The first check that
+    # answers wins:
+    #   1. SNIPIT_REMOTE_SESSION=1 / 0 forces either answer (the suite, and a
+    #      user who wants the full overlay on a fast LAN session, or the lean
+    #      one locally); anything else falls through.
+    #   2. Citrix's own API, when wfapi64.dll is installed: WFGetActiveProtocol
+    #      for this session is 1 (ICA) or 2 (RDP).
+    #   3. SESSIONNAME starts with ICA- or RDP-.
+    #   4. GetSystemMetrics(SM_REMOTESESSION). It can miss single-session
+    #      Citrix desktop VDAs, which is why 2 and 3 come first.
+    #   5. WPF render tier 0 (no usable GPU, so every frame is software
+    #      rendered): a weak hint, but the lean overlay suits it either way.
+    # Each probe is injectable; one that throws or returns nothing is skipped.
     [CmdletBinding()]
     [OutputType([bool])]
     param(
         [AllowNull()] [AllowEmptyString()] [string]$Override = $env:SNIPIT_REMOTE_SESSION,
-        [scriptblock]$Probe = { [System.Windows.Forms.SystemInformation]::TerminalServerSession }
+        [scriptblock]$CitrixProtocol = { Get-SnipCitrixSessionProtocol },
+        [AllowNull()] [AllowEmptyString()] [string]$SessionName = $env:SESSIONNAME,
+        [scriptblock]$Probe = { [System.Windows.Forms.SystemInformation]::TerminalServerSession },
+        [scriptblock]$RenderTier = { [System.Windows.Media.RenderCapability]::Tier -shr 16 }
     )
 
     if (-not [string]::IsNullOrWhiteSpace($Override)) {
@@ -2903,12 +2914,20 @@ function Test-SnipRemoteSession {
         if ($value -match '^(?:1|true|yes|on)$') { return $true }
         if ($value -match '^(?:0|false|no|off)$') { return $false }
     }
-    try {
-        $output = @(& $Probe)
-        return ($output.Count -gt 0 -and [bool]$output[-1])
-    } catch {
-        return $false
+    $ask = {
+        param([scriptblock]$Check)
+        try {
+            $output = @(& $Check)
+            if ($output.Count -gt 0) { $output[-1] } else { $null }
+        } catch { $null }
     }
+    $protocol = & $ask $CitrixProtocol
+    if ($null -ne $protocol -and [int]$protocol -in 1, 2) { return $true }
+    if (-not [string]::IsNullOrWhiteSpace($SessionName) -and
+        $SessionName.Trim() -match '^(?:ICA|RDP)-') { return $true }
+    if ([bool](& $ask $Probe)) { return $true }
+    $tier = & $ask $RenderTier
+    $null -ne $tier -and [int]$tier -eq 0
 }
 
 function Get-SnipOverlayRedrawDecision {
@@ -8059,6 +8078,31 @@ public static class SnipCaptureNative {
         return key.ToString();
     }
 
+    // Citrix: the protocol of this session (0 console, 1 ICA, 2 RDP), or -1
+    // when wfapi64.dll is not installed. Loaded by hand: a [DllImport] of a
+    // missing library fails oddly from an in-memory Add-Type assembly.
+    [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+    delegate uint WFGetActiveProtocolProc(uint sessionId);
+    static WFGetActiveProtocolProc wfGetActiveProtocol;
+    static bool citrixProbed;
+    public static int GetCitrixProtocol() {
+        if (!citrixProbed) {
+            citrixProbed = true;
+            IntPtr library = IntPtr.Zero, export;
+            foreach (var candidate in new[] {
+                    "wfapi64.dll",
+                    System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), @"Citrix\System32\wfapi64.dll"),
+                    System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), @"Citrix\System32\wfapi64.dll") }) {
+                if (NativeLibrary.TryLoad(candidate, out library)) { break; }
+            }
+            if (library != IntPtr.Zero && NativeLibrary.TryGetExport(library, "WFGetActiveProtocol", out export)) {
+                wfGetActiveProtocol = Marshal.GetDelegateForFunctionPointer<WFGetActiveProtocolProc>(export);
+            }
+        }
+        if (wfGetActiveProtocol == null) { return -1; }
+        return (int)wfGetActiveProtocol(0xFFFFFFFF);
+    }
+
     // Blocks until DWM presents its next frame: after own windows are hidden,
     // the composed desktop the grab reads no longer contains them.
     [DllImport("dwmapi.dll")]
@@ -8084,6 +8128,14 @@ function Initialize-SnipCaptureNative {
         'System.Runtime', 'System.Collections', 'System.Runtime.InteropServices',
         'System.Threading', [Microsoft.Win32.SystemEvents].Assembly.Location)
     [SnipCaptureNative]::WatchDisplayChanges()
+}
+
+function Get-SnipCitrixSessionProtocol {
+    # WFGetActiveProtocol for this session, or $null without Citrix.
+    Initialize-SnipCaptureNative
+    $protocol = [SnipCaptureNative]::GetCitrixProtocol()
+    if ($protocol -lt 0) { return $null }
+    $protocol
 }
 
 function Get-SnipMonitorDescriptors {
