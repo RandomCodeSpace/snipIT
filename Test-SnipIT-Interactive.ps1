@@ -5571,9 +5571,52 @@ Describe 'Optional floating capture widget' {
             Should-Be $kit.State.CurrentPhysicalBounds.Y -358
         }.GetNewClosure() | Out-Null
 
-        Should-BeTrue ($positionCalls.Count -ge 5)
+        # Creation, Reveal, the conceal tick and Conceal move the window; the
+        # tick that found it already revealed does not.
+        Should-Be (@($positionCalls | ForEach-Object Y) -join ',') '-358,-140,-358,-358'
         Should-Be $positionCalls[0].X -1584
-        Should-Be $positionCalls[0].Y -358
+    }
+
+    It 'reads neither the topology nor SetWindowPos on a timer tick that changes nothing' {
+        $settings = Get-SnipDefaultSettings
+        $settings.WidgetVisible = $true
+        $topology = New-SnipDisplayTopology -RequestId widget-quiet-tick -MonitorDescriptors @(
+            [pscustomobject]@{ Id='Left'; X=-1920; Y=0; Width=1920; Height=1080; WorkX=-1920; WorkY=0; WorkWidth=1920; WorkHeight=1040; DpiX=96; DpiY=96; IsPrimary=$false },
+            [pscustomobject]@{ Id='Primary'; X=0; Y=0; Width=1920; Height=1080; WorkX=0; WorkY=0; WorkWidth=1920; WorkHeight=1040; DpiX=96; DpiY=96; IsPrimary=$true }
+        )
+        $pointer = [pscustomobject]@{ X=900; Y=600 }
+        $counts = @{ Topology = 0; Position = 0 }
+        $context = [pscustomobject]@{
+            Settings = $settings
+            SubmitRequest = { param($mode,$delay,$source,$monitorId) }
+            OpenSettings = { }
+            GetDisplayTopology = { $counts.Topology++; $topology }.GetNewClosure()
+            GetPointerPhysicalPosition = { $pointer }.GetNewClosure()
+            SetWidgetPosition = { param($hwnd,$bounds) $counts.Position++; $true }.GetNewClosure()
+        }
+
+        Show-FloatingWidget -Context $context -TestAction {
+            param($kit)
+            $topologyReads = $counts.Topology
+            $moves = $counts.Position
+            for ($tick = 0; $tick -lt 20; $tick++) { & $kit.TimerTick }
+            Should-Be $counts.Topology $topologyReads
+            Should-Be $counts.Position $moves
+            Should-Be $kit.State.Placement.MonitorId 'Primary'
+
+            # Moving to the other monitor re-places the widget there, once.
+            $pointer.X = -900
+            & $kit.TimerTick
+            & $kit.TimerTick
+            Should-Be $kit.State.Placement.MonitorId 'Left'
+            Should-Be $kit.State.CurrentPhysicalBounds.X ($kit.State.HiddenPhysicalBounds.X)
+            Should-Be $counts.Position ($moves + 1)
+            Should-Be $counts.Topology $topologyReads
+
+            # An explicit reveal rereads the topology.
+            & $kit.Reveal
+            Should-Be $counts.Topology ($topologyReads + 1)
+        }.GetNewClosure() | Out-Null
     }
 }
 

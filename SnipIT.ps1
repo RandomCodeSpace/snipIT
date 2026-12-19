@@ -15906,6 +15906,7 @@ function Show-FloatingWidget {
     finally { $reader.Dispose() }
     [void](Initialize-SnipWindowTheme -Window $window)
 
+    Initialize-SnipCaptureNative
     $widgetState = [pscustomobject]@{
         LastAnimationDuration = [timespan]::Zero
         Closed = $false
@@ -15917,27 +15918,62 @@ function Show-FloatingWidget {
         ShownPhysicalBounds = $null
         HiddenPhysicalBounds = $null
         CurrentPhysicalBounds = $null
+        Topology = $null
+        DisplayGeneration = [long]-1
+        PointerRegion = $null
     }
+    # Placement depends only on the topology and on which monitor (or gap, or
+    # outside) the pointer is on, so it is recomputed only when one of those
+    # changes: a display change bumps [SnipCaptureNative]::DisplayGeneration,
+    # and -Reload (explicit reveal / conceal) rereads the topology anyway.
     $refreshWidgetPlacement = {
-        param($PointerPhysicalPosition = $null)
-        $topology = & $topologyProvider
+        param($PointerPhysicalPosition = $null, [bool]$Reload = $true)
+        $generation = [SnipCaptureNative]::DisplayGeneration
+        if ($Reload -or $null -eq $widgetState.Topology -or
+            $generation -ne $widgetState.DisplayGeneration) {
+            $widgetState.Topology = & $topologyProvider
+            $widgetState.DisplayGeneration = $generation
+            $widgetState.PointerRegion = $null
+        }
+        $topology = $widgetState.Topology
         $pointer = if ($null -eq $PointerPhysicalPosition) {
             & $pointerProvider
         } else { $PointerPhysicalPosition }
-        $placement = Get-SnipWidgetPlacement -Topology $topology `
-            -PointerPhysicalPosition $pointer `
-            -LastValidMonitorId $widgetState.LastValidMonitorId
-        $pointerIsOnMonitor = $false
-        foreach ($descriptor in @($topology.Descriptors)) {
-            if ([double]$pointer.X -ge [double]$descriptor.X -and
-                [double]$pointer.X -lt ([double]$descriptor.X + [double]$descriptor.Width) -and
-                [double]$pointer.Y -ge [double]$descriptor.Y -and
-                [double]$pointer.Y -lt ([double]$descriptor.Y + [double]$descriptor.Height)) {
-                $pointerIsOnMonitor = $true
+        $pointerX = [double]$pointer.X
+        $pointerY = [double]$pointer.Y
+        # Region: the index of the monitor under the pointer, -1 in a gap
+        # between monitors, -2 outside the desktop.
+        $region = -1
+        $descriptors = $topology.Descriptors
+        for ($index = 0; $index -lt $descriptors.Count; $index++) {
+            $descriptor = $descriptors[$index]
+            if ($pointerX -ge [double]$descriptor.X -and
+                $pointerX -lt ([double]$descriptor.X + [double]$descriptor.Width) -and
+                $pointerY -ge [double]$descriptor.Y -and
+                $pointerY -lt ([double]$descriptor.Y + [double]$descriptor.Height)) {
+                $region = $index
                 break
             }
         }
+        $pointerIsOnMonitor = $region -ge 0
+        if (-not $pointerIsOnMonitor) {
+            $virtualBounds = $topology.VirtualPhysicalBounds
+            if (-not ($pointerX -ge [double]$virtualBounds.X -and
+                $pointerX -lt ([double]$virtualBounds.X + [double]$virtualBounds.Width) -and
+                $pointerY -ge [double]$virtualBounds.Y -and
+                $pointerY -lt ([double]$virtualBounds.Y + [double]$virtualBounds.Height))) {
+                $region = -2
+            }
+        }
+        if ($null -ne $widgetState.Placement -and $region -eq $widgetState.PointerRegion) {
+            return $widgetState.Placement
+        }
+
+        $placement = Get-SnipWidgetPlacement -Topology $topology `
+            -PointerPhysicalPosition $pointer `
+            -LastValidMonitorId $widgetState.LastValidMonitorId
         if ($pointerIsOnMonitor) { $widgetState.LastValidMonitorId = $placement.MonitorId }
+        $widgetState.PointerRegion = $region
 
         $scaleX = [double]$placement.Monitor.DpiX / 96.0
         $scaleY = [double]$placement.Monitor.DpiY / 96.0
@@ -16023,19 +16059,26 @@ function Show-FloatingWidget {
 
     $timer = [System.Windows.Threading.DispatcherTimer]::new()
     $timer.Interval = [timespan]::FromMilliseconds(150)
+    # Polls the pointer (there is no event for "the pointer reached the top
+    # edge"), and moves the window only when its target changes.
     $timerTickHandler = [EventHandler]{
         param($sender,$eventArgs)
         $position = & $pointerProvider
-        & $refreshWidgetPlacement $position | Out-Null
+        [void](& $refreshWidgetPlacement $position $false)
         $shownBounds = $widgetState.ShownPhysicalBounds
         $workArea = $widgetState.Placement.WorkAreaPhysicalBounds
-        if ([double]$position.Y -le ([double]$workArea.Y + 4.0) -and
+        $target = if ([double]$position.Y -le ([double]$workArea.Y + 4.0) -and
             [double]$position.X -ge [double]$shownBounds.X -and
             [double]$position.X -le ([double]$shownBounds.X + [double]$shownBounds.Width)) {
-            & $reveal
+            $shownBounds
         } elseif (-not $window.IsMouseOver -and
             [double]$position.Y -gt ([double]$shownBounds.Y + [double]$shownBounds.Height + 8.0)) {
-            & $conceal
+            $widgetState.HiddenPhysicalBounds
+        } else { $null }
+        if ($null -ne $target -and
+            -not [object]::ReferenceEquals($target, $widgetState.CurrentPhysicalBounds)) {
+            $widgetState.LastAnimationDuration = [timespan]::Zero
+            & $applyWidgetPosition $target
         }
     }.GetNewClosure()
     $timer.Add_Tick($timerTickHandler)
