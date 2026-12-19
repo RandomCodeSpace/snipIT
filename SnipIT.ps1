@@ -2228,13 +2228,22 @@ function Get-SnipNativeSource {
     (@($usings) + @('') + @($bodies)) -join "`n"
 }
 
-# The compiler's references, as file paths under $PSHOME. Never resolve them as
-# [SomeType].Assembly.Location: naming a WinForms type loads WinForms, and this
-# runs before the DPI awareness request, which must come before any UI assembly.
+# The compiler's references, as file paths: under $PSHOME first, else the host's
+# trusted platform assembly list. A PowerShell installed as a .NET tool keeps
+# WinForms and System.Drawing in the shared Microsoft.WindowsDesktop.App folder,
+# not under $PSHOME. Never resolve them as [SomeType].Assembly.Location: naming
+# a WinForms type loads WinForms, and this runs before the DPI awareness request,
+# which must come before any UI assembly. A reference found nowhere is an error
+# that names it.
 function Get-SnipNativeReferencePath {
     [CmdletBinding()]
     [OutputType([string[]])]
-    param()
+    param(
+        [string]$Root = $PSHOME,
+        [string[]]$PlatformAssembly = @(([AppContext]::GetData('TRUSTED_PLATFORM_ASSEMBLIES')) -split ';')
+    )
+
+    $missing = [System.Collections.Generic.List[string]]::new()
 
     foreach ($name in 'System.Windows.Forms', 'System.Windows.Forms.Primitives',
         'System.ComponentModel.Primitives', 'System.Drawing.Common',
@@ -2247,9 +2256,17 @@ function Get-SnipNativeReferencePath {
         'ref\System.Runtime.InteropServices', 'ref\System.Threading',
         # Parallel.For in the native overlay's snapshot copy (SnipOverlaySession).
         'ref\System.Threading.Tasks.Parallel') {
-        $path = Join-Path $PSHOME "$name.dll"
-        if ([System.IO.File]::Exists($path)) { $path }
+        $path = Join-Path $Root "$name.dll"
+        if (-not [System.IO.File]::Exists($path)) {
+            $file = ($name -replace '^ref\\') + '.dll'
+            $path = $PlatformAssembly | Where-Object { $_ -and [System.IO.Path]::GetFileName($_) -eq $file } |
+                Select-Object -First 1
+        }
+        if ($path -and [System.IO.File]::Exists($path)) { $path }
+        # GdiPlus only exists from .NET 10; earlier System.Drawing.Common stands alone.
+        elseif ($name -ne 'System.Private.Windows.GdiPlus') { $missing.Add("$name.dll") }
     }
+    if ($missing.Count) { throw "no file for the reference(s): $($missing -join ', ')" }
 }
 
 # Compiles every part in memory, once per process. The compile does not load the

@@ -3320,6 +3320,35 @@ It 'keeps each body intact and in order' {
 It 'loads nothing native in a -CoreOnly load' {
     ShouldBe $script:SnipNativeLoadResult $null
 }
+It 'finds the desktop references outside $PSHOME, as a .NET tool install needs' {
+    # $PSHOME-like folder with only the ref\ assemblies; the desktop ones live in a
+    # sibling folder known only through the platform assembly list.
+    $root = Join-Path ([System.IO.Path]::GetTempPath()) "snip-refs-$([guid]::NewGuid().ToString('N'))"
+    $home1 = Join-Path $root 'pshome'; $desktop = Join-Path $root 'desktop'
+    try {
+        New-Item -ItemType Directory -Path (Join-Path $home1 'ref'), $desktop | Out-Null
+        foreach ($name in 'System.Runtime', 'System.Collections', 'System.Runtime.InteropServices',
+            'System.Threading', 'System.Threading.Tasks.Parallel') {
+            Set-Content -LiteralPath (Join-Path $home1 "ref\$name.dll") -Value 'x'
+        }
+        $platform = foreach ($name in 'System.Windows.Forms', 'System.Windows.Forms.Primitives',
+            'System.ComponentModel.Primitives', 'System.Drawing.Common', 'System.Drawing.Primitives',
+            'System.Private.Windows.GdiPlus', 'System.Private.Windows.Core', 'Microsoft.Win32.SystemEvents') {
+            $file = Join-Path $desktop "$name.dll"; Set-Content -LiteralPath $file -Value 'x'; $file
+        }
+        $paths = @(Get-SnipNativeReferencePath -Root $home1 -PlatformAssembly $platform)
+        ShouldBe $paths.Count 13
+        foreach ($path in $paths) { ShouldBeTrue (Test-Path -LiteralPath $path -PathType Leaf) }
+        ShouldBeTrue ($paths -contains (Join-Path $desktop 'System.Drawing.Primitives.dll'))
+        # GdiPlus is .NET 10 only; without it the other twelve still resolve.
+        $older = @(Get-SnipNativeReferencePath -Root $home1 -PlatformAssembly @($platform -notmatch 'GdiPlus'))
+        ShouldBe $older.Count 12
+        # A name found nowhere is reported by name.
+        $message = try { Get-SnipNativeReferencePath -Root $home1 -PlatformAssembly @($platform[0]); '' } catch { $_.Exception.Message }
+        ShouldBeTrue ($message -match 'System\.Drawing\.Common\.dll')
+        ShouldBeTrue ($message -match 'System\.Private\.Windows\.Core\.dll')
+    } finally { Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue }
+}
 
 Describe 'Resolve-SnipMonitorDpi'
 It 'keeps the true per-monitor DPI when the process is per-monitor aware' {
