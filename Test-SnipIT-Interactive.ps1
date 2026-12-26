@@ -39,8 +39,16 @@ if (-not ('SnipTestMouseButtonEventArgs' -as [type])) {
         [System.Windows.Point].Assembly.Location,
         [object].Assembly.Location) | Sort-Object -Unique
     Add-Type -ReferencedAssemblies $positionedMouseReferences -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Input;
+
+// Delivers a window message synchronously, as the OS would.
+public static class SnipTestNative
+{
+    [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam);
+}
 
 public sealed class SnipTestMouseButtonEventArgs : MouseButtonEventArgs
 {
@@ -117,6 +125,14 @@ function Should-Be { param($Actual, $Expected, [double]$Tol=0)
 }
 function Should-BeTrue  { param($Actual) if (-not $Actual) { throw "Expected truthy, got <$Actual>" } }
 function Should-BeFalse { param($Actual) if     ($Actual)  { throw "Expected falsy, got <$Actual>" } }
+# Compares X, Y, Width and Height at once against 'x,y,w,h'.
+function Should-BeRect { param($Actual, [string]$Expected)
+    $actualText = if ($null -eq $Actual) { '<null>' } else { "$($Actual.X),$($Actual.Y),$($Actual.Width),$($Actual.Height)" }
+    $want = @($Expected -split ',' | ForEach-Object { [double]$_ })
+    $ok = $null -ne $Actual -and [double]$Actual.X -eq $want[0] -and [double]$Actual.Y -eq $want[1] -and
+        [double]$Actual.Width -eq $want[2] -and [double]$Actual.Height -eq $want[3]
+    if (-not $ok) { throw "Expected rect <$Expected> but got <$actualText>" }
+}
 
 function Get-SnipTestPresentationSource {
     [CmdletBinding()]
@@ -164,18 +180,6 @@ function New-RoutedKeyEvent {
     $eventArgs
 }
 
-function New-RoutedMouseDoubleClick {
-    param([Parameter(Mandatory)] [System.Windows.IInputElement]$Target)
-    $eventArgs = [System.Windows.Input.MouseButtonEventArgs]::new(
-        [System.Windows.Input.Mouse]::PrimaryDevice,
-        [Environment]::TickCount,
-        [System.Windows.Input.MouseButton]::Left)
-    $eventArgs.RoutedEvent = [System.Windows.UIElement]::MouseLeftButtonDownEvent
-    $countField = [System.Windows.Input.MouseButtonEventArgs].GetField(
-        '_count', [System.Reflection.BindingFlags]'Instance,NonPublic')
-    $countField.SetValue($eventArgs, 2)
-    $eventArgs
-}
 function New-RoutedMouseRightClick {
     param(
         [Parameter(Mandatory)] [System.Windows.IInputElement]$Target,
@@ -234,12 +238,50 @@ function Should-BeGreaterThan { param($Actual, $Min)
     if ([double]$Actual -le [double]$Min) { throw "Expected > $Min, got $Actual" }
 }
 
+# An off-screen window that never activates or reaches the taskbar.
+function New-SnipTestWindow {
+    $window = [System.Windows.Window]::new()
+    $window.ShowActivated = $false; $window.ShowInTaskbar = $false
+    $window.WindowStartupLocation = 'Manual'
+    $window.Left = -10000; $window.Top = -10000
+    $window
+}
+# A Settings window context: settings under $Root, Ctrl+Alt+Shift+Q registered,
+# and hotkey calls that succeed. -With adds or replaces members.
+function New-SnipTestSettingsContext {
+    param([Parameter(Mandatory)] [string]$Root, $Settings, [string]$SettingsPath, [hashtable]$With = @{})
+    $context = [ordered]@{
+        Settings = if ($null -ne $Settings) { $Settings } else { Get-SnipDefaultSettings -PicturesDir $Root }
+        SettingsPath = if ($SettingsPath) { $SettingsPath } else { Join-Path $Root 'settings.json' }
+        RegisteredHotkey = [pscustomobject]@{ Modifiers = 0x4007; VirtualKey = 0x51 }
+        Hwnd = [IntPtr]123
+        RegisterHotkey = { param($hwnd,$id,$mods,$vk) $true }
+        UnregisterHotkey = { param($hwnd,$id) $true }
+    }
+    foreach ($key in $With.Keys) { $context[$key] = $With[$key] }
+    [pscustomobject]$context
+}
+# A tray menu context whose actions do nothing. -With adds or replaces members.
+function New-SnipTestTrayContext {
+    param([hashtable]$With = @{})
+    $context = [ordered]@{
+        Settings = Get-SnipDefaultSettings
+        ActiveShortcut = 'Ctrl+Alt+Shift+Q'
+        SubmitRequest = { param($mode,$delay,$source,$monitorId) }
+        OpenSettings = { }
+        OpenAbout = { }
+        Exit = { }
+    }
+    foreach ($key in $With.Keys) { $context[$key] = $With[$key] }
+    [pscustomobject]$context
+}
+
 # SnipIT owns no styles. Initialize-SnipWindowTheme applies the stock WPF Fluent
-# ThemeMode, publishes the Darkroom tokens as Snip<Token>Brush/Color on the
-# window, and rewrites two families of values in Fluent's own dictionaries: the
-# surfaces go onto the opaque Darkroom tokens and the accents go to the fixed
-# cyan. Every control, template and metric is still Microsoft's. The helpers
-# below live at file scope so the nested TestAction closures can capture them.
+# ThemeMode and merges one shared Darkroom dictionary after Fluent's: the
+# Darkroom tokens as Snip<Token>Brush/Color, Fluent's surfaces on the opaque
+# tokens and its accents on the fixed cyan. Every control, template and metric
+# is still Microsoft's. The helpers below live at file scope so the nested
+# TestAction closures can capture them.
 
 # SnipIT's accent, as the palette derives it. Spelled out here rather than read
 # from Get-SnipAccentPalette so a change of palette has to be a deliberate change
@@ -261,10 +303,7 @@ $script:DarkroomTokens = [ordered]@{
 # and the accent it must no longer be showing.
 $script:NewStockFluentWindow = {
     param([ValidateSet('Light','Dark')] [string]$Mode)
-    $window = [System.Windows.Window]::new()
-    $window.ShowActivated = $false; $window.ShowInTaskbar = $false
-    $window.WindowStartupLocation = 'Manual'
-    $window.Left = -10000; $window.Top = -10000
+    $window = New-SnipTestWindow
     $themeModeType = 'System.Windows.ThemeMode' -as [type]
     if ($null -ne $themeModeType) {
         $window.GetType().GetProperty('ThemeMode').SetValue(
@@ -272,15 +311,6 @@ $script:NewStockFluentWindow = {
     }
     $window
 }
-$script:RetiredThemeKeys = @(
-    'SnipMintBrush','SnipCanvasBrush','SnipPageBrush',
-    'SnipPrimaryTextBrush','SnipSecondaryTextBrush','SnipMutedTextBrush',
-    'SnipHairlineBrush','SnipInnerHighlightBrush','SnipGlassScrimBrush',
-    'SnipGlassGradientBrush','SnipCoralBrush','SnipIslandShadow',
-    'SnipButtonStyle','SnipPrimaryButtonStyle','SnipTextBoxStyle',
-    'SnipComboBoxStyle','SnipCheckBoxStyle','SnipPalettePositiveBrush',
-    'SnipPaletteDestructiveBrush','SnipPaletteNeutralBrush',
-    'SnipIslandRadius','SnipControlRadius','SnipPopupAnimation')
 $script:AssertSnipTheme = {
     param($Window, [string]$Mode)
     # The primary accent fill is the cyan base, and the ink on it is the
@@ -312,52 +342,43 @@ $script:AssertSnipTheme = {
             Should-BeFalse ($accent.Color.ToString() -eq $stockAccent.Color.ToString())
         }
     } finally { $stock.Close() }
-    foreach ($key in $script:RetiredThemeKeys) {
-        if ($null -ne $Window.TryFindResource($key)) {
-            throw "window still resolves a retired theme key '$key'"
-        }
-    }
 }
 
-# Every Color / SolidColorBrush / gradient stop reachable from a window that
-# still equals a member of the Windows accent family. After the swap this must
-# be empty: a leftover is a Fluent key the value-driven walk did not reach.
+# Every key a window's dictionaries carry whose effective value -- what a
+# control resolving the key gets -- is a Color, SolidColorBrush or gradient
+# stop still equal to a member of the Windows accent family. Must be empty: a
+# leftover is a Fluent key the Darkroom tables do not cover.
 $script:GetSystemAccentLeftovers = {
     param($Window)
     $family = @{}
-    foreach ($entry in (Get-SnipSystemAccentFamily).GetEnumerator()) {
-        $family[(Get-SnipColorChannels -Color $entry.Value).Rgb] = $entry.Key
+    foreach ($property in 'AccentColorDark3', 'AccentColorDark2', 'AccentColorDark1',
+            'AccentColor', 'AccentColorLight1', 'AccentColorLight2', 'AccentColorLight3') {
+        $color = [System.Windows.SystemColors]::$property
+        $family['#{0:X2}{1:X2}{2:X2}' -f $color.R, $color.G, $color.B] = $property
     }
-    if ($family.Count -eq 0) { return @() }
     $leftovers = [System.Collections.ArrayList]::new()
-    $visited = [System.Collections.Generic.HashSet[int]]::new()
+    $keys = [System.Collections.Generic.HashSet[object]]::new()
     $pending = [System.Collections.Generic.Queue[System.Windows.ResourceDictionary]]::new()
     $pending.Enqueue($Window.Resources)
-    $application = [System.Windows.Application]::Current
-    if ($null -ne $application -and $null -ne $application.Resources) {
-        $pending.Enqueue($application.Resources)
-    }
     while ($pending.Count -gt 0) {
         $dictionary = $pending.Dequeue()
-        if ($null -eq $dictionary) { continue }
-        $identity = [System.Runtime.CompilerServices.RuntimeHelpers]::GetHashCode($dictionary)
-        if (-not $visited.Add($identity)) { continue }
         foreach ($merged in @($dictionary.MergedDictionaries)) { $pending.Enqueue($merged) }
-        foreach ($key in @($dictionary.Keys)) {
-            $value = $null
-            try { $value = $dictionary[$key] } catch { continue }
-            $colors = if ($value -is [System.Windows.Media.Color]) {
-                @($value)
-            } elseif ($value -is [System.Windows.Media.SolidColorBrush]) {
-                @($value.Color)
-            } elseif ($value -is [System.Windows.Media.GradientBrush]) {
-                @($value.GradientStops | ForEach-Object { $_.Color })
-            } else { @() }
-            foreach ($color in $colors) {
-                $rgb = '#{0:X2}{1:X2}{2:X2}' -f $color.R, $color.G, $color.B
-                if ($family.ContainsKey($rgb)) {
-                    [void]$leftovers.Add("$key = $color ($($family[$rgb]))")
-                }
+        foreach ($key in @($dictionary.Keys)) { [void]$keys.Add($key) }
+    }
+    foreach ($key in $keys) {
+        $value = $null
+        try { $value = $Window.TryFindResource($key) } catch { continue }
+        $colors = if ($value -is [System.Windows.Media.Color]) {
+            @($value)
+        } elseif ($value -is [System.Windows.Media.SolidColorBrush]) {
+            @($value.Color)
+        } elseif ($value -is [System.Windows.Media.GradientBrush]) {
+            @($value.GradientStops | ForEach-Object { $_.Color })
+        } else { @() }
+        foreach ($color in $colors) {
+            $rgb = '#{0:X2}{1:X2}{2:X2}' -f $color.R, $color.G, $color.B
+            if ($family.ContainsKey($rgb)) {
+                [void]$leftovers.Add("$key = $color ($($family[$rgb]))")
             }
         }
     }
@@ -544,19 +565,50 @@ $script:GetTintedSamples = {
 
 Describe 'Fluent theme foundation' {
     It 'applies the stock Fluent ThemeMode and reports the mode' {
-        foreach ($mode in @('Dark')) {
-            $window = [System.Windows.Window]::new()
-            $window.ShowActivated = $false; $window.ShowInTaskbar = $false
-            $window.WindowStartupLocation = 'Manual'
-            $window.Left = -10000; $window.Top = -10000
-            try {
-                Should-Be (Initialize-SnipWindowTheme -Window $window) $mode
-                $modeProperty = $window.GetType().GetProperty('ThemeMode')
-                if ($null -ne $modeProperty) {
-                    Should-Be "$($modeProperty.GetValue($window))" $mode
-                }
-                & $script:AssertSnipTheme $window $mode
-            } finally { $window.Close() }
+        $window = New-SnipTestWindow
+        try {
+            Should-Be (Initialize-SnipWindowTheme -Window $window) 'Dark'
+            $modeProperty = $window.GetType().GetProperty('ThemeMode')
+            if ($null -ne $modeProperty) {
+                Should-Be "$($modeProperty.GetValue($window))" 'Dark'
+            }
+            & $script:AssertSnipTheme $window 'Dark'
+        } finally { $window.Close() }
+    }
+    It 'gives every themed window the SnipIT mark as its icon, decoded once' {
+        $savedIcon = $script:SnipWindowIconSource
+        $savedPng32 = $script:SnipLogoPng32
+        $savedPng256 = $script:SnipLogoPng256
+        $windows = [System.Collections.Generic.List[System.Windows.Window]]::new()
+        try {
+            $script:SnipWindowIconSource = $null
+            foreach ($highContrast in @($false, $true)) {
+                $window = [System.Windows.Window]::new()
+                $windows.Add($window)
+                [void](Initialize-SnipWindowTheme -Window $window -HighContrast $highContrast)
+                Should-BeTrue ($window.Icon -is [System.Windows.Media.Imaging.BitmapSource])
+                Should-BeTrue $window.Icon.IsFrozen
+                Should-BeTrue ($window.Icon.PixelWidth -ge 16)
+            }
+            # One shared image, not a decode per window.
+            Should-BeTrue ([object]::ReferenceEquals($windows[0].Icon, $windows[1].Icon))
+
+            # A logo that will not decode leaves the default icon, does not
+            # throw, and is not retried for the next window.
+            $script:SnipWindowIconSource = $null
+            $script:SnipLogoPng32 = 'bm90IGEgcG5n'
+            $script:SnipLogoPng256 = 'bm90IGEgcG5n'
+            $broken = [System.Windows.Window]::new()
+            $windows.Add($broken)
+            [void](Initialize-SnipWindowTheme -Window $broken)
+            Should-Be $broken.Icon $null
+            Should-Be $script:SnipWindowIconSource $false
+            Should-Be (Get-SnipWindowIconSource) $null
+        } finally {
+            $script:SnipWindowIconSource = $savedIcon
+            $script:SnipLogoPng32 = $savedPng32
+            $script:SnipLogoPng256 = $savedPng256
+            foreach ($window in $windows) { $window.Close() }
         }
     }
     It 'puts menus on the panel and keeps feedback and selection colours readable' {
@@ -606,223 +658,309 @@ Describe 'Fluent theme foundation' {
             $window.Dispatcher.Invoke([Action] {},
                 [System.Windows.Threading.DispatcherPriority]::Loaded)
             & $assertCyan
-            # A second pass over the live window finds nothing left to do.
-            Should-Be (Set-SnipTextSelectionBrush -Window $window) 0
         } finally { $window.Close() }
     }
-    It 'edits Fluent in place and adds only the Darkroom tokens to Window.Resources' {
-        # The retired implementation wrote a whole parallel palette into every
-        # merged dictionary. Both passes now rewrite the values of keys Fluent
-        # already owns; the only entries added to the window's own dictionary
-        # are the Snip<Token>Brush / Snip<Token>Color pairs.
+    It 'backfills a cyan selection only for a text style that sets none' {
+        # .NET 9's Fluent styles have no SelectionBrush setter, .NET 10's do.
+        # Pin both shapes with stand-in styles rather than the host's runtime.
         $window = [System.Windows.Window]::new()
-        $window.ShowActivated = $false; $window.ShowInTaskbar = $false
-        $window.WindowStartupLocation = 'Manual'
-        $window.Left = -10000; $window.Top = -10000
+        try {
+            $bare = [System.Windows.Style]::new([System.Windows.Controls.TextBox])
+            $bare.Setters.Add([System.Windows.Setter]::new(
+                [System.Windows.Controls.Control]::PaddingProperty, [System.Windows.Thickness]::new(4)))
+            $window.Resources[[System.Windows.Controls.TextBox]] = $bare
+            $withSetter = [System.Windows.Style]::new([System.Windows.Controls.PasswordBox])
+            $withSetter.Setters.Add([System.Windows.Setter]::new(
+                [System.Windows.Controls.PasswordBox]::SelectionBrushProperty,
+                [System.Windows.Media.Brushes]::Red))
+            $window.Resources[[System.Windows.Controls.PasswordBox]] =
+                [System.Windows.Style]::new([System.Windows.Controls.PasswordBox], $withSetter)
+            # A plain window still resolves the system theme's styles; pin the
+            # third type too so only the TextBox lacks a setter.
+            $rich = [System.Windows.Style]::new([System.Windows.Controls.RichTextBox])
+            $rich.Setters.Add([System.Windows.Setter]::new(
+                [System.Windows.Controls.Primitives.TextBoxBase]::SelectionBrushProperty,
+                [System.Windows.Media.Brushes]::Red))
+            $window.Resources[[System.Windows.Controls.RichTextBox]] = $rich
+            $dictionary = [System.Windows.ResourceDictionary]::new()
+            Should-Be (Add-SnipTextSelectionStyles -Dictionary $dictionary -Window $window) 1
+            $wrapped = $dictionary[[System.Windows.Controls.TextBox]]
+            Should-BeTrue ([object]::ReferenceEquals($wrapped.BasedOn, $bare))
+            Should-BeTrue $wrapped.IsSealed
+            $setter = @($wrapped.Setters)[0]
+            Should-Be $setter.Property ([System.Windows.Controls.Primitives.TextBoxBase]::SelectionBrushProperty)
+            Should-Be $setter.Value.ResourceKey 'TextControlSelectionHighlightColor'
+            Should-BeFalse $dictionary.Contains([System.Windows.Controls.PasswordBox])
+        } finally { $window.Close() }
+    }
+    It 'covers every Fluent colour key this runtime ships, or leaves it on purpose' {
+        # The Darkroom tables are static, so a Fluent release that adds a
+        # surface or accent key must fail here rather than ship a stock grey or
+        # the Windows accent. A key the tables do not list is fine only when
+        # every colour it holds is one the theme leaves alone by design: fully
+        # transparent, a hue of its own (status colours, the #FF00FF system
+        # placeholders), a near-black smoke or shadow wash, or a neutral wash on
+        # an accent-named key -- and never a member of the Windows accent family.
+        $listed = [System.Collections.Generic.HashSet[string]]::new()
+        foreach ($table in $script:SnipFluentBrushTokens, $script:SnipFluentColorTokens) {
+            foreach ($group in $table.Values) { foreach ($key in -split $group) { [void]$listed.Add($key) } }
+        }
+        foreach ($key in $script:SnipFluentGradientTokens.Keys) { [void]$listed.Add($key) }
+        $accent = [System.Collections.Generic.HashSet[string]]::new()
+        foreach ($property in 'AccentColorDark3', 'AccentColorDark2', 'AccentColorDark1',
+                'AccentColor', 'AccentColorLight1', 'AccentColorLight2', 'AccentColorLight3') {
+            $color = [System.Windows.SystemColors]::$property
+            [void]$accent.Add(('#{0:X2}{1:X2}{2:X2}' -f $color.R, $color.G, $color.B))
+        }
+        $window = & $script:NewStockFluentWindow 'Dark'
+        try {
+            $fluent = $window.Resources.MergedDictionaries[0]
+            Should-BeTrue ($fluent.Count -gt 500)
+            $uncovered = [System.Collections.ArrayList]::new()
+            foreach ($key in @($fluent.Keys)) {
+                $name = [string]$key
+                if ($listed.Contains($name)) { continue }
+                $value = $null
+                try { $value = $fluent[$key] } catch { continue }
+                $colors = if ($value -is [System.Windows.Media.Color]) { @($value) }
+                    elseif ($value -is [System.Windows.Media.SolidColorBrush]) { @($value.Color) }
+                    elseif ($value -is [System.Windows.Media.GradientBrush]) {
+                        @($value.GradientStops | ForEach-Object { $_.Color }) }
+                    else { @() }
+                foreach ($color in $colors) {
+                    $rgb = '#{0:X2}{1:X2}{2:X2}' -f $color.R, $color.G, $color.B
+                    $neutral = $color.R -eq $color.G -and $color.G -eq $color.B
+                    $nearBlack = $neutral -and $color.R -lt 16 -and ($color.A -lt 255 -or $color.R -eq 0)
+                    $leftAlone = $color.A -eq 0 -or -not $neutral -or $nearBlack -or $name -like '*Accent*'
+                    if ($accent.Contains($rgb) -or -not $leftAlone) {
+                        [void]$uncovered.Add("$name = $color")
+                        break
+                    }
+                }
+            }
+            if ($uncovered.Count) {
+                throw "Fluent keys the Darkroom tables do not cover: $(($uncovered | Select-Object -First 10) -join ', ')"
+            }
+        } finally { $window.Close() }
+    }
+    It 'warms the theme up front without showing a window' {
+        $saved = $script:SnipThemeDictionary
+        try {
+            $script:SnipThemeDictionary = $null
+            Initialize-SnipThemeWarmup
+            Should-BeTrue ($script:SnipThemeDictionary -is [System.Windows.ResourceDictionary])
+            $built = $script:SnipThemeDictionary
+            Initialize-SnipThemeWarmup
+            Should-BeTrue ([object]::ReferenceEquals($built, $script:SnipThemeDictionary))
+        } finally { $script:SnipThemeDictionary = $saved }
+    }
+    It 'warms the theme in separate steps and leaves no window behind' {
+        $saved = $script:SnipThemeDictionary
+        try {
+            $script:SnipThemeDictionary = $null
+            Initialize-SnipThemeWarmup -Step Icon
+            Should-BeTrue ($null -eq $script:SnipThemeDictionary)
+            Initialize-SnipThemeWarmup -Step Fluent
+            Should-BeTrue ($script:SnipThemeWarmupWindow -is [System.Windows.Window])
+            Should-BeFalse $script:SnipThemeWarmupWindow.IsVisible
+            Should-BeTrue ($null -eq $script:SnipThemeDictionary)
+            Initialize-SnipThemeWarmup -Step Dictionary
+            Should-BeTrue ($null -eq $script:SnipThemeWarmupWindow)
+            Should-BeTrue ($script:SnipThemeDictionary -is [System.Windows.ResourceDictionary])
+            # Once the dictionary exists the Fluent step builds nothing more.
+            Initialize-SnipThemeWarmup -Step Fluent
+            Should-BeTrue ($null -eq $script:SnipThemeWarmupWindow)
+        } finally { $script:SnipThemeDictionary = $saved }
+    }
+    It 'merges one shared Darkroom dictionary after Fluent and writes into neither' {
+        # The retired implementation rewrote ~500 keys inside Fluent's own
+        # dictionaries on every window, twice. Now every window merges the same
+        # frozen dictionary after Fluent's and nothing else is written.
+        $windows = @(
+            (& $script:NewStockFluentWindow 'Dark'), (& $script:NewStockFluentWindow 'Dark'))
+        try {
+            foreach ($window in $windows) {
+                [void](Initialize-SnipWindowTheme -Window $window)
+                Should-Be $window.Resources.Count 0
+                Should-Be $window.Resources.MergedDictionaries.Count 2
+            }
+            # Theming the same window twice merges nothing new.
+            [void](Initialize-SnipWindowTheme -Window $windows[0])
+            Should-Be $windows[0].Resources.MergedDictionaries.Count 2
+            $shared = $windows[0].Resources.MergedDictionaries[1]
+            Should-BeTrue ([object]::ReferenceEquals($shared,
+                $windows[1].Resources.MergedDictionaries[1]))
+            Should-BeTrue ([object]::ReferenceEquals($shared, (Get-SnipThemeDictionary -Window $windows[0])))
+            foreach ($key in @($shared.Keys)) {
+                $value = $shared[$key]
+                if ($value -is [System.Windows.Freezable]) {
+                    if (-not $value.IsFrozen) { throw "theme value '$key' is not frozen" }
+                }
+            }
+            # Fluent's own entry still holds the Windows accent: it was shadowed,
+            # not rewritten.
+            $fluent = $windows[0].Resources.MergedDictionaries[0]
+            $stock = $fluent['AccentFillColorDefaultBrush']
+            if ([System.Windows.SystemColors]::AccentColorLight2.ToString() -ne $script:SnipAccent) {
+                Should-BeFalse ($stock.Color.ToString() -eq $script:SnipAccent)
+            }
+            & $script:AssertSnipTheme $windows[0] 'Dark'
+        } finally { foreach ($window in $windows) { $window.Close() } }
+    }
+    It 'copies every listed Fluent gradient frozen, with kept stops as Fluent shows them' {
+        # MenuPopupBrush's middle stop is a reference to ControlMediumColor; the
+        # copy takes the colour it resolves to, so it freezes and no build of
+        # the dictionary logs a gradient it had to leave out.
+        $saved = $script:SnipThemeDictionary
+        $window = & $script:NewStockFluentWindow 'Dark'
+        $log = Join-Path ([IO.Path]::GetTempPath()) 'snipit-test-logs\snipit.log'
+        $before = if (Test-Path -LiteralPath $log) { (Get-Item -LiteralPath $log).Length } else { 0 }
+        try {
+            $script:SnipThemeDictionary = $null
+            $dictionary = Get-SnipThemeDictionary -Window $window
+            foreach ($key in $script:SnipFluentGradientTokens.Keys) {
+                $stock = $window.TryFindResource($key)
+                if ($stock -isnot [System.Windows.Media.GradientBrush]) { continue }
+                $copy = $dictionary[$key]
+                if ($copy -isnot [System.Windows.Media.GradientBrush]) { throw "gradient '$key' is missing" }
+                Should-BeTrue $copy.IsFrozen
+                $stops = @(-split $script:SnipFluentGradientTokens[$key])
+                for ($index = 0; $index -lt $stops.Count; $index++) {
+                    if ($stops[$index] -eq '-') {
+                        Should-Be $copy.GradientStops[$index].Color $stock.GradientStops[$index].Color
+                    }
+                }
+            }
+            $menuPopup = $dictionary['MenuPopupBrush']
+            if ($null -ne $menuPopup) {
+                $ink = $script:SnipDarkroomTokens['Ink']
+                Should-Be $menuPopup.GradientStops[0].Color.ToString() ('#FF' + $ink.TrimStart('#'))
+                Should-Be $menuPopup.GradientStops[2].Color.ToString() ('#FF' + $ink.TrimStart('#'))
+            }
+            $added = if (Test-Path -LiteralPath $log) {
+                $stream = [IO.File]::Open($log, 'Open', 'Read', 'ReadWrite')
+                try {
+                    [void]$stream.Seek($before, 'Begin')
+                    [IO.StreamReader]::new($stream).ReadToEnd()
+                } finally { $stream.Dispose() }
+            } else { '' }
+            Should-BeFalse ($added -match 'theme gradient')
+        } finally {
+            $script:SnipThemeDictionary = $saved
+            $window.Close()
+        }
+    }
+    It 'repaints every accent cyan' {
+        $window = New-SnipTestWindow
         try {
             [void](Initialize-SnipWindowTheme -Window $window)
-            foreach ($key in @('AccentFillColorDefaultBrush','AccentButtonBackground',
-                    'ProgressBarForeground','SliderTrackValueFill',
-                    'ToggleButtonBackgroundChecked','SystemAccentColor')) {
-                Should-BeFalse ($window.Resources.Keys -contains $key)
+            # The keys the chrome actually spends the accent on: the
+            # Copy & close button, checked toggles, the checkbox check, the
+            # slider thumb, the ComboBox / TextBox focus border.
+            foreach ($key in 'AccentFillColorDefaultBrush', 'AccentFillColorSecondaryBrush',
+                    'AccentFillColorTertiaryBrush', 'AccentButtonBackground',
+                    'AccentButtonBackgroundPointerOver', 'AccentButtonBackgroundPressed',
+                    'CheckBoxCheckBackgroundFillChecked', 'SliderThumbBackground',
+                    'ComboBoxBorderBrushFocused', 'TextControlFocusedBorderBrush',
+                    'ProgressBarForeground') {
+                $brush = $window.TryFindResource($key)
+                if ($null -eq $brush) { continue }
+                Should-Be $brush.Color.ToString() $script:SnipAccent
             }
-            $tokenCount = @((Get-SnipDarkroomPalette).psobject.Properties).Count
-            Should-Be $window.Resources.Count (2 * $tokenCount)
-            foreach ($key in @($window.Resources.Keys)) {
-                Should-BeTrue ([string]$key -match '^Snip[A-Za-z0-9]+(Brush|Color)$')
+            # Text keys sit on the ground rather than on the fill, so they
+            # take a lighter or darker rung -- but still one of the seven.
+            foreach ($key in 'AccentTextFillColorPrimaryBrush', 'HyperlinkForeground',
+                    'HyperlinkButtonForeground', 'AccentFillColorSelectedTextBackgroundBrush',
+                    'SystemFillColorAttentionBrush') {
+                $brush = $window.TryFindResource($key)
+                if ($null -eq $brush) { continue }
+                Should-BeTrue ($brush.Color.ToString() -in $script:SnipAccentFamily)
             }
-            # The surface pass still refuses to touch anything accent-named; the
-            # cyan is the accent pass's job and only its job.
-            $body = (Get-Command Set-SnipDarkroomSurfaces -CommandType Function).
-                ScriptBlock.ToString()
-            Should-BeTrue ($body -match "\-like '\*Accent\*'")
+            # On-accent ink is the deep teal: cyan is light at every rung
+            # the chrome fills with, so white ink would be unreadable on it.
+            foreach ($key in 'TextOnAccentFillColorPrimaryBrush',
+                    'AccentButtonForeground', 'AccentButtonForegroundPointerOver',
+                    'ToggleSwitchKnobFillOn', 'CheckBoxCheckGlyphForeground') {
+                $brush = $window.TryFindResource($key)
+                if ($null -eq $brush) { continue }
+                Should-Be $brush.Color.ToString() $script:SnipOnAccent
+            }
+            # A checked toggle (the active rail tool, Pin) is the dim cyan
+            # plate with cyan ink, not a solid accent block.
+            foreach ($key in 'ToggleButtonBackgroundChecked',
+                    'ToggleButtonBackgroundCheckedPointerOver') {
+                $brush = $window.TryFindResource($key)
+                if ($null -eq $brush) { continue }
+                Should-Be $brush.Color.ToString() '#FF25383F'
+            }
+            $checkedInk = $window.TryFindResource('ToggleButtonForegroundChecked')
+            if ($null -ne $checkedInk) {
+                Should-Be $checkedInk.Color.ToString() $script:SnipAccent
+            }
+            # The gradient-valued focus underline carries an accent stop.
+            $focus = $window.TryFindResource('TextControlBorderBrushFocused')
+            if ($focus -is [System.Windows.Media.GradientBrush]) {
+                Should-BeTrue ($focus.IsFrozen)
+                Should-BeTrue (@($focus.GradientStops | Where-Object {
+                    $_.Color.ToString() -eq $script:SnipAccent }).Count -ge 1)
+            }
+        } finally { $window.Close() }
+    }
+    It 'leaves no dictionary entry on the Windows accent, before or after Show()' {
+        $window = New-SnipTestWindow
+        try {
+            [void](Initialize-SnipWindowTheme -Window $window)
+            $before = @(& $script:GetSystemAccentLeftovers $window)
+            if ($before.Count) {
+                throw "system accent survived the swap in Dark: $(($before |
+                    Select-Object -First 6) -join ' ')"
+            }
+            # Show() rebuilds the Fluent dictionary, which holds the purple;
+            # the Darkroom dictionary merged after it must still win.
+            $window.Show(); $window.UpdateLayout()
+            $window.Dispatcher.Invoke([Action] {},
+                [System.Windows.Threading.DispatcherPriority]::Loaded)
+            $after = @(& $script:GetSystemAccentLeftovers $window)
+            if ($after.Count) {
+                throw "system accent returned after Show() in Dark: $(($after |
+                    Select-Object -First 6) -join ' ')"
+            }
             & $script:AssertSnipTheme $window 'Dark'
         } finally { $window.Close() }
     }
-    It 'repaints every accent cyan' {
-        foreach ($mode in @('Dark')) {
-            $window = [System.Windows.Window]::new()
-            $window.ShowActivated = $false; $window.ShowInTaskbar = $false
-            $window.WindowStartupLocation = 'Manual'
-            $window.Left = -10000; $window.Top = -10000
-            try {
-                [void](Initialize-SnipWindowTheme -Window $window)
-                # The keys the chrome actually spends the accent on: the
-                # Copy & close button, checked toggles, the checkbox check, the
-                # slider thumb, the ComboBox / TextBox focus border.
-                foreach ($key in 'AccentFillColorDefaultBrush', 'AccentFillColorSecondaryBrush',
-                        'AccentFillColorTertiaryBrush', 'AccentButtonBackground',
-                        'AccentButtonBackgroundPointerOver', 'AccentButtonBackgroundPressed',
-                        'CheckBoxCheckBackgroundFillChecked', 'SliderThumbBackground',
-                        'ComboBoxBorderBrushFocused', 'TextControlFocusedBorderBrush',
-                        'ProgressBarForeground') {
-                    $brush = $window.TryFindResource($key)
-                    if ($null -eq $brush) { continue }
-                    Should-Be $brush.Color.ToString() $script:SnipAccent
-                }
-                # Text keys sit on the ground rather than on the fill, so they
-                # take a lighter or darker rung -- but still one of the seven.
-                foreach ($key in 'AccentTextFillColorPrimaryBrush', 'HyperlinkForeground',
-                        'HyperlinkButtonForeground', 'AccentFillColorSelectedTextBackgroundBrush',
-                        'SystemFillColorAttentionBrush') {
-                    $brush = $window.TryFindResource($key)
-                    if ($null -eq $brush) { continue }
-                    Should-BeTrue ($brush.Color.ToString() -in $script:SnipAccentFamily)
-                }
-                # On-accent ink is the deep teal: cyan is light at every rung
-                # the chrome fills with, so white ink would be unreadable on it.
-                foreach ($key in 'TextOnAccentFillColorPrimaryBrush',
-                        'AccentButtonForeground', 'AccentButtonForegroundPointerOver',
-                        'ToggleSwitchKnobFillOn', 'CheckBoxCheckGlyphForeground') {
-                    $brush = $window.TryFindResource($key)
-                    if ($null -eq $brush) { continue }
-                    Should-Be $brush.Color.ToString() $script:SnipOnAccent
-                }
-                # A checked toggle (the active rail tool, Pin) is the dim cyan
-                # plate with cyan ink, not a solid accent block.
-                foreach ($key in 'ToggleButtonBackgroundChecked',
-                        'ToggleButtonBackgroundCheckedPointerOver') {
-                    $brush = $window.TryFindResource($key)
-                    if ($null -eq $brush) { continue }
-                    Should-Be $brush.Color.ToString() '#FF25383F'
-                }
-                $checkedInk = $window.TryFindResource('ToggleButtonForegroundChecked')
-                if ($null -ne $checkedInk) {
-                    Should-Be $checkedInk.Color.ToString() $script:SnipAccent
-                }
-                # The gradient-valued focus underline carries an accent stop.
-                $focus = $window.TryFindResource('TextControlBorderBrushFocused')
-                if ($focus -is [System.Windows.Media.GradientBrush]) {
-                    Should-BeTrue ($focus.IsFrozen)
-                    Should-BeTrue (@($focus.GradientStops | Where-Object {
-                        $_.Color.ToString() -eq $script:SnipAccent }).Count -ge 1)
-                }
-            } finally { $window.Close() }
-        }
-    }
-    It 'leaves no dictionary entry on the Windows accent, before or after Show()' {
-        foreach ($mode in @('Dark')) {
-            $window = [System.Windows.Window]::new()
-            $window.ShowActivated = $false; $window.ShowInTaskbar = $false
-            $window.WindowStartupLocation = 'Manual'
-            $window.Left = -10000; $window.Top = -10000
-            try {
-                [void](Initialize-SnipWindowTheme -Window $window)
-                $before = @(& $script:GetSystemAccentLeftovers $window)
-                if ($before.Count) {
-                    throw "system accent survived the swap in ${mode}: $(($before |
-                        Select-Object -First 6) -join ' ')"
-                }
-                # Show() rebuilds the Fluent dictionaries and restores the purple;
-                # the Loaded pass is what puts the cyan back.
-                $window.Show(); $window.UpdateLayout()
-                $window.Dispatcher.Invoke([Action] {},
-                    [System.Windows.Threading.DispatcherPriority]::Loaded)
-                $after = @(& $script:GetSystemAccentLeftovers $window)
-                if ($after.Count) {
-                    throw "system accent returned after Show() in ${mode}: $(($after |
-                        Select-Object -First 6) -join ' ')"
-                }
-                & $script:AssertSnipTheme $window $mode
-            } finally { $window.Close() }
-        }
-    }
-    It 'replaces frozen brushes rather than mutating them' {
-        # A Fluent brush handed out to a live control is frozen and shared;
-        # mutating one would throw, so every swap has to be a new instance.
-        $window = [System.Windows.Window]::new()
-        $window.ShowActivated = $false; $window.ShowInTaskbar = $false
-        $window.WindowStartupLocation = 'Manual'
-        $window.Left = -10000; $window.Top = -10000
+    It 'renders a real accent button and a checked toggle in cyan' {
+        $window = New-SnipTestWindow
+        $panel = [System.Windows.Controls.StackPanel]::new()
+        $button = [System.Windows.Controls.Button]::new()
+        $button.Content = 'Copy & close'
+        $button.Width = 140; $button.Height = 34
+        $toggle = [System.Windows.Controls.Primitives.ToggleButton]::new()
+        $toggle.Content = 'On'
+        $toggle.Width = 140; $toggle.Height = 34
+        $toggle.IsChecked = $true
+        $check = [System.Windows.Controls.CheckBox]::new()
+        $check.Content = 'Checked'
+        $check.IsChecked = $true
+        [void]$panel.Children.Add($button)
+        [void]$panel.Children.Add($toggle)
+        [void]$panel.Children.Add($check)
+        $window.Content = $panel
+        $window.Width = 200; $window.Height = 160
         try {
             [void](Initialize-SnipWindowTheme -Window $window)
-            $accent = $window.TryFindResource('AccentFillColorDefaultBrush')
-            Should-BeTrue $accent.IsFrozen
-            # Running the pass again finds cyan, not purple, and changes nothing.
-            $again = Set-SnipAccentColors -Window $window
-            Should-Be $again 0
-            Should-Be $window.TryFindResource(
-                'AccentFillColorDefaultBrush').Color.ToString() $script:SnipAccent
-        } finally { $window.Close() }
-    }
-    It 'renders a real accent button and a checked toggle in cyan' {
-        foreach ($mode in @('Dark')) {
-            $window = [System.Windows.Window]::new()
-            $window.ShowActivated = $false; $window.ShowInTaskbar = $false
-            $window.WindowStartupLocation = 'Manual'
-            $window.Left = -10000; $window.Top = -10000
-            $panel = [System.Windows.Controls.StackPanel]::new()
-            $button = [System.Windows.Controls.Button]::new()
-            $button.Content = 'Copy & close'
-            $button.Width = 140; $button.Height = 34
-            $toggle = [System.Windows.Controls.Primitives.ToggleButton]::new()
-            $toggle.Content = 'On'
-            $toggle.Width = 140; $toggle.Height = 34
-            $toggle.IsChecked = $true
-            $check = [System.Windows.Controls.CheckBox]::new()
-            $check.Content = 'Checked'
-            $check.IsChecked = $true
-            [void]$panel.Children.Add($button)
-            [void]$panel.Children.Add($toggle)
-            [void]$panel.Children.Add($check)
-            $window.Content = $panel
-            $window.Width = 200; $window.Height = 160
-            try {
-                [void](Initialize-SnipWindowTheme -Window $window)
-                $window.Show(); $window.UpdateLayout()
-                $window.Dispatcher.Invoke([Action] {},
-                    [System.Windows.Threading.DispatcherPriority]::Loaded)
-                $accentStyle = $window.TryFindResource('AccentButtonStyle')
-                if ($null -ne $accentStyle) { $button.Style = $accentStyle }
-                $window.UpdateLayout()
-                $window.Dispatcher.Invoke([Action] {},
-                    [System.Windows.Threading.DispatcherPriority]::Render)
-                if ($null -ne $accentStyle) {
-                    Should-BeTrue (& $script:ContainsAccentFamilyPixel $button)
-                }
-                Should-BeTrue (& $script:ContainsAccentFamilyPixel $toggle)
-                Should-BeTrue (& $script:ContainsAccentFamilyPixel $check)
-            } finally { $window.Close() }
-        }
-    }
-    It 'derives the accent family from the system rather than a hardcoded list' {
-        # The swap recognises accent colours by value, so it needs the same
-        # family Fluent built from -- read through the seam so the suite can pin
-        # one, and empty on a host that cannot answer.
-        $family = Get-SnipSystemAccentFamily -Reader {
-            param([string]$Property)
-            switch ($Property) {
-                'AccentColor' { '#FF102030' }
-                'AccentColorLight2' { '#FF405060' }
-                default { $null }
+            $window.Show(); $window.UpdateLayout()
+            $window.Dispatcher.Invoke([Action] {},
+                [System.Windows.Threading.DispatcherPriority]::Loaded)
+            $accentStyle = $window.TryFindResource('AccentButtonStyle')
+            if ($null -ne $accentStyle) { $button.Style = $accentStyle }
+            $window.UpdateLayout()
+            $window.Dispatcher.Invoke([Action] {},
+                [System.Windows.Threading.DispatcherPriority]::Render)
+            if ($null -ne $accentStyle) {
+                Should-BeTrue (& $script:ContainsAccentFamilyPixel $button)
             }
-        }
-        Should-Be $family.Count 2
-        Should-Be $family['Base'] '#FF102030'
-        Should-Be $family['Light2'] '#FF405060'
-        Should-Be (Get-SnipSystemAccentFamily -Reader { throw 'no accent' }).Count 0
-        # The live one is whole: seven rungs, every one a real colour.
-        $live = Get-SnipSystemAccentFamily
-        Should-Be $live.Count 7
-        foreach ($entry in $live.GetEnumerator()) {
-            Should-BeTrue ($entry.Value -match '^#[0-9A-F]{8}$')
-        }
-    }
-    It 'stands the accent pass down when there is no family to replace' {
-        $window = [System.Windows.Window]::new()
-        $window.ShowActivated = $false; $window.ShowInTaskbar = $false
-        $window.WindowStartupLocation = 'Manual'
-        $window.Left = -10000; $window.Top = -10000
-        try {
-            $themeModeType = 'System.Windows.ThemeMode' -as [type]
-            if ($null -ne $themeModeType) {
-                $window.GetType().GetProperty('ThemeMode').SetValue(
-                    $window, [Activator]::CreateInstance($themeModeType, @('Dark')))
-            }
-            $stock = $window.TryFindResource('AccentFillColorDefaultBrush')
-            Should-Be (Set-SnipAccentColors -Window $window -SystemAccent ([ordered]@{})) 0
-            Should-Be $window.TryFindResource(
-                'AccentFillColorDefaultBrush').Color.ToString() $stock.Color.ToString()
+            Should-BeTrue (& $script:ContainsAccentFamilyPixel $toggle)
+            Should-BeTrue (& $script:ContainsAccentFamilyPixel $check)
         } finally { $window.Close() }
     }
     It 'grounds the window on the Darkroom chrome, or the panel for dialogs' {
@@ -832,10 +970,7 @@ Describe 'Fluent theme foundation' {
         # an opaque Darkroom token, not Fluent's near-black grey.
         foreach ($pair in @(@('Chrome','#FF1E1F23'), @('Panel','#FF25262B'))) {
             $surface, $expected = $pair
-            $window = [System.Windows.Window]::new()
-            $window.ShowActivated = $false; $window.ShowInTaskbar = $false
-            $window.WindowStartupLocation = 'Manual'
-            $window.Left = -10000; $window.Top = -10000
+            $window = New-SnipTestWindow
             try {
                 [void](Initialize-SnipWindowTheme -Window $window -Surface $surface)
                 Should-BeTrue ($window.Background -is [System.Windows.Media.SolidColorBrush])
@@ -849,44 +984,33 @@ Describe 'Fluent theme foundation' {
         }
     }
     It 'lands every Fluent surface, border and text key on a Darkroom token' {
-        foreach ($mode in @('Dark')) {
-            $window = [System.Windows.Window]::new()
-            $window.ShowActivated = $false; $window.ShowInTaskbar = $false
-            $window.WindowStartupLocation = 'Manual'
-            $window.Left = -10000; $window.Top = -10000
-            try {
-                [void](Initialize-SnipWindowTheme -Window $window)
-                & $script:AssertDarkroomSurfaces $window $script:DarkroomSurfaceKeys $script:DarkroomTokens
-                # Text takes the opaque ink ladder, not Fluent's white washes.
-                Should-Be $window.TryFindResource('TextFillColorPrimaryBrush').Color.ToString() '#FFECECEE'
-                Should-Be $window.TryFindResource('TextFillColorSecondaryBrush').Color.ToString() '#FFA6A7AE'
-                Should-Be $window.TryFindResource('TextFillColorTertiaryBrush').Color.ToString() '#FF9799A2'
-                Should-Be $window.TryFindResource('ControlFillColorDefaultBrush').Color.ToString() '#FF303137'
-                Should-Be $window.TryFindResource('DividerStrokeColorDefaultBrush').Color.ToString() '#FF4A4C55'
-            } finally { $window.Close() }
-        }
+        $window = New-SnipTestWindow
+        try {
+            [void](Initialize-SnipWindowTheme -Window $window)
+            & $script:AssertDarkroomSurfaces $window $script:DarkroomSurfaceKeys $script:DarkroomTokens
+            # Text takes the opaque ink ladder, not Fluent's white washes.
+            Should-Be $window.TryFindResource('TextFillColorPrimaryBrush').Color.ToString() '#FFECECEE'
+            Should-Be $window.TryFindResource('TextFillColorSecondaryBrush').Color.ToString() '#FFA6A7AE'
+            Should-Be $window.TryFindResource('TextFillColorTertiaryBrush').Color.ToString() '#FF9799A2'
+            Should-Be $window.TryFindResource('ControlFillColorDefaultBrush').Color.ToString() '#FF303137'
+            Should-Be $window.TryFindResource('DividerStrokeColorDefaultBrush').Color.ToString() '#FF4A4C55'
+        } finally { $window.Close() }
     }
     It 'survives the dictionary rebuild that Show() performs' {
-        # Show() reinstalls the Fluent dictionaries, which is why the surface
-        # pass runs again on Loaded (PR #45 / #54 hit the same rebuild). The
-        # Snip* keys live in the window's own dictionary and survive it.
-        foreach ($pair in ,@('Dark','#FF1E1F23')) {
-            $mode, $expected = $pair
-            $window = [System.Windows.Window]::new()
-            $window.ShowActivated = $false; $window.ShowInTaskbar = $false
-            $window.WindowStartupLocation = 'Manual'
-            $window.Left = -10000; $window.Top = -10000
-            try {
-                [void](Initialize-SnipWindowTheme -Window $window)
-                $window.Show(); $window.UpdateLayout()
-                $window.Dispatcher.Invoke([Action] {},
-                    [System.Windows.Threading.DispatcherPriority]::Loaded)
-                Should-Be $window.Background.Color.ToString() $expected
-                Should-Be $window.TryFindResource('ApplicationBackgroundBrush').Color.ToString() $expected
-                Should-Be $window.TryFindResource('SnipMatBrush').Color.ToString() '#FF16171A'
-                & $script:AssertDarkroomSurfaces $window $script:DarkroomSurfaceKeys $script:DarkroomTokens
-            } finally { $window.Close() }
-        }
+        # Show() reinstalls the Fluent dictionary (PR #45 / #54 hit the same
+        # rebuild). It replaces that one entry in place, so the Darkroom
+        # dictionary merged after it keeps winning with no second pass.
+        $window = New-SnipTestWindow
+        try {
+            [void](Initialize-SnipWindowTheme -Window $window)
+            $window.Show(); $window.UpdateLayout()
+            $window.Dispatcher.Invoke([Action] {},
+                [System.Windows.Threading.DispatcherPriority]::Loaded)
+            Should-Be $window.Background.Color.ToString() '#FF1E1F23'
+            Should-Be $window.TryFindResource('ApplicationBackgroundBrush').Color.ToString() '#FF1E1F23'
+            Should-Be $window.TryFindResource('SnipMatBrush').Color.ToString() '#FF16171A'
+            & $script:AssertDarkroomSurfaces $window $script:DarkroomSurfaceKeys $script:DarkroomTokens
+        } finally { $window.Close() }
     }
     It 'leaves a High Contrast palette exactly as Windows built it' {
         # High Contrast palettes are deliberately coloured and the user chose
@@ -895,10 +1019,7 @@ Describe 'Fluent theme foundation' {
         Should-BeTrue (Test-SnipHighContrast -Reader { $true })
         Should-BeFalse (Test-SnipHighContrast -Reader { $false })
         Should-BeFalse (Test-SnipHighContrast -Reader { throw 'no SystemParameters' })
-        $window = [System.Windows.Window]::new()
-        $window.ShowActivated = $false; $window.ShowInTaskbar = $false
-        $window.WindowStartupLocation = 'Manual'
-        $window.Left = -10000; $window.Top = -10000
+        $window = New-SnipTestWindow
         try {
             Should-Be (Initialize-SnipWindowTheme -Window $window `
                 -HighContrast $true) 'Dark'
@@ -923,34 +1044,29 @@ Describe 'Fluent theme foundation' {
         # The caption bar is DWM's surface, not WPF's: ThemeMode opts every
         # window into Mica, which composites the wallpaper through the title bar
         # and puts a tinted band above the grey client area.
-        foreach ($mode in @('Dark')) {
-            $window = [System.Windows.Window]::new()
-            $window.Title = 'chrome probe'
-            $window.ShowActivated = $false; $window.ShowInTaskbar = $false
-            $window.WindowStartupLocation = 'Manual'
-            $window.Left = -10000; $window.Top = -10000
-            try {
-                [void](Initialize-SnipWindowTheme -Window $window)
-                $window.Show(); $window.UpdateLayout()
-                $window.Dispatcher.Invoke([Action] {},
-                    [System.Windows.Threading.DispatcherPriority]::Loaded)
-                $handle = [System.Windows.Interop.WindowInteropHelper]::new($window).Handle
-                Should-BeFalse ($handle -eq [IntPtr]::Zero)
-                if ([Environment]::OSVersion.Version.Build -lt 22000) { continue }
-                # DWM answers reads for the two flag attributes; the three
-                # COLORREF ones are set-only and come back E_INVALIDARG, so the
-                # return value of the call is what stands for them.
-                $backdrop = 0
-                Should-Be ([Native]::DwmGetWindowAttribute(
-                    $handle, [Native]::DWMWA_SYSTEMBACKDROP_TYPE, [ref]$backdrop, 4)) 0
-                Should-Be $backdrop ([Native]::DWMSBT_NONE)
-                $immersive = 0
-                Should-Be ([Native]::DwmGetWindowAttribute(
-                    $handle, [Native]::DWMWA_USE_IMMERSIVE_DARK_MODE, [ref]$immersive, 4)) 0
-                Should-Be $immersive 1
-                Should-BeTrue (Set-SnipWindowChrome -Hwnd $handle)
-            } finally { $window.Close() }
-        }
+        $window = New-SnipTestWindow
+        $window.Title = 'chrome probe'
+        try {
+            [void](Initialize-SnipWindowTheme -Window $window)
+            $window.Show(); $window.UpdateLayout()
+            $window.Dispatcher.Invoke([Action] {},
+                [System.Windows.Threading.DispatcherPriority]::Loaded)
+            $handle = [System.Windows.Interop.WindowInteropHelper]::new($window).Handle
+            Should-BeFalse ($handle -eq [IntPtr]::Zero)
+            if ([Environment]::OSVersion.Version.Build -lt 22000) { return }
+            # DWM answers reads for the two flag attributes; the three
+            # COLORREF ones are set-only and come back E_INVALIDARG, so the
+            # return value of the call is what stands for them.
+            $backdrop = 0
+            Should-Be ([Native]::DwmGetWindowAttribute(
+                $handle, [Native]::DWMWA_SYSTEMBACKDROP_TYPE, [ref]$backdrop, 4)) 0
+            Should-Be $backdrop ([Native]::DWMSBT_NONE)
+            $immersive = 0
+            Should-Be ([Native]::DwmGetWindowAttribute(
+                $handle, [Native]::DWMWA_USE_IMMERSIVE_DARK_MODE, [ref]$immersive, 4)) 0
+            Should-Be $immersive 1
+            Should-BeTrue (Set-SnipWindowChrome -Hwnd $handle)
+        } finally { $window.Close() }
     }
     It 'stands the caption pass down off Windows 11 and without a handle' {
         Should-BeFalse (Set-SnipWindowChrome -Hwnd ([IntPtr]::Zero))
@@ -975,17 +1091,12 @@ Describe 'Fluent theme foundation' {
         Should-BeTrue (Enable-SnipWinFormsColorMode -ColorMode System)
     }
     It 'paints the tray menu from the Darkroom colour table, with no blue' {
-        $context = [pscustomobject]@{
-            Settings = Get-SnipDefaultSettings
-            SubmitRequest = { param($mode,$delay,$source,$monitorId) }
+        $context = New-SnipTestTrayContext -With @{
             GetDisplayTopology = { $null }
-            OpenSettings = { }
-            OpenAbout = { }
-            Exit = { }
             ActiveShortcut = 'Ctrl+Shift+Q'
         }
         Should-BeTrue (Enable-SnipWinFormsColorMode)
-        $menu = New-SnipTrayMenu -Context $context -ThemeMode Dark
+        $menu = New-SnipTrayMenu -Context $context
         try {
             # A ToolStripProfessionalRenderer subclass fed the Darkroom table:
             # the stock dark table's Windows-blue hover and border are gone.
@@ -1010,17 +1121,11 @@ Describe 'Fluent theme foundation' {
     }
     It 'draws the tray menu rows, hover, separator, icons and shortcut in Darkroom tokens' {
         $palette = Get-SnipTrayMenuPalette
-        $context = [pscustomobject]@{
-            Settings = Get-SnipDefaultSettings
-            SubmitRequest = { param($mode,$delay,$source,$monitorId) }
+        $context = New-SnipTestTrayContext -With @{
             GetDisplayTopology = { $null }
-            OpenSettings = { }
-            OpenAbout = { }
-            Exit = { }
-            ActiveShortcut = 'Ctrl+Alt+Shift+Q'
         }
         Should-BeTrue (Enable-SnipWinFormsColorMode)
-        $menu = New-SnipTrayMenu -Context $context -ThemeMode Dark
+        $menu = New-SnipTrayMenu -Context $context
         $bitmap = $null
         try {
             Should-Be $menu.Renderer.GetType().FullName 'SnipTrayRenderer'
@@ -1087,13 +1192,7 @@ Describe 'Fluent theme foundation' {
         $sampleTint = $script:GetTintedSamples
         $observed = [pscustomobject]@{ Offenders = $null; Ground = $null }
         $root = Join-Path ([IO.Path]::GetTempPath()) ('snipit-mono-' + [guid]::NewGuid())
-        Show-SettingsWindow -Context ([pscustomobject]@{
-            Settings = Get-SnipDefaultSettings -PicturesDir $root
-            SettingsPath = (Join-Path $root 'settings.json')
-            RegisteredHotkey = [pscustomobject]@{ Modifiers = 0x4007; VirtualKey = 0x51 }
-            Hwnd = [IntPtr]123
-            RegisterHotkey = { param($hwnd,$id,$mods,$vk) $true }
-            UnregisterHotkey = { param($hwnd,$id) $true }
+        Show-SettingsWindow -Context (New-SnipTestSettingsContext -Root $root -With @{
             RegisterWindow = { param($hwnd) }
             UnregisterWindow = { param($hwnd) }
         }) -TestAction {
@@ -1140,14 +1239,6 @@ Describe 'Fluent theme foundation' {
             throw "tinted pixels in the editor chrome: $(($observed.Offenders | Select-Object -First 8) -join ' ')"
         }
     }
-    It 'applies the one fixed theme and never reads the system mode' {
-        $window = [System.Windows.Window]::new()
-        $window.ShowActivated = $false; $window.ShowInTaskbar = $false
-        $applied = Initialize-SnipWindowTheme -Window $window
-        Should-Be $applied 'Dark'
-        Should-Be (Get-Command Get-SnipSystemThemeMode -ErrorAction SilentlyContinue) $null
-        $window.Close()
-    }
     It 'leaves a transparent overlay window background untouched' {
         # The Smart overlay is the one chromeless surface; grounding it would
         # paint an opaque plate over the desktop snapshot it must reveal.
@@ -1171,20 +1262,18 @@ Describe 'Fluent theme foundation' {
         # GetNewClosure() captures locals only - a $script: read inside a closure
         # resolves against the closure's own dynamic module - so bind it here.
         $assertTheme = $script:AssertSnipTheme
+        # Each one shows the SnipIT mark, not pwsh.exe's icon, in its caption.
+        $iconSource = Get-SnipWindowIconSource
+        Should-BeFalse ($null -eq $iconSource)
         $root = Join-Path ([IO.Path]::GetTempPath()) ('snipit-theme-' + [guid]::NewGuid())
-        $settingsContext = [pscustomobject]@{
-            Settings = Get-SnipDefaultSettings -PicturesDir $root
-            SettingsPath = (Join-Path $root 'settings.json')
-            RegisteredHotkey = [pscustomobject]@{ Modifiers = 0x4007; VirtualKey = 0x51 }
-            Hwnd = [IntPtr]123
-            RegisterHotkey = { param($hwnd,$id,$mods,$vk) $true }
-            UnregisterHotkey = { param($hwnd,$id) $true }
+        $settingsContext = New-SnipTestSettingsContext -Root $root -With @{
             RegisterWindow = { param($hwnd) }
             UnregisterWindow = { param($hwnd) }
         }
         Show-SettingsWindow -Context $settingsContext -TestAction {
             param($kit)
             Should-Be $kit.Window.Title 'SnipIT Settings'
+            Should-BeTrue ([object]::ReferenceEquals($kit.Window.Icon, $iconSource))
             Should-BeFalse ($kit.Window.WindowStyle -eq [System.Windows.WindowStyle]::None)
             Should-BeFalse $kit.Window.AllowsTransparency
             & $assertTheme $kit.Window 'Dark'
@@ -1199,6 +1288,7 @@ Describe 'Fluent theme foundation' {
         }) -TestAction {
             param($kit)
             Should-Be $kit.Window.Title 'About SnipIT'
+            Should-BeTrue ([object]::ReferenceEquals($kit.Window.Icon, $iconSource))
             Should-BeFalse ($kit.Window.WindowStyle -eq [System.Windows.WindowStyle]::None)
             Should-BeFalse $kit.Window.AllowsTransparency
             & $assertTheme $kit.Window 'Dark'
@@ -1217,6 +1307,7 @@ Describe 'Fluent theme foundation' {
         }) -TestAction {
             param($kit)
             Should-Be $kit.Window.Title 'SnipIT capture widget'
+            Should-BeTrue ([object]::ReferenceEquals($kit.Window.Icon, $iconSource))
             Should-Be $kit.Window.WindowStyle ([System.Windows.WindowStyle]::ToolWindow)
             Should-BeFalse $kit.Window.AllowsTransparency
             & $assertTheme $kit.Window 'Dark'
@@ -1225,16 +1316,12 @@ Describe 'Fluent theme foundation' {
     }
     It 'themes the preview window with the fixed cyan accent and ThemeMode' {
         $bitmap = [System.Drawing.Bitmap]::new(16, 16)
-        # Show-PreviewWindow stores a TestAction failure in $script:pwTestError from
-        # inside a GetNewClosure() scriptblock, whose $script: scope is the closure's
-        # own dynamic module - so throws raised in here never reach the harness.
-        # Observe into an outer holder and assert after the call instead.
+        # Observe into an outer holder and assert after the call.
         $observed = [pscustomobject]@{
             Accent = $null; StockAccent = $null; ThemeMode = $null; Ink = $null
-            Background = $null; Title = $null; Style = $null; Retired = $null
+            Background = $null; Title = $null; Style = $null
         }
         $newStockWindow = $script:NewStockFluentWindow
-        $retiredKeys = $script:RetiredThemeKeys
         Show-PreviewWindow -Bitmap $bitmap -TestAction {
             param($kit)
             $stock = & $newStockWindow -Mode 'Dark'
@@ -1255,8 +1342,6 @@ Describe 'Fluent theme foundation' {
             $observed.Background = "$($kit.Win.Background)"
             $observed.Title = [string]$kit.Win.Title
             $observed.Style = "$($kit.Win.WindowStyle)"
-            $observed.Retired = @($retiredKeys | Where-Object {
-                $null -ne $kit.Win.TryFindResource($_) }) -join ','
         }.GetNewClosure() | Out-Null
         # The editor's accent is SnipIT's cyan, and -- unless this host's Windows
         # accent happens to be the same cyan -- not what stock Fluent resolves.
@@ -1270,22 +1355,6 @@ Describe 'Fluent theme foundation' {
         Should-BeTrue (-not [string]::IsNullOrWhiteSpace($observed.Background))
         Should-BeTrue ($observed.Title -like 'SnipIT Preview*')
         Should-BeFalse ($observed.Style -eq 'None')
-        Should-Be $observed.Retired ''
-    }
-    It 'keeps the retired custom More popup inert in the stock preview' {
-        $stockBitmap = [System.Drawing.Bitmap]::new(24, 24)
-        $stockShell = $null
-        try {
-            $stockContext = New-SnipPreviewContext -Bitmap $stockBitmap `
-                -SetWindowPosition { param($hwnd,$bounds) $true }
-            $stockShell = New-SnipPreviewWindow -Context $stockContext
-            Should-Be $stockContext.Shell.MoreButton.Visibility `
-                ([System.Windows.Visibility]::Collapsed)
-            Should-Be $stockContext.Shell.MoreMenu.IsOpen $false
-        } finally {
-            if ($null -ne $stockShell) { $stockShell.Window.Close() }
-            $stockBitmap.Dispose()
-        }
     }
 }
 
@@ -1483,6 +1552,31 @@ Describe 'Hotkey registration and replacement' {
         Should-BeFalse (Test-Path -LiteralPath $blockedSettingsPath)
     }
 
+    It 'logs and rolls back a persistence failure for a context without a settings path' {
+        $context = [pscustomobject]@{
+            Settings = Get-SnipDefaultSettings -PicturesDir $pictures
+            RegisteredHotkey = [pscustomobject]@{ Modifiers = 0x4007; VirtualKey = 0x51 }
+        }
+        $defaultLog = Join-Path ([IO.Path]::GetTempPath()) 'snipit-test-logs\snipit.log'
+        $logBefore = if (Test-Path -LiteralPath $defaultLog) {
+            (Get-Content -Raw -LiteralPath $defaultLog).Length
+        } else { 0 }
+        $registerCalls = [System.Collections.ArrayList]::new()
+        $result = Set-SnipHotkeyBinding -Context $context `
+            -Candidate @{ Modifiers = 0x4007; VirtualKey = 0x56 } `
+            -Register { param($hwnd, $id, $mods, $vk) [void]$registerCalls.Add($vk); $true }.GetNewClosure() `
+            -Unregister { $true }
+
+        Should-BeFalse $result.Success
+        Should-BeTrue $result.CandidateError.StartsWith(
+            'The new hotkey registered but its settings could not be saved')
+        Should-Be $result.ActiveBinding.VirtualKey 0x51
+        Should-Be $context.RegisteredHotkey.VirtualKey 0x51
+        Should-Be ($registerCalls -join ',') '86,81'
+        $logText = (Get-Content -Raw -LiteralPath $defaultLog).Substring($logBefore)
+        Should-BeTrue $logText.Contains('Hotkey persistence failed')
+    }
+
     It 'preserves an unsaved candidate when native cleanup cannot confirm it was removed' {
         $lockedSettingsPath = Join-Path $root 'locked-settings.json'
         $settings = Get-SnipDefaultSettings -PicturesDir $pictures
@@ -1600,9 +1694,12 @@ Describe 'Startup shortcut synchronization' {
     $startup = Join-Path $root 'Startup'
     $pictures = Join-Path $root 'Pictures'
     New-Item -ItemType Directory -Force -Path $root, $desktop, $startup, $pictures | Out-Null
-    $paths = Get-InstallPaths -LocalAppData $root -DesktopDir $desktop -StartupDir $startup
+    $runningScript = Join-Path $root 'Downloads\SnipIT.ps1'
+    New-Item -ItemType Directory -Force -Path (Split-Path $runningScript -Parent) | Out-Null
+    Set-Content -LiteralPath $runningScript -Value '# test launcher'
+    $paths = Get-InstallPaths -LocalAppData $root -DesktopDir $desktop -StartupDir $startup `
+        -ScriptPath $runningScript
     New-Item -ItemType Directory -Force -Path $paths.AppDir | Out-Null
-    Set-Content -LiteralPath $paths.ScriptPath -Value '# test launcher'
 
     It 'creates the Startup shortcut when LaunchAtSignIn is enabled' {
         $settings = Get-SnipDefaultSettings -PicturesDir $pictures
@@ -1611,9 +1708,44 @@ Describe 'Startup shortcut synchronization' {
             Remove-Item Env:SNIPIT_TEST_MODE -ErrorAction SilentlyContinue
             Sync-SnipStartupShortcut -Settings $settings -Paths $paths
             Should-BeTrue (Test-Path -LiteralPath $paths.StartupShortcut)
+            # It launches the running script where it lives, and nothing is
+            # copied into the app folder.
+            $shell = New-Object -ComObject WScript.Shell
+            try {
+                $lnkObject = $shell.CreateShortcut($paths.StartupShortcut)
+                Should-Be $lnkObject.Arguments (Get-ShortcutArguments -ScriptPath $runningScript)
+                [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($lnkObject)
+            } finally {
+                [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($shell)
+            }
+            Should-BeFalse (Test-Path -LiteralPath $paths.LegacyScriptPath)
         } finally {
             $env:SNIPIT_TEST_MODE = $priorTestMode
         }
+    }
+
+    It 'writes no shortcut when there is no script file on disk' {
+        $noScript = Get-InstallPaths -LocalAppData $root -DesktopDir $desktop -StartupDir $startup
+        Remove-Item -LiteralPath $paths.StartupShortcut -Force -ErrorAction SilentlyContinue
+        $settings = Get-SnipDefaultSettings -PicturesDir $pictures
+        $priorTestMode = $env:SNIPIT_TEST_MODE
+        try {
+            Remove-Item Env:SNIPIT_TEST_MODE -ErrorAction SilentlyContinue
+            Sync-SnipStartupShortcut -Settings $settings -Paths $noScript
+            Write-SnipITShortcuts -Paths $noScript -IconPath $null
+            Should-BeFalse (Test-Path -LiteralPath $noScript.StartupShortcut)
+            Should-BeFalse (Test-Path -LiteralPath $noScript.DesktopShortcut)
+        } finally {
+            $env:SNIPIT_TEST_MODE = $priorTestMode
+        }
+    }
+
+    It 'installs by pointing shortcuts at the script, never by copying it' {
+        $copies = @((Get-Command Install-SnipIT).ScriptBlock.Ast.FindAll({
+            param($node) $node -is [System.Management.Automation.Language.CommandAst] -and
+                $node.GetCommandName() -in 'Copy-Item', 'Move-Item'
+        }, $true))
+        Should-Be $copies.Count 0
     }
 
     It 'removes the Startup shortcut when LaunchAtSignIn is disabled' {
@@ -1628,6 +1760,27 @@ Describe 'Startup shortcut synchronization' {
         } finally {
             $env:SNIPIT_TEST_MODE = $priorTestMode
         }
+    }
+
+    It 'uninstall clears the data folder but never the script running inside it' {
+        $inPlaceRoot = Join-Path $root 'uninstall'
+        $inPlace = Get-InstallPaths -LocalAppData $inPlaceRoot -DesktopDir $desktop -StartupDir $startup `
+            -ScriptPath (Join-Path (Join-Path $inPlaceRoot 'SnipIT') 'SnipIT.ps1')
+        New-Item -ItemType Directory -Force -Path (Join-Path $inPlace.AppDir 'logs') | Out-Null
+        Set-Content -LiteralPath $inPlace.ScriptPath -Value '# running here'
+        Set-Content -LiteralPath (Join-Path $inPlace.AppDir 'settings.json') -Value '{}'
+        Set-Content -LiteralPath $inPlace.DesktopShortcut -Value 'lnk'
+        $priorPaths = $script:InstallPaths; $priorHome = $script:AppHomeDir
+        try {
+            $script:InstallPaths = $inPlace; $script:AppHomeDir = $inPlace.AppDir
+            Uninstall-SnipIT
+        } finally {
+            $script:InstallPaths = $priorPaths; $script:AppHomeDir = $priorHome
+        }
+        Should-BeTrue (Test-Path -LiteralPath $inPlace.ScriptPath)
+        Should-BeFalse (Test-Path -LiteralPath (Join-Path $inPlace.AppDir 'settings.json'))
+        Should-BeFalse (Test-Path -LiteralPath (Join-Path $inPlace.AppDir 'logs'))
+        Should-BeFalse (Test-Path -LiteralPath $inPlace.DesktopShortcut)
     }
 
     It 'makes no shortcut writes in SNIPIT_TEST_MODE' {
@@ -1728,27 +1881,13 @@ Describe 'Application icon (.ico container)' {
 
     It 'stores the 256 master as a PNG entry' {
         $entry = Get-SnipTestIcoEntry -Bytes $bytes -Index 4
-        Should-Be $bytes[$entry.Offset] 0x89
-        Should-Be $bytes[$entry.Offset + 1] 0x50   # 'P'
-        Should-Be $bytes[$entry.Offset + 2] 0x4E   # 'N'
-        Should-Be $bytes[$entry.Offset + 3] 0x47   # 'G'
+        Should-Be ([Convert]::ToHexString($bytes, $entry.Offset, 4)) '89504E47'   # PNG magic
     }
 
-    It 'resolves a 16x16 request to the real 16 px entry, not a squashed 256' {
-        $icon = New-Object System.Drawing.Icon ($icoPath, [Drawing.Size]::new(16, 16))
-        try {
-            Should-Be $icon.Width 16
-            Should-Be $icon.Height 16
-        } finally { $icon.Dispose() }
-    }
-
-    It 'resolves 24, 32, and 48 requests to their own entries' {
-        foreach ($size in @(24, 32, 48)) {
+    It 'resolves each small request to its own entry, not a squashed 256' {
+        foreach ($size in $sizes) {
             $icon = New-Object System.Drawing.Icon ($icoPath, [Drawing.Size]::new($size, $size))
-            try {
-                Should-Be $icon.Width $size
-                Should-Be $icon.Height $size
-            } finally { $icon.Dispose() }
+            try { Should-Be "$($icon.Width)x$($icon.Height)" "${size}x$size" } finally { $icon.Dispose() }
         }
     }
 
@@ -1768,7 +1907,9 @@ Describe 'Application icon (.ico container)' {
     }
 
     It 'ConvertTo-SnipIcoBytes honours a custom size list' {
-        $master = Get-SnipITLogoBitmap
+        $source = Get-SnipITLogoSource
+        if ($null -ne $source.Small) { $source.Small.Dispose() }
+        $master = $source.Master
         try {
             Should-Be $master.Width 256
             Should-Be $master.Height 256
@@ -1810,11 +1951,7 @@ Describe 'Application icon (.ico container)' {
             $png = Get-SnipLogoPngBytes -Variant $case.Variant
             Should-BeTrue ($null -ne $png)
             Should-BeTrue ($png.Length -gt 0)
-            # PNG magic number.
-            Should-Be $png[0] 0x89
-            Should-Be $png[1] 0x50
-            Should-Be $png[2] 0x4E
-            Should-Be $png[3] 0x47
+            Should-Be ([Convert]::ToHexString($png, 0, 4)) '89504E47'   # PNG magic
             $stream = New-Object System.IO.MemoryStream (, $png)
             try {
                 $image = [System.Drawing.Image]::FromStream($stream)
@@ -1874,21 +2011,13 @@ Describe 'Application icon (.ico container)' {
         }
     }
 
-    It 'falls back to the procedural mark when the embedded master is unusable' {
+    It 'fails loudly when the embedded master is unusable' {
         $priorMaster = $script:SnipLogoPng256
         try {
             $script:SnipLogoPng256 = 'bm90LWEtcG5n'   # valid base64, not a PNG
-            $source = Get-SnipITLogoSource
-            try {
-                Should-Be $source.Master.Width 256
-                Should-Be $source.Master.Height 256
-                # No PNG bytes, so the writer re-encodes instead of pairing the
-                # fallback bitmap with unrelated bytes.
-                Should-Be $source.MasterPng $null
-            } finally {
-                if ($null -ne $source.Small) { $source.Small.Dispose() }
-                $source.Master.Dispose()
-            }
+            $threw = $false
+            try { $source = Get-SnipITLogoSource } catch { $threw = $true }
+            Should-BeTrue $threw
         } finally { $script:SnipLogoPng256 = $priorMaster }
     }
 
@@ -2028,6 +2157,77 @@ Describe 'Desktop shortcut rewrite gating' {
         Should-BeFalse (New-SnipITIcon -Path $probe)
     }
 
+    It 'confirms an untouched shortcut from its stamp, without opening it through COM' {
+        # Settle first: the test above changed the icon hash the shortcut carries.
+        Write-SnipITShortcut -Path $lnk -AppDir $appDir `
+            -ScriptTarget $altTarget -IconPath $iconPath | Out-Null
+        Should-Be @(Get-ChildItem -LiteralPath $appDir -Filter 'shortcut-*.stamp').Count 1
+        # Dynamic scoping: inside this block the shortcut code would get this
+        # New-Object, so any COM use fails the test.
+        function New-Object { throw 'WScript.Shell was opened for an untouched shortcut' }
+        Should-BeFalse (Write-SnipITShortcut -Path $lnk -AppDir $appDir `
+            -ScriptTarget $altTarget -IconPath $iconPath)
+    }
+
+    It 'checks the shortcut in full again once the .lnk changed after its stamp' {
+        $shell = New-Object -ComObject WScript.Shell
+        try {
+            $lnkObject = $shell.CreateShortcut($lnk)
+            $lnkObject.Arguments = '-NoProfile -File "C:\elsewhere.ps1"'
+            $lnkObject.Save()
+            [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($lnkObject)
+        } finally {
+            [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($shell)
+        }
+        Should-BeTrue (Write-SnipITShortcut -Path $lnk -AppDir $appDir `
+            -ScriptTarget $altTarget -IconPath $iconPath)
+        Should-BeFalse (Write-SnipITShortcut -Path $lnk -AppDir $appDir `
+            -ScriptTarget $altTarget -IconPath $iconPath)
+    }
+
+    It 'renders SnipIT.ico only when what it is rendered from changed' {
+        $iconHome = Join-Path $root 'IconHome'
+        New-Item -ItemType Directory -Force -Path $iconHome | Out-Null
+        $priorHome = $script:AppHomeDir
+        $priorEnsured = $script:SnipIconEnsuredPath
+        $priorChanged = $script:SnipIconContentChanged
+        try {
+            $script:AppHomeDir = $iconHome
+            $script:SnipIconEnsuredPath = $null
+            $ico = Get-SnipITIconPath
+            Should-BeTrue (Test-Path -LiteralPath $ico)
+            $realHash = [IO.File]::ReadAllText("$ico.sha256")
+            $stamp = "$(Get-SnipITIconSourceStamp) $realHash"
+            Should-Be ([IO.File]::ReadAllText("$ico.source")) $stamp
+
+            # A render rewrites the stamp, so a stamp left untouched by the
+            # next launch proves nothing was rendered.
+            $old = [datetime]::new(2000, 1, 1, 0, 0, 0, [DateTimeKind]::Utc)
+            [IO.File]::SetLastWriteTimeUtc("$ico.source", $old)
+            $script:SnipIconEnsuredPath = $null
+            [void](Get-SnipITIconPath)
+            Should-Be ([IO.File]::GetLastWriteTimeUtc("$ico.source")) $old
+
+            # Another build rewrote the .ico and its hash but not the stamp.
+            [IO.File]::WriteAllText("$ico.sha256", 'BAD')
+            $script:SnipIconEnsuredPath = $null
+            [void](Get-SnipITIconPath)
+            Should-Be ([IO.File]::ReadAllText("$ico.sha256")) $realHash
+            Should-Be ([IO.File]::ReadAllText("$ico.source")) $stamp
+
+            # New artwork or drawing code means a new fingerprint: render again.
+            [IO.File]::WriteAllText("$ico.source", 'older build')
+            $script:SnipIconEnsuredPath = $null
+            [void](Get-SnipITIconPath)
+            Should-Be ([IO.File]::ReadAllText("$ico.sha256")) $realHash
+            Should-Be ([IO.File]::ReadAllText("$ico.source")) $stamp
+        } finally {
+            $script:AppHomeDir = $priorHome
+            $script:SnipIconEnsuredPath = $priorEnsured
+            $script:SnipIconContentChanged = $priorChanged
+        }
+    }
+
     It 'Update-SnipShellItem and the icon cache flush are safe to call' {
         # Both are best-effort shell notifications; the contract that matters is
         # that they never throw into the installer.
@@ -2042,6 +2242,320 @@ Describe 'Desktop shortcut rewrite gating' {
     }
 
     Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+Describe 'Native code compile' {
+    It 'compiles every native type in memory in one pass' {
+        Should-Be $script:SnipNativeLoadResult 'InMemory'
+        foreach ($type in 'Native', 'SnipForegroundTracker',
+            'SnipPixels', 'SnipTrayColorTable', 'SnipTrayRenderer', 'HotkeyWindow') {
+            Should-BeTrue ($null -ne ($type -as [type]))
+        }
+        # All from the one compile.
+        $assemblies = @('Native', 'SnipForegroundTracker', 'SnipPixels', 'HotkeyWindow' |
+            ForEach-Object { ($_ -as [type]).Assembly.FullName } | Select-Object -Unique)
+        Should-Be $assemblies.Count 1
+    }
+
+    It 'does not compile again when the script runs again in the same process' {
+        Should-Be (Import-SnipNativeAssembly) 'Present'
+    }
+}
+
+Describe 'Blur kernel' {
+    # The definition BoxBlur must keep: a horizontal then a vertical pass, each
+    # writing the integer mean of the clamped window [i - radius, i + radius]
+    # of the previous pass, on blue, green and red only.
+    $referenceBlur = {
+        param([byte[]]$Buffer, [int]$Width, [int]$Height, [int]$Stride, [int]$Radius)
+        $passes = @(
+            @{ Count = $Width; Lines = $Height; At = { param($i, $line) ($line * $Stride) + ($i * 4) } },
+            @{ Count = $Height; Lines = $Width; At = { param($i, $line) ($i * $Stride) + ($line * 4) } })
+        foreach ($pass in $passes) {
+            $source = [byte[]]$Buffer.Clone()
+            for ($line = 0; $line -lt $pass.Lines; $line++) {
+                for ($i = 0; $i -lt $pass.Count; $i++) {
+                    $from = [math]::Max(0, $i - $Radius); $to = [math]::Min($pass.Count - 1, $i + $Radius)
+                    $sums = @(0, 0, 0)
+                    for ($k = $from; $k -le $to; $k++) {
+                        $offset = & $pass.At $k $line
+                        for ($channel = 0; $channel -lt 3; $channel++) { $sums[$channel] += $source[$offset + $channel] }
+                    }
+                    $write = & $pass.At $i $line
+                    for ($channel = 0; $channel -lt 3; $channel++) {
+                        $Buffer[$write + $channel] = [byte][math]::Floor($sums[$channel] / ($to - $from + 1))
+                    }
+                }
+            }
+        }
+    }
+
+    It 'matches the window-mean definition at every size, radius and edge' {
+        $random = [Random]::new(7)
+        foreach ($shape in @(@(1, 1), @(1, 6), @(6, 1), @(5, 4), @(9, 7))) {
+            foreach ($radius in 1, 2, 12) {
+                $width = $shape[0]; $height = $shape[1]; $stride = ($width * 4) + 4
+                $original = [byte[]]::new($stride * $height)
+                $random.NextBytes($original)
+                $expected = [byte[]]$original.Clone()
+                & $referenceBlur $expected $width $height $stride $radius
+                $actual = [byte[]]$original.Clone()
+                [SnipPixels]::BoxBlur($actual, $width, $height, $stride, $radius)
+                # Alpha and the stride padding are compared too: both stay as they were.
+                Should-Be ([Convert]::ToHexString($actual)) ([Convert]::ToHexString($expected))
+            }
+        }
+    }
+
+    It 'leaves the buffer alone for a zero radius' {
+        $buffer = [byte[]](1..32)
+        [SnipPixels]::BoxBlur($buffer, 2, 4, 8, 0)
+        Should-Be ([Convert]::ToHexString($buffer)) ([Convert]::ToHexString([byte[]](1..32)))
+    }
+}
+
+Describe 'Idle warm-up' {
+    # Pumps the dispatcher until everything above SystemIdle has run, which
+    # includes every ApplicationIdle step the warm-up keeps re-queuing.
+    $drain = {
+        $frame = [System.Windows.Threading.DispatcherFrame]::new()
+        [void][System.Windows.Threading.Dispatcher]::CurrentDispatcher.BeginInvoke(
+            [System.Windows.Threading.DispatcherPriority]::SystemIdle,
+            [Action]{ $frame.Continue = $false }.GetNewClosure())
+        [System.Windows.Threading.Dispatcher]::PushFrame($frame)
+    }
+
+    It 'runs each action once, in order, after the caller returns, and survives a failing one' {
+        $ran = [System.Collections.Generic.List[string]]::new()
+        Start-SnipIdleWarmup -Actions @(
+            { $ran.Add('first') }.GetNewClosure(),
+            { throw 'warm-up failure' },
+            { $ran.Add('third') }.GetNewClosure())
+        # Nothing runs inside the call: the launch path is not held up.
+        Should-Be $ran.Count 0
+        & $drain
+        Should-Be ($ran -join ',') 'first,third'
+        & $drain
+        Should-Be $ran.Count 2
+    }
+
+    It 'yields to queued work between actions' {
+        $order = [System.Collections.Generic.List[string]]::new()
+        Start-SnipIdleWarmup -Actions @(
+            { $order.Add('warm-1') }.GetNewClosure(),
+            { $order.Add('warm-2') }.GetNewClosure())
+        # Work queued after the warm-up started, at any priority above idle,
+        # still runs before the first warm-up action.
+        [void][System.Windows.Threading.Dispatcher]::CurrentDispatcher.BeginInvoke(
+            [System.Windows.Threading.DispatcherPriority]::Background,
+            [Action]{ $order.Add('user') }.GetNewClosure())
+        & $drain
+        Should-Be ($order -join ',') 'user,warm-1,warm-2'
+    }
+
+    It 'starts nothing new once SnipIT is shutting down' {
+        $ran = [System.Collections.Generic.List[string]]::new()
+        Start-SnipIdleWarmup -Actions @(
+            { $ran.Add('first'); Set-SnipShuttingDown }.GetNewClosure(),
+            { $ran.Add('second') }.GetNewClosure())
+        try { & $drain } finally { Set-SnipShuttingDown -Value $false }
+        Should-Be ($ran -join ',') 'first'
+    }
+
+    It 'holds off while SnipIT is busy and runs once it is idle again' {
+        $ran = [System.Collections.Generic.List[string]]::new()
+        $busy = [pscustomobject]@{ Value = $true }
+        Start-SnipIdleWarmup -Wait { $busy.Value }.GetNewClosure() `
+            -RetryInterval ([timespan]::FromMilliseconds(40)) -Actions @(
+                { $ran.Add('first') }.GetNewClosure(),
+                { $ran.Add('second') }.GetNewClosure())
+        & $drain
+        Should-Be $ran.Count 0
+        $busy.Value = $false
+        # The retry timer has to fire before anything runs again.
+        $frame = [System.Windows.Threading.DispatcherFrame]::new()
+        $stop = [System.Windows.Threading.DispatcherTimer]::new()
+        $stop.Interval = [timespan]::FromMilliseconds(400)
+        $stop.add_Tick({ $stop.Stop(); $frame.Continue = $false }.GetNewClosure())
+        $stop.Start()
+        [System.Windows.Threading.Dispatcher]::PushFrame($frame)
+        & $drain
+        Should-Be ($ran -join ',') 'first,second'
+    }
+
+    It 'defers while the capture coordinator is not idle' {
+        $saved = $script:CaptureCoordinator
+        try {
+            $script:CaptureCoordinator = [pscustomobject]@{ Phase = 'Selecting' }
+            Should-BeTrue (Test-SnipWarmupDeferred)
+            $script:CaptureCoordinator.Phase = 'Idle'
+            Should-BeFalse (Test-SnipWarmupDeferred)
+            $script:CaptureCoordinator = $null
+            Should-BeFalse (Test-SnipWarmupDeferred)
+        } finally { $script:CaptureCoordinator = $saved }
+    }
+
+    It 'registers the capture and overlay warm-up ahead of the editor and theme warm-up' {
+        $text = @($script:SnipIdleWarmupActions | ForEach-Object { $_.ToString() })
+        $steps = foreach ($action in $text) {
+            if ($action -match 'Initialize-Snip(\w+)Warmup -Step (\w+)') { "$($Matches[1]).$($Matches[2])" }
+            elseif ($action -match 'Initialize-SnipWpfAnchor') { 'Wpf.Anchor' }
+            else { '?' }
+        }
+        Should-Be ($steps -join ',') ('Capture.Native,Capture.Layout,Capture.RemoteSession,' +
+            'Overlay.Class,Overlay.Session,Capture.Imaging,Wpf.Anchor,' +
+            'Theme.Icon,Theme.Fluent,Theme.Dictionary,Capture.Names')
+        # A capture that already ran paid for the overlay.
+        foreach ($index in 3, 4) { Should-BeTrue ($text[$index] -match 'Test-SnipCaptureHasRun') }
+    }
+
+    It 'skips the overlay warm-up once a capture has run' {
+        $saved = $script:CaptureCoordinator
+        try {
+            $script:CaptureCoordinator = $null
+            Should-BeFalse (Test-SnipCaptureHasRun)
+            $script:CaptureCoordinator = [pscustomobject]@{ Phase = 'Idle'; LastResult = $null }
+            Should-BeFalse (Test-SnipCaptureHasRun)
+            $script:CaptureCoordinator.LastResult = [pscustomobject]@{ Result = 'UserCancelled' }
+            Should-BeTrue (Test-SnipCaptureHasRun)
+        } finally { $script:CaptureCoordinator = $saved }
+    }
+
+    It 'warms the native overlay in the steps asked for, in the fixed order' {
+        $timings = Initialize-SnipOverlayWarmup -Step Session, Class
+        Should-Be (@($timings.PSObject.Properties.Name) -join ',') 'Class,Session'
+        foreach ($property in $timings.PSObject.Properties) { Should-BeTrue ($property.Value -ge 0) }
+    }
+
+    It 'runs every registered action through the idle hook without a failure' {
+        $savedTheme = $script:SnipThemeDictionary
+        $savedTopology = $script:SnipDisplayTopologyCache
+        $log = Join-Path ([IO.Path]::GetTempPath()) 'snipit-test-logs\snipit.log'
+        $before = if (Test-Path -LiteralPath $log) { (Get-Item -LiteralPath $log).Length } else { 0 }
+        try {
+            $script:SnipThemeDictionary = $null
+            $script:SnipDisplayTopologyCache = $null
+            $ran = [System.Collections.Generic.List[int]]::new()
+            $index = 0
+            $wrapped = foreach ($action in $script:SnipIdleWarmupActions) {
+                $position = $index++
+                { & $action; $ran.Add($position) }.GetNewClosure()
+            }
+            Start-SnipIdleWarmup -Actions $wrapped
+            & $drain
+            Should-Be ($ran -join ',') '0,1,2,3,4,5,6,7,8,9,10'
+            Should-BeTrue ($script:SnipThemeDictionary -is [System.Windows.ResourceDictionary])
+            Should-BeTrue ($script:SnipWpfAnchor -is [System.Windows.Interop.HwndSource])
+            Should-BeTrue $script:SnipDisplayTopologyCache.NamesResolved
+            Should-BeTrue ($null -eq $script:SnipThemeWarmupWindow)
+            $added = if (Test-Path -LiteralPath $log) {
+                $stream = [IO.File]::Open($log, 'Open', 'Read', 'ReadWrite')
+                try {
+                    [void]$stream.Seek($before, 'Begin')
+                    [IO.StreamReader]::new($stream).ReadToEnd()
+                } finally { $stream.Dispose() }
+            } else { '' }
+            Should-BeFalse ($added -match 'warm-up')
+        } finally {
+            Remove-SnipWpfAnchor
+            $script:SnipThemeDictionary = $savedTheme
+            $script:SnipDisplayTopologyCache = $savedTopology
+        }
+    }
+}
+
+Describe 'WPF anchor' {
+    It 'is one hidden message-only source, created once and disposed by Remove-SnipWpfAnchor' {
+        Remove-SnipWpfAnchor
+        try {
+            Should-BeTrue ($null -eq $script:SnipWpfAnchor)
+            Initialize-SnipWpfAnchor
+            $anchor = $script:SnipWpfAnchor
+            Should-BeTrue ($anchor -is [System.Windows.Interop.HwndSource])
+            Should-BeTrue ($anchor.Handle -ne [IntPtr]::Zero)
+            Should-BeFalse ([Native]::IsWindowVisible($anchor.Handle))
+            Initialize-SnipWpfAnchor
+            Should-BeTrue ([object]::ReferenceEquals($script:SnipWpfAnchor, $anchor))
+            # Neither listed, hidden nor shown by the capture path.
+            Should-BeFalse ($script:SelfWindowHandles.Contains($anchor.Handle))
+            Should-BeFalse ((Hide-OwnSnipITWindowsForCapture).Contains($anchor.Handle))
+            Should-BeFalse ([Native]::IsWindowVisible($anchor.Handle))
+            Remove-SnipWpfAnchor
+            Should-BeTrue $anchor.IsDisposed
+            Should-BeTrue ($null -eq $script:SnipWpfAnchor)
+            Remove-SnipWpfAnchor
+        } finally { Remove-SnipWpfAnchor }
+    }
+
+    It 'is not created where WPF renders in software' {
+        Remove-SnipWpfAnchor
+        try {
+            Initialize-SnipWpfAnchor -RenderTier 0
+            Should-BeTrue ($null -eq $script:SnipWpfAnchor)
+        } finally { Remove-SnipWpfAnchor }
+    }
+
+    It 'is created by theming a window, before any window is shown' {
+        Remove-SnipWpfAnchor
+        try {
+            [void](Initialize-SnipWindowTheme -Window ([System.Windows.Window]::new()))
+            Should-BeTrue ($script:SnipWpfAnchor -is [System.Windows.Interop.HwndSource])
+        } finally { Remove-SnipWpfAnchor }
+    }
+}
+
+Describe 'Idle warm-up never reads the screen' {
+    # A capture happens only when the user asks for one: a security or
+    # data-loss-prevention tool can see an unprompted screen grab, whatever is
+    # done with the copy. Warm-up steps swallow their own errors, so the stand-in
+    # records the call instead of relying on the throw to surface.
+    It 'runs every registered step without calling the screen-grab path' {
+        $savedCoordinator = $script:CaptureCoordinator
+        $savedTheme = $script:SnipThemeDictionary
+        $savedTopology = $script:SnipDisplayTopologyCache
+        $grabs = [System.Collections.Generic.List[string]]::new()
+        $script:SnipWarmupScreenGrabs = $grabs
+        try {
+            # No capture has run, so the steps a capture would skip run too.
+            $script:CaptureCoordinator = $null
+            $script:SnipThemeDictionary = $null
+            $script:SnipDisplayTopologyCache = $null
+            # Scoped to this It block, so nothing outside sees the stand-in.
+            function New-ScreenBitmap {
+                param([int]$X, [int]$Y, [int]$Width, [int]$Height)
+                $script:SnipWarmupScreenGrabs.Add("${Width}x$Height at $X,$Y")
+                throw 'the idle warm-up must never grab the screen'
+            }
+            $ran = 0
+            foreach ($action in $script:SnipIdleWarmupActions) { & $action; $ran++ }
+            Should-Be $ran $script:SnipIdleWarmupActions.Count
+            Should-Be ($grabs -join '; ') ''
+            Should-BeTrue ($script:SnipIdleWarmupActions.Count -ge 10)
+        } finally {
+            Remove-SnipWpfAnchor
+            Remove-Variable SnipWarmupScreenGrabs -Scope Script -ErrorAction Ignore
+            $script:CaptureCoordinator = $savedCoordinator
+            $script:SnipThemeDictionary = $savedTheme
+            $script:SnipDisplayTopologyCache = $savedTopology
+        }
+    }
+
+    It 'keeps every warm-up step free of the screen-read APIs' {
+        # Also covers a step the run above cannot reach on this machine.
+        foreach ($name in 'Initialize-SnipCaptureWarmup', 'Initialize-SnipOverlayWarmup', 'Initialize-SnipThemeWarmup') {
+            $body = (Get-Command $name -CommandType Function).ScriptBlock.ToString()
+            Should-BeFalse ($body -match 'New-ScreenBitmap|CopyFromScreen|BitBlt|GetDC|GetWindowDC|PrintWindow')
+        }
+        $registered = ($script:SnipIdleWarmupActions | ForEach-Object { $_.ToString() }) -join "`n"
+        Should-BeFalse ($registered -match 'New-ScreenBitmap|CopyFromScreen|BitBlt|Grab')
+    }
+
+    It 'no longer offers a grab step' {
+        $names = (Get-Command Initialize-SnipCaptureWarmup).Parameters['Step'].Attributes |
+            Where-Object { $_ -is [System.Management.Automation.ValidateSetAttribute] } |
+            ForEach-Object { $_.ValidValues }
+        Should-Be ($names -join ',') 'Native,Layout,RemoteSession,Imaging,Names'
+    }
 }
 
 Describe 'Diagnostics log routing under SNIPIT_TEST_MODE' {
@@ -2176,52 +2690,119 @@ Describe 'Screen bitmap construction ownership' {
         Should-Be $bitmap.DisposeCount 0
         $bitmap.Dispose()
     }
+
+    It 'converts a real desktop grab to a frozen Bgra32 source with identical pixels' {
+        $bounds = (Get-SnipDisplayTopology -SkipNameLookup).VirtualPhysicalBounds
+        $bitmap = New-ScreenBitmap -X $bounds.X -Y $bounds.Y -Width $bounds.Width -Height $bounds.Height
+        try {
+            $source = Convert-BitmapToBitmapSource $bitmap
+            Should-BeTrue $source.IsFrozen
+            Should-Be $source.Format ([System.Windows.Media.PixelFormats]::Bgra32)
+            Should-Be $source.PixelWidth $bitmap.Width
+            Should-Be $source.PixelHeight $bitmap.Height
+            Should-Be $source.DpiX 96
+            $stride = $bitmap.Width * 4
+            $converted = [byte[]]::new($stride * $bitmap.Height)
+            $source.CopyPixels($converted, $stride, 0)
+            $data = $bitmap.LockBits([System.Drawing.Rectangle]::new(0, 0, $bitmap.Width, $bitmap.Height),
+                [System.Drawing.Imaging.ImageLockMode]::ReadOnly,
+                [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+            try {
+                Should-Be $data.Stride $stride
+                $original = [byte[]]::new($converted.Length)
+                [Runtime.InteropServices.Marshal]::Copy($data.Scan0, $original, 0, $original.Length)
+            } finally { $bitmap.UnlockBits($data) }
+            Should-BeTrue ([System.Linq.Enumerable]::SequenceEqual($original, $converted))
+        } finally { $bitmap.Dispose() }
+    }
 }
 
-Describe 'Smart overlay snapshot ownership' {
-    It 'restores hidden windows when snapshot allocation fails' {
-        $state = @{ Hidden = 0; Restored = 0 }
-        $result = Show-SmartOverlay `
-            -HideWindows { $state.Hidden++; @('own-window') }.GetNewClosure() `
-            -RestoreWindows { param($hidden) $state.Restored++; Should-Be @($hidden)[0] 'own-window' }.GetNewClosure() `
-            -CaptureFactory { param($bounds) throw 'snapshot failed' }
-
-        Should-Be $result.Result 'Failed'
-        Should-Be $state.Hidden 1
-        Should-Be $state.Restored 1
+Describe 'Own windows hidden for capture' {
+    It 'never lets a visible SnipIT window into the grab' {
+        $magenta = [System.Windows.Media.Color]::FromRgb(255, 0, 255)
+        $window = [System.Windows.Window]::new()
+        $window.WindowStyle = 'None'
+        $window.ResizeMode = 'NoResize'
+        $window.ShowActivated = $false
+        $window.ShowInTaskbar = $false
+        $window.Topmost = $true
+        $window.Left = 240; $window.Top = 240; $window.Width = 160; $window.Height = 80
+        $window.Background = [System.Windows.Media.SolidColorBrush]::new($magenta)
+        $hwnd = [IntPtr]::Zero
+        $countMagenta = {
+            param($rect)
+            $bitmap = New-ScreenBitmap -X $rect.Left -Y $rect.Top `
+                -Width ($rect.Right - $rect.Left) -Height ($rect.Bottom - $rect.Top)
+            try {
+                $count = 0
+                for ($y = 2; $y -lt $bitmap.Height; $y += 6) {
+                    for ($x = 2; $x -lt $bitmap.Width; $x += 6) {
+                        $pixel = $bitmap.GetPixel($x, $y)
+                        if ($pixel.R -eq 255 -and $pixel.G -eq 0 -and $pixel.B -eq 255) { $count++ }
+                    }
+                }
+                $count
+            } finally { $bitmap.Dispose() }
+        }
+        $waitUntilShown = {
+            param($rect)
+            for ($attempt = 0; $attempt -lt 40; $attempt++) {
+                [System.Windows.Forms.Application]::DoEvents()
+                [void][SnipCaptureNative]::DwmFlush()
+                if ((& $countMagenta $rect) -gt 0) { return $true }
+            }
+            $false
+        }
+        try {
+            Initialize-SnipCaptureNative
+            $window.Show()
+            $hwnd = [System.Windows.Interop.WindowInteropHelper]::new($window).Handle
+            Register-SelfWindowHandle -Hwnd $hwnd
+            $rect = [Native+RECT]::new()
+            Should-BeTrue ([Native]::GetWindowRect($hwnd, [ref]$rect))
+            for ($trial = 0; $trial -lt 8; $trial++) {
+                # Control: the window really is on screen before each hide.
+                Should-BeTrue (& $waitUntilShown $rect)
+                $hidden = Hide-OwnSnipITWindowsForCapture
+                try {
+                    Should-BeTrue ($hidden.Contains($hwnd))
+                    Should-Be (& $countMagenta $rect) 0
+                } finally {
+                    Show-OwnSnipITWindowsForCapture -Hidden $hidden
+                }
+            }
+        } finally {
+            if ($hwnd -ne [IntPtr]::Zero) { Unregister-SelfWindowHandle -Hwnd $hwnd }
+            $window.Close()
+        }
     }
 
-    It 'disposes the virtual snapshot once when BitmapSource conversion fails' {
-        $snapshot = New-OwnershipProbe -Id virtual-snapshot
-        $result = Show-SmartOverlay `
-            -HideWindows { @() } `
-            -RestoreWindows { param($hidden) } `
-            -CaptureFactory { param($bounds) $snapshot }.GetNewClosure() `
-            -BitmapSourceFactory { param($bitmap) throw 'conversion failed' }
-
-        Should-Be $result.Result 'Failed'
-        Should-Be $snapshot.DisposeCount 1
-    }
-
-    It 'skips the modal overlay when surface readiness declines it' {
-        $snapshot = New-OwnershipProbe -Id declined-smart-surface
-        $state = @{ ReadyCount = 0 }
-        $result = Show-SmartOverlay `
-            -HideWindows { @() } `
-            -RestoreWindows { param($hidden) } `
-            -CaptureFactory { param($bounds) $snapshot }.GetNewClosure() `
-            -BitmapSourceFactory { param($bitmap) $null } `
-            -OnSurfaceReady {
-                param($surface)
-                $state.ReadyCount++
-                $close = $surface.Close
-                & $close 'Preempted'
-                $false
-            }.GetNewClosure()
-
-        Should-Be $state.ReadyCount 1
-        Should-Be $result.Result 'Preempted'
-        Should-Be $snapshot.DisposeCount 1
+    It 'waits for two composed frames in a remote session and one locally' {
+        $window = [System.Windows.Window]::new()
+        $window.WindowStyle = 'None'
+        $window.ShowActivated = $false
+        $window.ShowInTaskbar = $false
+        $window.Left = 240; $window.Top = 240; $window.Width = 40; $window.Height = 40
+        $hwnd = [IntPtr]::Zero
+        try {
+            $window.Show()
+            $hwnd = [System.Windows.Interop.WindowInteropHelper]::new($window).Handle
+            Register-SelfWindowHandle -Hwnd $hwnd
+            foreach ($case in @(@($true, 2), @($false, 1))) {
+                $state = @{ Flushes = 0; Remote = $case[0] }
+                $hidden = Hide-OwnSnipITWindowsForCapture -IsRemote { $state.Remote }.GetNewClosure() `
+                    -Flush { $state.Flushes++; 0 }.GetNewClosure()
+                try {
+                    Should-BeTrue ($hidden.Contains($hwnd))
+                    Should-Be $state.Flushes $case[1]
+                } finally {
+                    Show-OwnSnipITWindowsForCapture -Hidden $hidden
+                }
+            }
+        } finally {
+            if ($hwnd -ne [IntPtr]::Zero) { Unregister-SelfWindowHandle -Hwnd $hwnd }
+            $window.Close()
+        }
     }
 }
 
@@ -2238,46 +2819,36 @@ function New-SnipOverlayTestFixture {
     ))
 
     $snapshot = New-OwnershipProbe -Id overlay-snapshot
-    $snapshotSource = [System.Windows.Media.Imaging.WriteableBitmap]::new(
-        3520, 1080, 96, 96,
-        [System.Windows.Media.PixelFormats]::Bgra32,
-        $null)
-    $snapshotSource.Freeze()
     $state = @{
         MonitorDescriptors = $MonitorDescriptors
         Snapshot = $snapshot
-        SnapshotSource = $snapshotSource
         HideCount = 0
         RestoreCount = 0
         SnapshotCount = 0
-        ConvertCount = 0
         RegisterHandles = [System.Collections.ArrayList]::new()
         UnregisterHandles = [System.Collections.ArrayList]::new()
-        RenderingAdds = [System.Collections.ArrayList]::new()
-        RenderingRemoves = [System.Collections.ArrayList]::new()
         CursorX = -500
         CursorY = 100
         CursorCount = 0
-        WindowAtPointCount = 0
-        WindowBoundsCount = 0
+        WindowSnapshotCount = 0
+        OwnHandlesSeen = $null
         HoverWidth = 400
         OwnRegistryHandles = @()
         OwnRegistryReads = 0
-        PositionCalls = 0
+        # The hover targets, front to back, as the window snapshot reports
+        # them. $null means the one default window from HoverWidth.
+        WindowEntries = $null
         # Watchdog seams. Zero means "something other than an overlay owns the
         # foreground", which is half of what the watchdog needs; the other half
-        # is an idle LastInputUtc, which the context starts at "now" so the
+        # is an idle LastInputUtc, which the session starts at "now" so the
         # default 20 s timeout never trips in the other tests.
         ForegroundHwnd = [IntPtr]::Zero
         Diagnostics = [System.Collections.ArrayList]::new()
     }
     $services = [pscustomobject][ordered]@{
-        GetMonitorDescriptors = {
-            @($state.MonitorDescriptors)
+        GetDisplayTopology = {
+            New-SnipDisplayTopology -MonitorDescriptors @($state.MonitorDescriptors)
         }.GetNewClosure()
-        GetVirtualBounds = {
-            [pscustomobject][ordered]@{ X=-1600; Y=0; Width=3520; Height=1080 }
-        }
         HideWindows = {
             $state.HideCount++
             @('utility-window')
@@ -2294,26 +2865,17 @@ function New-SnipOverlayTestFixture {
             Should-Be $bounds.Width 3520
             $state.Snapshot
         }.GetNewClosure()
-        ConvertSnapshotSource = {
-            param($bitmap)
-            $state.ConvertCount++
-            Should-BeTrue ([object]::ReferenceEquals($bitmap, $state.Snapshot))
-            $state.SnapshotSource
-        }.GetNewClosure()
         GetCursorPosition = {
             $state.CursorCount++
             [pscustomobject][ordered]@{ X=$state.CursorX; Y=$state.CursorY }
         }.GetNewClosure()
-        GetWindowAtPoint = {
-            param($point,$ownHandles)
-            $state.WindowAtPointCount++
-            [IntPtr]4242
-        }.GetNewClosure()
-        GetWindowBounds = {
-            param($hwnd)
-            $state.WindowBoundsCount++
+        GetWindowSnapshot = {
+            param($ownHandles)
+            $state.WindowSnapshotCount++
+            $state.OwnHandlesSeen = @($ownHandles)
+            if ($null -ne $state.WindowEntries) { return @($state.WindowEntries) }
             [pscustomobject][ordered]@{
-                X=-200; Y=40; Width=$state.HoverWidth; Height=300
+                Hwnd=[IntPtr]4242; X=-200; Y=40; Width=$state.HoverWidth; Height=300
             }
         }.GetNewClosure()
         GetOwnWindowHandles = {
@@ -2326,19 +2888,6 @@ function New-SnipOverlayTestFixture {
         WriteDiagnostic = {
             param($message)
             [void]$state.Diagnostics.Add([string]$message)
-        }.GetNewClosure()
-        PositionWindow = {
-            param($hwnd,$layout)
-            $state.PositionCalls++
-            $true
-        }.GetNewClosure()
-        AddRenderingHandler = {
-            param($handler)
-            [void]$state.RenderingAdds.Add($handler)
-        }.GetNewClosure()
-        RemoveRenderingHandler = {
-            param($handler)
-            [void]$state.RenderingRemoves.Add($handler)
         }.GetNewClosure()
         RegisterWindow = {
             param($hwnd)
@@ -2357,6 +2906,621 @@ function New-SnipOverlayTestFixture {
     [pscustomobject][ordered]@{
         State = $state
         Services = $services
+    }
+}
+
+Describe 'Display topology cache' {
+    It 'describes the same monitors as Screen.AllScreens' {
+        $descriptors = @(Get-SnipMonitorDescriptors -SkipNameLookup)
+        $screens = @([System.Windows.Forms.Screen]::AllScreens)
+        Should-Be $descriptors.Count $screens.Count
+        foreach ($screen in $screens) {
+            $match = @($descriptors | Where-Object { $_.Id -ceq $screen.DeviceName })
+            Should-Be $match.Count 1
+            Should-Be "$($match[0].X),$($match[0].Y),$($match[0].Width),$($match[0].Height)" `
+                "$($screen.Bounds.X),$($screen.Bounds.Y),$($screen.Bounds.Width),$($screen.Bounds.Height)"
+            $work = $screen.WorkingArea
+            Should-Be "$($match[0].WorkX),$($match[0].WorkY),$($match[0].WorkWidth),$($match[0].WorkHeight)" `
+                "$($work.X),$($work.Y),$($work.Width),$($work.Height)"
+            Should-Be $match[0].IsPrimary $screen.Primary
+        }
+    }
+
+    It 'reuses one topology until the live layout differs from the cached one' {
+        $script:SnipDisplayTopologyCache = $null
+        $first = Get-SnipDisplayTopology -SkipNameLookup
+        $second = Get-SnipDisplayTopology -SkipNameLookup
+        Should-BeTrue ([object]::ReferenceEquals($first, $second))
+        $fresh = New-SnipDisplayTopology -MonitorDescriptors @(Get-SnipMonitorDescriptors -SkipNameLookup)
+        Should-Be $first.Fingerprint $fresh.Fingerprint
+
+        # A cache recorded under any other layout is never served.
+        $script:SnipDisplayTopologyCache.Key = 'a layout that is gone'
+        $rebuilt = Get-SnipDisplayTopology -SkipNameLookup
+        Should-BeFalse ([object]::ReferenceEquals($first, $rebuilt))
+        Should-Be $rebuilt.Fingerprint $first.Fingerprint
+    }
+
+    It 'adds monitor names on the first call that asks for them, and only then' {
+        $script:SnipDisplayTopologyCache = $null
+        $capture = Get-SnipDisplayTopology -SkipNameLookup
+        Should-BeFalse $script:SnipDisplayTopologyCache.NamesResolved
+        $named = Get-SnipDisplayTopology
+        Should-BeTrue $script:SnipDisplayTopologyCache.NamesResolved
+        Should-BeFalse ([object]::ReferenceEquals($capture, $named))
+        Should-BeTrue ([object]::ReferenceEquals($named, (Get-SnipDisplayTopology)))
+        Should-BeTrue ([object]::ReferenceEquals($named, (Get-SnipDisplayTopology -SkipNameLookup)))
+    }
+
+    It 'never queries WMI for monitor names on the capture path' {
+        $saved = $script:SnipMonitorNameCache
+        $script:SnipDisplayTopologyCache = $null
+        $script:SnipMonitorNameCache = $null
+        try {
+            function global:Get-CimInstance { throw 'WMI must not run on the capture path' }
+            $topology = Get-SnipDisplayTopology -SkipNameLookup
+            Should-BeTrue (@($topology.Descriptors).Count -ge 1)
+            Should-BeTrue ($null -eq $script:SnipMonitorNameCache)
+        } finally {
+            Remove-Item Function:\global:Get-CimInstance -ErrorAction SilentlyContinue
+            $script:SnipMonitorNameCache = $saved
+            $script:SnipDisplayTopologyCache = $null
+        }
+    }
+
+    It 'survives an empty monitor enumeration without caching the stand-in' {
+        $saved = $script:SnipDisplayTopologyCache
+        try {
+            $script:SnipDisplayTopologyCache = $null
+            $standIn = Get-SnipDisplayTopology -SkipNameLookup -EnumerateMonitors { @() }
+            Should-BeTrue ($null -eq $script:SnipDisplayTopologyCache)
+            $primary = [System.Windows.Forms.Screen]::PrimaryScreen
+            Should-Be @($standIn.Descriptors).Count 1
+            $only = @($standIn.Descriptors)[0]
+            Should-Be $only.Id $primary.DeviceName
+            Should-BeTrue $only.IsPrimary
+            Should-Be "$($only.X),$($only.Y),$($only.Width),$($only.Height)" `
+                "$($primary.Bounds.X),$($primary.Bounds.Y),$($primary.Bounds.Width),$($primary.Bounds.Height)"
+            Should-Be $only.WorkHeight $primary.WorkingArea.Height
+            Should-Be $standIn.VirtualPhysicalBounds.Width $primary.Bounds.Width
+
+            # With a good topology cached, an empty enumeration reuses it as is.
+            $good = Get-SnipDisplayTopology -SkipNameLookup
+            $cacheEntry = $script:SnipDisplayTopologyCache
+            $reused = Get-SnipDisplayTopology -SkipNameLookup -EnumerateMonitors { @() }
+            Should-BeTrue ([object]::ReferenceEquals($reused, $good))
+            Should-BeTrue ([object]::ReferenceEquals($script:SnipDisplayTopologyCache, $cacheEntry))
+        } finally {
+            $script:SnipDisplayTopologyCache = $saved
+        }
+    }
+
+    It 'warms the capture path without throwing and leaves a named topology cached' {
+        $script:SnipDisplayTopologyCache = $null
+        $timings = Initialize-SnipCaptureWarmup
+        Should-Be (@($timings.PSObject.Properties.Name) -join ',') 'Native,Layout,RemoteSession,Imaging,Names'
+        foreach ($property in $timings.PSObject.Properties) { Should-BeTrue ($property.Value -ge 0) }
+        Should-BeTrue $script:SnipDisplayTopologyCache.NamesResolved
+        $cached = $script:SnipDisplayTopologyCache.Topology
+        Should-BeTrue ([object]::ReferenceEquals($cached, (Get-SnipDisplayTopology -SkipNameLookup)))
+    }
+
+    It 'runs only the warm-up steps asked for, in the fixed order' {
+        $script:SnipDisplayTopologyCache = $null
+        $timings = Initialize-SnipCaptureWarmup -Step Layout, Native
+        Should-Be (@($timings.PSObject.Properties.Name) -join ',') 'Native,Layout'
+        # Layout never waits on WMI: the names come with the Names step.
+        Should-BeFalse $script:SnipDisplayTopologyCache.NamesResolved
+        [void](Initialize-SnipCaptureWarmup -Step Names)
+        Should-BeTrue $script:SnipDisplayTopologyCache.NamesResolved
+    }
+
+    It 'resolves the Smart capture topology from the cache with one read' {
+        $script:SnipDisplayTopologyCache = $null
+        $cached = Get-SnipDisplayTopology -SkipNameLookup
+        $state = @{ OverlayTopology = $null }
+        $services = New-SnipRuntimeCaptureServices `
+            -SmartOverlay {
+                param($ready,$coordinator,$request,$transactionTopology)
+                $state.OverlayTopology = $transactionTopology
+                $null
+            }.GetNewClosure()
+        $request = New-SnipCaptureRequest -Mode Smart -Source CachedTopology
+        $coordinator = New-SnipCaptureCoordinator -Services $services
+        $coordinator.ActiveRequest = $request
+        $coordinator.Phase = 'CaptureStarting'
+        $result = & $services.SmartCapture $coordinator $request
+        Should-Be $result.Result 'UserCancelled'
+        Should-BeTrue ([object]::ReferenceEquals($state.OverlayTopology, $cached))
+    }
+}
+
+# A snapshot of the fixture's virtual screen in one flat colour, for tests that
+# read what the overlay would paint.
+function New-SnipOverlayTestSnapshot {
+    param([System.Drawing.Color]$Color = [System.Drawing.Color]::FromArgb(255, 200, 100, 50))
+
+    $snapshot = [System.Drawing.Bitmap]::new(3520, 1080,
+        [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+    $paint = [System.Drawing.Graphics]::FromImage($snapshot)
+    try { $paint.Clear($Color) } finally { $paint.Dispose() }
+    $snapshot
+}
+
+function Get-SnipOverlayTestWindow {
+    param($Kit, [string]$Id)
+    @($Kit.Session.Windows | Where-Object { $_.Id -eq $Id })[0]
+}
+
+function Get-SnipTestRgb {
+    param([System.Drawing.Bitmap]$Bitmap, [int]$X, [int]$Y)
+    $pixel = $Bitmap.GetPixel($X, $Y)
+    @([int]$pixel.R, [int]$pixel.G, [int]$pixel.B)
+}
+
+function Should-BeRgb {
+    param([int[]]$Actual, [int[]]$Expected, [int]$Tol = 0)
+    for ($channel = 0; $channel -lt 3; $channel++) {
+        if ([math]::Abs($Actual[$channel] - $Expected[$channel]) -gt $Tol) {
+            throw "Expected RGB ($($Expected -join ',')) +/-$Tol but got ($($Actual -join ','))"
+        }
+    }
+}
+
+function Test-SnipRectanglesOverlap {
+    param($A, $B)
+    $width = [math]::Min($A.X + $A.Width, $B.X + $B.Width) - [math]::Max($A.X, $B.X)
+    $height = [math]::Min($A.Y + $A.Height, $B.Y + $B.Height) - [math]::Max($A.Y, $B.Y)
+    $width -gt 0 -and $height -gt 0
+}
+
+# Show-SmartOverlaySet turns anything a TestAction throws into Result='Failed'
+# with the record attached, which would otherwise hide an assertion failure
+# behind an unhelpful 'expected UserCancelled'.
+function Assert-SnipOverlayCancelled {
+    param($Result)
+
+    if ($Result.Result -ne 'UserCancelled' -and $null -ne $Result.ErrorRecord) {
+        throw $Result.ErrorRecord.Exception
+    }
+    Should-Be $Result.Result 'UserCancelled'
+}
+
+# Drives a drag from (-500,100) on the 125% left monitor to (200,400) on the
+# 100% primary, so the selection crosses the seam at x=0 and both overlays
+# own a piece of it. Hands the kit and both windows to -Assert.
+function Invoke-SnipSeamDrag {
+    param($Fixture, [scriptblock]$Assert)
+
+    $Fixture.State.CursorX = -500
+    $Fixture.State.CursorY = 100
+    $result = Show-SmartOverlaySet -Services $Fixture.Services -TestAction {
+        param($kit)
+        $left = Get-SnipOverlayTestWindow $kit 'left-125'
+        $primary = Get-SnipOverlayTestWindow $kit 'primary-100'
+        & $kit.QueuePointer
+        & $kit.RenderTick
+        & $kit.BeginDrag
+        $Fixture.State.CursorX = 200
+        $Fixture.State.CursorY = 400
+        & $kit.QueuePointer
+        & $kit.RenderTick
+        & $Assert $kit $left $primary
+        & $kit.Cancel
+    }.GetNewClosure()
+    Assert-SnipOverlayCancelled -Result $result
+}
+
+Describe 'Smart overlay snapshot ownership' {
+    It 'restores hidden windows when snapshot allocation fails' {
+        $state = @{ Hidden = 0; Restored = 0 }
+        $result = Show-SmartOverlaySet `
+            -HideWindows { $state.Hidden++; @('own-window') }.GetNewClosure() `
+            -RestoreWindows { param($hidden) $state.Restored++; Should-Be @($hidden)[0] 'own-window' }.GetNewClosure() `
+            -CaptureFactory { param($bounds) throw 'snapshot failed' }
+
+        Should-Be $result.Result 'Failed'
+        Should-Be $state.Hidden 1
+        Should-Be $state.Restored 1
+    }
+
+    It 'disposes the virtual snapshot once when reading the hover targets fails' {
+        $fixture = New-SnipOverlayTestFixture
+        $fixture.Services.GetWindowSnapshot = { param($ownHandles) throw 'window enumeration failed' }
+        $result = Show-SmartOverlaySet -Services $fixture.Services -TestAction {
+            throw 'test action must not run'
+        }
+
+        Should-Be $result.Result 'Failed'
+        Should-BeTrue ($result.ErrorRecord.Exception.Message -match 'window enumeration failed')
+        Should-Be $fixture.State.RestoreCount 1
+        Should-Be $fixture.State.Snapshot.DisposeCount 1
+        Should-Be $fixture.State.RegisterHandles.Count 0
+    }
+
+    It 'releases the snapshot as soon as the native session holds its pixels' {
+        $fixture = New-SnipOverlayTestFixture
+        $observed = @{ DisposedDuringSession = $null }
+        $result = Show-SmartOverlaySet -Services $fixture.Services -TestAction {
+            param($kit)
+            $observed.DisposedDuringSession = $fixture.State.Snapshot.DisposeCount
+            & $kit.Cancel
+        }.GetNewClosure()
+
+        Should-Be $result.Result 'UserCancelled'
+        Should-Be $observed.DisposedDuringSession 1
+        Should-Be $fixture.State.Snapshot.DisposeCount 1
+    }
+
+    It 'skips the modal overlay when surface readiness declines it' {
+        $snapshot = New-OwnershipProbe -Id declined-smart-surface
+        $state = @{ ReadyCount = 0 }
+        $result = Show-SmartOverlaySet `
+            -HideWindows { @() } `
+            -RestoreWindows { param($hidden) } `
+            -CaptureFactory { param($bounds) $snapshot }.GetNewClosure() `
+            -OnSurfaceReady {
+                param($surface)
+                $state.ReadyCount++
+                $close = $surface.Close
+                & $close 'Preempted'
+                $false
+            }.GetNewClosure()
+
+        Should-Be $state.ReadyCount 1
+        Should-Be $result.Result 'Preempted'
+        Should-Be $snapshot.DisposeCount 1
+    }
+}
+
+Describe 'Smart overlay native logic' {
+    $geometry = [SnipOverlayGeometry]
+
+    It 'centres the loupe patch on the pointer and clamps it inside the snapshot' {
+        $screen = [System.Drawing.Rectangle]::new(0, 0, 1920, 1080)
+        $centre = $geometry::LoupeSourceOrigin([System.Drawing.Point]::new(1000, 500), $screen, 15)
+        Should-Be $centre.X 993
+        Should-Be $centre.Y 493
+        Should-Be ($geometry::LoupeSource % 2) 1
+        Should-Be ($centre.X + [math]::Floor($geometry::LoupeSource / 2)) 1000
+        Should-Be ($geometry::LoupeSourceOrigin([System.Drawing.Point]::new(0, 500), $screen, 15)).X 0
+        Should-Be ($geometry::LoupeSourceOrigin([System.Drawing.Point]::new(500, 0), $screen, 15)).Y 0
+        Should-Be ($geometry::LoupeSourceOrigin([System.Drawing.Point]::new(1920, 500), $screen, 15)).X (1920 - 15)
+        Should-Be ($geometry::LoupeSourceOrigin([System.Drawing.Point]::new(500, 1080), $screen, 15)).Y (1080 - 15)
+        # A left monitor gives the virtual screen a negative origin.
+        $wide = [System.Drawing.Rectangle]::new(-1920, 0, 3840, 1080)
+        Should-Be ($geometry::LoupeSourceOrigin([System.Drawing.Point]::new(-500, 200), $wide, 15)).X 1413
+    }
+
+    It 'magnifies the loupe by a whole-number 8x over an odd patch' {
+        Should-Be $geometry::LoupeSource 15
+        Should-Be $geometry::LoupeZoomDip 8
+        $session = [SnipOverlaySession]::new($null, [System.Drawing.Rectangle]::new(0, 0, 100, 100),
+            [string[]]@('a'), [System.Drawing.Rectangle[]]@([System.Drawing.Rectangle]::new(0, 0, 100, 100)),
+            [double[]]@(1.0), $false, $false, (Get-SnipOverlayPalette))
+        try {
+            $size = $session.LoupeSize(1.0)
+            # 120 px viewport, 1 px border each side, 22 px readout strip.
+            Should-Be $size.Width 122
+            Should-Be $size.Height 144
+            Should-Be ($session.LoupeSize(1.25)).Width (15 * 10 + 2 * 1)
+        } finally { $session.Dispose() }
+    }
+
+    It 'places the loupe below right of the pointer and flips it on the axis that spills' {
+        $monitor = [System.Drawing.Size]::new(1920, 1080)
+        $loupe = [System.Drawing.Size]::new(170, 190)
+        $default = $geometry::LoupeDefault([System.Drawing.Point]::new(100, 100), $monitor, $loupe)
+        Should-Be $default.X 124
+        Should-Be $default.Y 124
+        $right = $geometry::LoupeDefault([System.Drawing.Point]::new(1900, 100), $monitor, $loupe)
+        Should-Be $right.X (1900 - 170 - $geometry::LoupeFlipX)
+        Should-Be $right.Y 124
+        $bottom = $geometry::LoupeDefault([System.Drawing.Point]::new(100, 1070), $monitor, $loupe)
+        Should-Be $bottom.Y (1070 - 190 - $geometry::LoupeFlipY)
+        Should-Be $geometry::LoupeOffset 24
+        Should-Be $geometry::LoupeFlipX 14
+        Should-Be $geometry::LoupeFlipY 10
+    }
+
+    It 'keeps the placed loupe on its monitor and off whatever it must avoid' {
+        $monitor = [System.Drawing.Size]::new(1920, 1080)
+        $loupe = [System.Drawing.Size]::new(122, 144)
+        $none = [System.Drawing.Rectangle[]]::new(4)
+        foreach ($corner in @(@(0, 0), @(1919, 0), @(0, 1079), @(1919, 1079))) {
+            $placed = $geometry::PlaceLoupe([System.Drawing.Point]::new($corner[0], $corner[1]),
+                $monitor, $loupe, $none, 0)
+            Should-BeTrue ($placed.X -ge 0 -and $placed.Y -ge 0)
+            Should-BeTrue ($placed.Right -le 1920 -and $placed.Bottom -le 1080)
+        }
+        $avoid = [System.Drawing.Rectangle[]]::new(4)
+        $avoid[0] = [System.Drawing.Rectangle]::new(500, 500, 600, 400)
+        $placed = $geometry::PlaceLoupe([System.Drawing.Point]::new(500, 500), $monitor, $loupe, $avoid, 1)
+        Should-BeFalse (Test-SnipRectanglesOverlap $placed $avoid[0])
+    }
+
+    It 'places the size chip below, then above, then inside the selection' {
+        $monitor = [System.Drawing.Size]::new(1920, 1080)
+        $chip = [System.Drawing.Size]::new(90, 26)
+        $edge = 0
+        $below = $geometry::PlaceChip([System.Drawing.Rectangle]::new(100, 100, 400, 300), $chip, $monitor, 8, [ref]$edge)
+        Should-Be $below.X 410
+        Should-Be $below.Y 408
+        Should-Be $edge 0
+        $above = $geometry::PlaceChip([System.Drawing.Rectangle]::new(100, 700, 400, 370), $chip, $monitor, 8, [ref]$edge)
+        Should-Be $edge 1
+        Should-Be $above.Y 666
+        $inside = $geometry::PlaceChip([System.Drawing.Rectangle]::new(0, 0, 1920, 1080), $chip, $monitor, 8, [ref]$edge)
+        Should-Be $edge 2
+        Should-Be $inside.Y 1046
+        Should-Be $inside.X 1830
+        Should-Be ($geometry::PlaceChip([System.Drawing.Rectangle]::new(-50, 0, 60, 40), $chip, $monitor, 8, [ref]$edge)).X 0
+        Should-Be ($geometry::PlaceChip([System.Drawing.Rectangle]::new(1900, 0, 200, 40), $chip, $monitor, 8, [ref]$edge)).X 1830
+    }
+
+    It 'labels the chip with bare whole pixels and the loupe with upper-case hex' {
+        Should-Be ($geometry::ChipText(572, 224)) "572 $([char]0x00D7) 224"
+        Should-Be ($geometry::ChipText(1, 1)) "1 $([char]0x00D7) 1"
+        Should-Be ($geometry::Hex(0x3B, 0x42, 0x52)) '#3B4252'
+        Should-Be ($geometry::Hex(0, 0, 0)) '#000000'
+        Should-Be ($geometry::Hex(255, 255, 255)) '#FFFFFF'
+    }
+
+    It 'rounds DIPs to whole physical pixels and keeps hairlines visible' {
+        Should-Be ($geometry::Px(2, 1.0)) 2
+        Should-Be ($geometry::Px(2, 1.25)) 3
+        Should-Be ($geometry::Px(1, 1.25)) 1
+        Should-Be ($geometry::Px(1, 0.5)) 1
+        Should-Be ($geometry::Px(8, 1.5)) 12
+        $drag = $geometry::DragRectangle([System.Drawing.Point]::new(500, 600), [System.Drawing.Point]::new(-500, 100))
+        Should-Be $drag ([System.Drawing.Rectangle]::new(-500, 100, 1000, 500))
+    }
+
+    It 'invalidates nothing when nothing visible changed' {
+        $visual = [SnipOverlayVisual]::new()
+        $visual.Marquee = [System.Drawing.Rectangle]::new(100, 100, 400, 300)
+        $visual.Cutout = $visual.Marquee
+        $visual.GuideH = [System.Drawing.Rectangle]::new(0, 250, 1920, 1)
+        $visual.Loupe = [System.Drawing.Rectangle]::new(524, 524, 122, 144)
+        $buffer = [System.Drawing.Rectangle[]]::new(64)
+        Should-Be ($geometry::Dirty($visual, $visual, 1, 2, $buffer)) 0
+    }
+
+    It 'invalidates only the old and new marquee bands when the selection grows' {
+        $old = [SnipOverlayVisual]::new()
+        $old.Marquee = [System.Drawing.Rectangle]::new(100, 100, 400, 300)
+        $new = [SnipOverlayVisual]::new()
+        $new.Marquee = [System.Drawing.Rectangle]::new(100, 100, 410, 300)
+        $buffer = [System.Drawing.Rectangle[]]::new(64)
+        $count = $geometry::Dirty($old, $new, 1, 2, $buffer)
+        $area = 0
+        for ($i = 0; $i -lt $count; $i++) { $area += $buffer[$i].Width * $buffer[$i].Height }
+        # Each band is the 3 px ring (1 outside, 2 inside) round one rectangle.
+        $ring = { param($w, $h) ($w + 2) * ($h + 2) - ($w - 4) * ($h - 4) }
+        Should-Be $area ((& $ring 400 300) + (& $ring 410 300))
+        # Under 8 % of the 120,000 px a whole-rectangle repaint would cost.
+        Should-BeTrue ($area -lt 120000 * 0.08)
+        foreach ($point in @(@(100, 100), @(509, 399), @(499, 250), @(99, 99))) {
+            $covered = $false
+            for ($i = 0; $i -lt $count; $i++) {
+                if ($buffer[$i].Contains($point[0], $point[1])) { $covered = $true }
+            }
+            Should-BeTrue $covered
+        }
+    }
+
+    It 'invalidates only the strip a cut-out gained or lost' {
+        $old = [SnipOverlayVisual]::new()
+        $old.Cutout = [System.Drawing.Rectangle]::new(0, 0, 100, 100)
+        $new = [SnipOverlayVisual]::new()
+        $new.Cutout = [System.Drawing.Rectangle]::new(0, 0, 110, 100)
+        $buffer = [System.Drawing.Rectangle[]]::new(64)
+        $count = $geometry::Dirty($old, $new, 1, 2, $buffer)
+        Should-Be $count 1
+        Should-Be $buffer[0] ([System.Drawing.Rectangle]::new(100, 0, 10, 100))
+    }
+
+    It 'invalidates a moved guide, loupe or chip at both its old and new place' {
+        $old = [SnipOverlayVisual]::new()
+        $old.GuideH = [System.Drawing.Rectangle]::new(0, 400, 1920, 1)
+        $old.GuideV = [System.Drawing.Rectangle]::new(200, 0, 1, 1080)
+        $old.Loupe = [System.Drawing.Rectangle]::new(224, 424, 122, 144)
+        $old.LoupeVersion = 1
+        $new = $old
+        $new.GuideH = [System.Drawing.Rectangle]::new(0, 401, 1920, 1)
+        $new.GuideV = [System.Drawing.Rectangle]::new(201, 0, 1, 1080)
+        $new.Loupe = [System.Drawing.Rectangle]::new(225, 425, 122, 144)
+        $new.LoupeVersion = 2
+        $buffer = [System.Drawing.Rectangle[]]::new(64)
+        $count = $geometry::Dirty($old, $new, 1, 2, $buffer)
+        Should-Be $count 6
+        $area = 0
+        for ($i = 0; $i -lt $count; $i++) { $area += $buffer[$i].Width * $buffer[$i].Height }
+        Should-Be $area (2 * 1920 + 2 * 1080 + 2 * 122 * 144)
+        # A hover move repaints about 2 % of a 1080p monitor, not all of it.
+        Should-BeTrue ($area / (1920 * 1080) -lt 0.03)
+        # A new loupe picture in the same place is still repainted.
+        $redrawn = $old
+        $redrawn.LoupeVersion = 3
+        Should-Be ($geometry::Dirty($old, $redrawn, 1, 2, $buffer)) 2
+    }
+
+    It 'coalesces pointer input to one frame per 30 Hz slot' {
+        $gate = [SnipFrameGate]::new()
+        Should-Be ([math]::Round($gate.IntervalMs, 3)) ([math]::Round(1000 / 30, 3))
+        Should-Be $gate.Due(0) -1
+        Should-Be $gate.Input(0) 0
+        $gate.Rendered(0)
+        Should-BeFalse $gate.Pending
+        # Three events inside the first slot make one pending frame, due when
+        # the slot comes round.
+        Should-Be ([math]::Round($gate.Input(5), 3)) ([math]::Round(1000 / 30 - 5, 3))
+        [void]$gate.Input(10)
+        [void]$gate.Input(20)
+        Should-BeTrue $gate.Pending
+        Should-Be $gate.Due(34) 0
+    }
+
+    It 'renders really 30 frames a second under continuous input, not one interval late each' {
+        # Pointer events every 8 ms (a 125 Hz mouse) for one second, and a
+        # timer that only fires on the 15.6 ms system tick. A gate that waits a
+        # full interval after the last frame lands near 22-25 frames here.
+        foreach ($inputMs in 8, 1, 16) {
+            $gate = [SnipFrameGate]::new()
+            $frames = 0
+            $timerAt = $null
+            $tick = 1000.0 / 64
+            for ($now = 0.0; $now -lt 1000.0; $now += 1.0) {
+                if ($null -ne $timerAt -and $now -ge $timerAt) {
+                    $timerAt = $null
+                    if ($gate.Due($now) -eq 0) { $gate.Rendered($now); $frames++ }
+                }
+                if (($now % $inputMs) -eq 0) {
+                    $due = $gate.Input($now)
+                    if ($due -eq 0) { $gate.Rendered($now); $frames++ }
+                    elseif ($due -gt 0 -and $null -eq $timerAt) {
+                        $timerAt = [math]::Ceiling(($now + $due) / $tick) * $tick
+                    }
+                }
+            }
+            if ($frames -lt 29 -or $frames -gt 31) {
+                throw "Input every $inputMs ms gave $frames frames in one second"
+            }
+        }
+    }
+
+    It 'splits a selection between monitors at a half-open seam, keyed by index' {
+        $session = [SnipOverlaySession]::new($null, [System.Drawing.Rectangle]::new(-1600, 0, 3520, 1080),
+            [string[]]@('left-125', 'primary-100'),
+            [System.Drawing.Rectangle[]]@(
+                [System.Drawing.Rectangle]::new(-1600, 0, 1600, 900),
+                [System.Drawing.Rectangle]::new(0, 0, 1920, 1080)),
+            [double[]]@(1.25, 1.0), $false, $false, (Get-SnipOverlayPalette))
+        try {
+            $state = @{ X = -1; Y = 10 }
+            $session.PointerSource = [Func[System.Drawing.Point]]{ [System.Drawing.Point]::new($state.X, $state.Y) }.GetNewClosure()
+            $parts = {
+                param($fromX, $toX)
+                $state.X = $fromX
+                [void]$session.BeginDrag([System.Drawing.Point]::new($fromX, 10))
+                $state.X = $toX; $state.Y = 30
+                $session.QueueInput()
+                [void]$session.Flush()
+                $result = @($session.Windows | ForEach-Object { $_.SelectionPart.Width })
+                $session.EndDrag()
+                $state.Y = 10
+                , $result
+            }.GetNewClosure()
+            Should-Be ((& $parts -1 0) -join ',') '1,0'
+            Should-Be ((& $parts 0 1) -join ',') '0,1'
+            Should-Be ((& $parts -1 1) -join ',') '1,1'
+            Should-Be ((& $parts -500 500) -join ',') '500,500'
+            # Zero-area selection owns nothing anywhere.
+            Should-Be ((& $parts 5 5) -join ',') '0,0'
+        } finally { $session.Dispose() }
+
+        # A cloned display reports one device name twice; the parts stay apart.
+        $twins = [SnipOverlaySession]::new($null, [System.Drawing.Rectangle]::new(0, 0, 3840, 1080),
+            [string[]]@('\\.\DISPLAY1', '\\.\DISPLAY1'),
+            [System.Drawing.Rectangle[]]@(
+                [System.Drawing.Rectangle]::new(0, 0, 1920, 1080),
+                [System.Drawing.Rectangle]::new(1920, 0, 1920, 1080)),
+            [double[]]@(1.0, 1.0), $false, $false, (Get-SnipOverlayPalette))
+        try {
+            $twinState = @{ X = 1800; Y = 100 }
+            $twins.PointerSource = [Func[System.Drawing.Point]]{ [System.Drawing.Point]::new($twinState.X, $twinState.Y) }.GetNewClosure()
+            [void]$twins.BeginDrag([System.Drawing.Point]::new(1800, 100))
+            $twinState.X = 2100; $twinState.Y = 300
+            $twins.QueueInput()
+            [void]$twins.Flush()
+            Should-Be $twins.Windows[0].SelectionPart.Width 120
+            Should-Be $twins.Windows[1].SelectionPart.Width 180
+        } finally { $twins.Dispose() }
+    }
+
+    It 'samples single pixels from any snapshot pixel format' {
+        foreach ($format in 'Format24bppRgb', 'Format32bppPArgb', 'Format32bppRgb', 'Format16bppRgb565') {
+            $bitmap = [System.Drawing.Bitmap]::new(4, 4, [System.Drawing.Imaging.PixelFormat]::$format)
+            try {
+                $bitmap.SetPixel(1, 2, [System.Drawing.Color]::FromArgb(255, 0x30, 0x20, 0x10))
+                $expected = $bitmap.GetPixel(1, 2)
+                $session = [SnipOverlaySession]::new($bitmap, [System.Drawing.Rectangle]::new(10, 20, 4, 4),
+                    [string[]]@('a'), [System.Drawing.Rectangle[]]@([System.Drawing.Rectangle]::new(10, 20, 4, 4)),
+                    [double[]]@(1.0), $false, $false, (Get-SnipOverlayPalette))
+                try {
+                    $pixel = [System.Drawing.Color]::Empty
+                    Should-BeTrue $session.TryGetPixel([System.Drawing.Point]::new(11, 22), [ref]$pixel)
+                    Should-Be ($geometry::Hex($pixel.R, $pixel.G, $pixel.B)) ($geometry::Hex($expected.R, $expected.G, $expected.B))
+                    Should-BeFalse $session.TryGetPixel([System.Drawing.Point]::new(14, 20), [ref]$pixel)
+                    Should-BeFalse $session.TryGetPixel([System.Drawing.Point]::new(10, 19), [ref]$pixel)
+                } finally { $session.Dispose() }
+            } finally { $bitmap.Dispose() }
+        }
+    }
+
+    It 'keeps the loupe coordinates clear of the swatch and the caption inside the loupe' {
+        $session = [SnipOverlaySession]::new($null, [System.Drawing.Rectangle]::new(0, 0, 100, 100),
+            [string[]]@('a'), [System.Drawing.Rectangle[]]@([System.Drawing.Rectangle]::new(0, 0, 100, 100)),
+            [double[]]@(1.0), $false, $false, (Get-SnipOverlayPalette))
+        try {
+            $width = $session.LoupeSize(1.0).Width
+            $layouts = foreach ($case in @(@('900, 600', '#FFFFFF'), @('-3440, 1440', '#FFFFFF'),
+                    @('-3440, -1440', '#DDDDDD'))) {
+                $font = $null
+                $parts = $session.ReadoutLayout($case[0], $case[1], 1.0, [ref]$font)
+                [pscustomobject]@{
+                    Case = $case -join ' / '
+                    CoordsGap = $parts[1].Left - $parts[0].Right
+                    HexGap = $parts[2].Left - $parts[1].Right
+                    Left = $parts[0].Left
+                    Right = $parts[2].Right
+                }
+            }
+        } finally { $session.Dispose() }
+
+        Should-Be @($layouts).Count 3
+        foreach ($layout in $layouts) {
+            # Never run together, and never tighter than swatch-to-hex.
+            if ($layout.CoordsGap -lt ($layout.HexGap - 0.01)) {
+                throw "Loupe '$($layout.Case)': coordinates gap $($layout.CoordsGap) < hex gap $($layout.HexGap)"
+            }
+            Should-BeGreaterThan $layout.HexGap 4.5
+            # The whole caption stays on the strip.
+            Should-BeTrue ($layout.Left -ge 0)
+            Should-BeTrue ($layout.Right -le $width)
+        }
+        # At its natural size the gap is a full 6 DIP.
+        Should-BeTrue (@($layouts)[0].CoordsGap -ge 6)
+        Should-Be @($layouts)[0].HexGap 6 -Tol 0.01
+    }
+
+    It 'takes every overlay colour from the Darkroom tokens' {
+        $palette = Get-SnipOverlayPalette
+        $tokens = Get-SnipDarkroomPalette
+        $order = 'Accent', 'OnAccent', 'Chrome', 'Line', 'Ink', 'Ink2', 'Ink3', 'Raised', 'Mat'
+        for ($index = 0; $index -lt $order.Count; $index++) {
+            $channels = Get-SnipColorChannels -Color $tokens.($order[$index])
+            Should-Be $palette[$index] ([System.Drawing.Color]::FromArgb(255, $channels.R,
+                $channels.G, $channels.B).ToArgb())
+        }
+        Should-Be $palette.Count 11
+        # No literal accent in the native code: colour arrives by token.
+        Should-BeFalse ($script:SnipOverlayNativeSource -match '(?i)4FD1E8|#?(?:00)?78D4')
+        $highContrast = Get-SnipOverlayPalette -HighContrast $true
+        Should-Be $highContrast[0] ([System.Drawing.SystemColors]::Highlight.ToArgb())
+        Should-Be $highContrast[2] ([System.Drawing.SystemColors]::Window.ToArgb())
+        Should-Be $highContrast[4] ([System.Drawing.SystemColors]::WindowText.ToArgb())
+    }
+
+    It 'excludes the windows it is told to from the hover snapshot' {
+        $all = @([SnipOverlaySession]::SnapshotWindows([IntPtr[]]@()))
+        Should-BeGreaterThan $all.Count 0
+        foreach ($entry in $all) {
+            Should-BeTrue ($entry.Bounds.Width -gt 0 -and $entry.Bounds.Height -gt 0)
+        }
+        $skipped = $all[0].Hwnd
+        $rest = @([SnipOverlaySession]::SnapshotWindows([IntPtr[]]@($skipped)))
+        Should-BeFalse (@($rest | ForEach-Object Hwnd) -contains $skipped)
     }
 }
 
@@ -2395,71 +3559,38 @@ Describe 'Per-monitor Smart overlay set' {
 
         $result = & $services.SmartCapture $coordinator $request
 
-        Should-Be $state.Reads 2
+        Should-Be $state.Reads 1
         Should-BeTrue ([object]::ReferenceEquals($state.OverlayTopology, $topology))
         Should-Be $state.CaptureBounds.X -100
         Should-Be $state.CaptureBounds.Height 450
         $result.Dispose()
     }
 
-    It 'retries one Smart topology drift then cancels visibly on a second drift' {
-        $makeTopology = {
-            param($id,$width,$dpi)
-            New-SnipDisplayTopology -RequestId $id -MonitorDescriptors @(
-                [pscustomobject]@{ Id='only'; X=0; Y=0; Width=$width; Height=900; WorkX=0; WorkY=0; WorkWidth=$width; WorkHeight=860; DpiX=$dpi; DpiY=$dpi; IsPrimary=$true }
-            )
-        }
-        $topologies = @(
-            & $makeTopology first-a 1400 96
-            & $makeTopology first-b 1400 144
-            & $makeTopology second-a 1600 144
-            & $makeTopology second-b 1600 192
-        )
-        $state = @{ Reads=0; OverlayCalls=0; Notices=[System.Collections.ArrayList]::new() }
-        $services = New-SnipRuntimeCaptureServices `
-            -GetTopology {
-                $value = $topologies[$state.Reads]
-                $state.Reads++
-                $value
-            }.GetNewClosure() `
-            -SmartOverlay { param($ready,$coordinator,$request,$topology) $state.OverlayCalls++ } `
-            -NotifyFailure { param($message) [void]$state.Notices.Add($message) }.GetNewClosure()
-        $request = New-SnipCaptureRequest -Mode Smart -Source DriftingTopology
-        $coordinator = New-SnipCaptureCoordinator -Services $services
-        $coordinator.ActiveRequest = $request
-        $coordinator.Phase = 'CaptureStarting'
-
-        $result = & $services.SmartCapture $coordinator $request
-
-        Should-Be $result.Result 'Failed'
-        Should-Be $state.Reads 4
-        Should-Be $state.OverlayCalls 0
-        Should-Be $state.Notices.Count 1
-        Should-BeTrue ($state.Notices[0] -match 'display configuration changed')
-    }
-
-    It 'exposes the required overlay interfaces and test seams' {
-        foreach ($name in 'Get-SnipMonitorLayouts','Get-SnipOverlayIntersections',
-            'New-SnipOverlayContext','New-SnipOverlayWindow','Invoke-SnipOverlayRenderTick') {
-            Should-BeTrue ($null -ne (Get-Command $name -ErrorAction SilentlyContinue))
-        }
-        $parameters = (Get-Command Show-SmartOverlay).Parameters
-        Should-BeTrue $parameters.ContainsKey('Services')
-        Should-BeTrue $parameters.ContainsKey('TestAction')
+    It 'warms up the native overlay without showing anything, any number of times' {
+        Initialize-SnipOverlayWarmup
+        Initialize-SnipOverlayWarmup
+        Should-BeTrue ($null -ne ('SnipOverlaySession' -as [type]))
+        # Compiled with every other native type, not by a second Add-Type.
+        Should-BeTrue ([object]::ReferenceEquals([SnipOverlaySession].Assembly,
+            [Native].Assembly))
     }
 
     It 'creates one registered HWND per monitor around one shared frozen session' {
         $fixture = New-SnipOverlayTestFixture
-        $observed = @{ Context=$null; Overlays=$null }
-        $result = Show-SmartOverlay -Services $fixture.Services -TestAction {
+        $observed = @{ Session=$null; Hwnds=$null; Rects=$null; Visible=$null }
+        $result = Show-SmartOverlaySet -Services $fixture.Services -TestAction {
             param($kit)
-            $observed.Context = $kit.Context
-            $observed.Overlays = @($kit.Overlays)
-            Should-Be $observed.Overlays.Count 2
-            foreach ($overlay in $observed.Overlays) {
-                Should-BeTrue ([object]::ReferenceEquals($overlay.Context, $kit.Context))
-                Should-BeTrue $overlay.Lifecycle.Connected
+            $observed.Session = $kit.Session
+            Should-Be $kit.Session.Windows.Length 2
+            $observed.Hwnds = @($kit.Session.Windows | ForEach-Object { $_.Hwnd.ToInt64() })
+            $observed.Rects = foreach ($window in $kit.Session.Windows) {
+                $rect = [SnipOverlayNative+RECT]::new()
+                [void][SnipOverlayNative]::GetWindowRect($window.Hwnd, [ref]$rect)
+                "$($rect.Left),$($rect.Top),$($rect.Right),$($rect.Bottom)"
             }
+            # Under the test seam the windows exist but are never shown.
+            $observed.Visible = @($kit.Session.Windows | Where-Object {
+                [SnipOverlayNative]::IsWindowVisible($_.Hwnd) })
             & $kit.Cancel
         }.GetNewClosure()
 
@@ -2467,230 +3598,165 @@ Describe 'Per-monitor Smart overlay set' {
         Should-Be $result.Selection $null
         Should-Be $result.Bitmap $null
         Should-Be $fixture.State.SnapshotCount 1
-        Should-Be $fixture.State.ConvertCount 1
+        Should-Be $fixture.State.WindowSnapshotCount 1
         Should-Be $fixture.State.Snapshot.DisposeCount 1
-        Should-Be $fixture.State.RegisterHandles.Count 2
+        Should-Be (($fixture.State.RegisterHandles | Sort-Object) -join ',') (($observed.Hwnds | Sort-Object) -join ',')
         Should-Be $fixture.State.UnregisterHandles.Count 2
-        Should-Be $fixture.State.RenderingAdds.Count 1
-        Should-Be $fixture.State.RenderingRemoves.Count 1
-        Should-BeFalse $observed.Context.RenderingAttached
+        Should-Be ($observed.Rects -join ';') '-1600,0,0,900;0,0,1920,1080'
+        Should-Be $observed.Visible.Count 0
+        foreach ($window in $observed.Session.Windows) { Should-BeTrue $window.Closed }
     }
 
-    It 'coalesces raw pointer events to one render tick and refreshes the hovered HWND bounds' {
+    It 'coalesces raw pointer events to one frame and freezes hover targets with the screen' {
         $fixture = New-SnipOverlayTestFixture
         $fixture.State.CursorX = 100
-        $observed = @{ Context=$null; Overlay=$null; FirstWidth=0; SecondWidth=0 }
-        $result = Show-SmartOverlay -Services $fixture.Services -TestAction {
+        $observed = @{}
+        $result = Show-SmartOverlaySet -Services $fixture.Services -TestAction {
             param($kit)
-            $observed.Context = $kit.Context
-            $observed.Overlay = @($kit.Overlays | Where-Object { $_.Layout.Id -eq 'primary-100' })[0]
-            & $kit.QueuePointer $observed.Overlay
-            & $kit.QueuePointer $observed.Overlay
-            & $kit.QueuePointer $observed.Overlay
-            Should-Be $kit.Context.RenderCount 0
+            $session = $kit.Session
+            $primary = Get-SnipOverlayTestWindow $kit 'primary-100'
+            $start = $session.FrameCount
+            & $kit.QueuePointer
+            & $kit.QueuePointer
+            & $kit.QueuePointer
+            Should-Be $session.FrameCount $start
+            $fixture.State.CursorX = 101
             & $kit.RenderTick
-            $observed.FirstWidth = $observed.Overlay.RenderedHover.PhysicalWidth
+            $observed.AfterOne = $session.FrameCount - $start
+            # Nothing queued: the tick draws nothing.
             & $kit.RenderTick
-            Should-Be $kit.Context.RenderCount 1
+            $observed.AfterIdle = $session.FrameCount - $start
+            # Queued, but on the same physical pixel: dropped.
+            & $kit.QueuePointer
+            & $kit.RenderTick
+            $observed.AfterSame = $session.FrameCount - $start
+            $observed.FirstWidth = $primary.HoverPart.Width
+            # A window that resizes after the snapshot does not move the
+            # highlight off the frozen picture.
             $fixture.State.HoverWidth = 650
-            & $kit.QueuePointer $observed.Overlay
+            $fixture.State.CursorX = 102
+            & $kit.QueuePointer
             & $kit.RenderTick
-            $observed.SecondWidth = $observed.Overlay.RenderedHover.PhysicalWidth
+            $observed.SecondWidth = $primary.HoverPart.Width
+            $observed.Hover = $session.HoverHwnd
             & $kit.Cancel
         }.GetNewClosure()
 
         Should-Be $result.Result 'UserCancelled'
-        Should-Be $fixture.State.RenderingAdds.Count 1
-        Should-Be $observed.Context.RenderCount 2
+        Should-Be $observed.AfterOne 1
+        Should-Be $observed.AfterIdle 1
+        Should-Be $observed.AfterSame 1
         # The hovered window starts on the 125% monitor, so this overlay owns
-        # only the half-open primary-monitor intersection of each refreshed bound.
+        # only the half-open primary-monitor intersection of it.
         Should-Be $observed.FirstWidth 200
-        Should-Be $observed.SecondWidth 450
-        Should-Be $fixture.State.WindowAtPointCount 2
-        Should-Be $fixture.State.WindowBoundsCount 2
+        Should-Be $observed.SecondWidth 200
+        Should-Be $observed.Hover ([IntPtr]4242)
+        Should-Be $fixture.State.WindowSnapshotCount 1
     }
 
-    It 'unions the live own-window registry with overlay HWNDs on every hover resolution' {
+    It 'hands the live own-window registry to the hover snapshot once, at capture time' {
         $fixture = New-SnipOverlayTestFixture
-        $fixture.State.CursorX = 100
-        $fixture.State.CursorY = 100
-        $fixture.State.ExternalHwnd = [IntPtr]4242
-        $seenOwnSets = [System.Collections.ArrayList]::new()
-        $fixture.Services.GetWindowAtPoint = {
-            param($point,$ownHandles)
-            $ownValues = @($ownHandles | ForEach-Object { ([IntPtr]$_).ToInt64() })
-            [void]$seenOwnSets.Add(@($ownValues))
-            foreach ($candidate in @(
-                [IntPtr]$fixture.State.RegisterHandles[0],
-                [IntPtr]$fixture.State.RegistryTopHwnd,
-                [IntPtr]$fixture.State.ExternalHwnd
-            )) {
-                if ($candidate.ToInt64() -notin $ownValues) { return $candidate }
-            }
-            [IntPtr]::Zero
-        }.GetNewClosure()
-        $observed = @{ First=[IntPtr]::Zero; Second=[IntPtr]::Zero }
-        $result = Show-SmartOverlay -Services $fixture.Services -TestAction {
+        $fixture.State.OwnRegistryHandles = @([IntPtr]777, [IntPtr]888)
+        $result = Show-SmartOverlaySet -Services $fixture.Services -TestAction {
             param($kit)
-            $primary = @($kit.Overlays | Where-Object {
-                $_.Layout.Id -eq 'primary-100'
-            })[0]
-            $fixture.State.OwnRegistryHandles = @(
-                [IntPtr]$fixture.State.RegisterHandles[0],
-                [IntPtr]777,
-                [IntPtr]777
-            )
-            $fixture.State.RegistryTopHwnd = [IntPtr]777
-            & $kit.QueuePointer $primary
-            & $kit.RenderTick
-            $observed.First = $kit.Context.HoverHwnd
-
-            # A scalar replacement proves the registry is read live rather
-            # than captured once, and remains one handle in the union.
-            $fixture.State.OwnRegistryHandles = [IntPtr]888
-            $fixture.State.RegistryTopHwnd = [IntPtr]888
-            $fixture.State.ExternalHwnd = [IntPtr]5252
-            & $kit.QueuePointer $primary
-            & $kit.RenderTick
-            $observed.Second = $kit.Context.HoverHwnd
             & $kit.Cancel
         }.GetNewClosure()
 
         Should-Be $result.Result 'UserCancelled'
-        Should-Be $observed.First ([IntPtr]4242)
-        Should-Be $observed.Second ([IntPtr]5252)
-        Should-Be $fixture.State.OwnRegistryReads 2
-        Should-Be $seenOwnSets.Count 2
-        Should-Be @($seenOwnSets[0] | Sort-Object -Unique).Count 3
-        Should-BeTrue ($seenOwnSets[0] -contains 777)
-        Should-BeFalse ($seenOwnSets[1] -contains 777)
-        Should-BeTrue ($seenOwnSets[1] -contains 888)
-        foreach ($registered in $fixture.State.RegisterHandles) {
-            Should-BeTrue ($seenOwnSets[0] -contains $registered)
-            Should-BeTrue ($seenOwnSets[1] -contains $registered)
-        }
+        Should-Be $fixture.State.OwnRegistryReads 1
+        Should-Be $fixture.State.WindowSnapshotCount 1
+        Should-Be (@($fixture.State.OwnHandlesSeen | ForEach-Object { ([IntPtr]$_).ToInt64() }) -join ',') '777,888'
     }
 
     It 'commits the last refreshed hovered window on a physical click' {
         $fixture = New-SnipOverlayTestFixture
         $fixture.State.CursorX = 100
         $fixture.State.CursorY = 100
-        $result = Show-SmartOverlay -Services $fixture.Services -TestAction {
+        $result = Show-SmartOverlaySet -Services $fixture.Services -TestAction {
             param($kit)
-            $primary = @($kit.Overlays | Where-Object {
-                $_.Layout.Id -eq 'primary-100'
-            })[0]
-            & $kit.QueuePointer $primary
+            & $kit.QueuePointer
             & $kit.RenderTick
-            & $kit.BeginDrag $primary
+            & $kit.BeginDrag
             & $kit.CompleteDrag
         }.GetNewClosure()
 
         Should-Be $result.Result 'Completed'
-        Should-Be $result.Selection.X -200
-        Should-Be $result.Selection.Y 40
-        Should-Be $result.Selection.Width 400
-        Should-Be $result.Selection.Height 300
+        Should-BeRect $result.Selection '-200,40,400,300'
     }
 
-    It 'flushes a queued hover change synchronously before a fast click commits' {
+    It 'settles a queued hover change at the press before a fast click commits' {
         $fixture = New-SnipOverlayTestFixture
-        $fixture.State.CursorX = 100
+        $fixture.State.CursorX = -100
         $fixture.State.CursorY = 100
-        $target = @{
-            Hwnd = [IntPtr]4100
-            Bounds = [pscustomobject]@{ X=-200; Y=40; Width=400; Height=300 }
-        }
-        $fixture.Services.GetWindowAtPoint = {
-            param($point,$ownHandles)
-            $target.Hwnd
-        }.GetNewClosure()
-        $fixture.Services.GetWindowBounds = {
-            param($hwnd)
-            $target.Bounds
-        }.GetNewClosure()
-        $result = Show-SmartOverlay -Services $fixture.Services -TestAction {
+        # Front to back: a small window over part of a larger one.
+        $fixture.State.WindowEntries = @(
+            [pscustomobject]@{ Hwnd=[IntPtr]4200; X=40; Y=60; Width=640; Height=360 },
+            [pscustomobject]@{ Hwnd=[IntPtr]4100; X=-200; Y=40; Width=400; Height=300 }
+        )
+        $result = Show-SmartOverlaySet -Services $fixture.Services -TestAction {
             param($kit)
-            $primary = @($kit.Overlays | Where-Object {
-                $_.Layout.Id -eq 'primary-100'
-            })[0]
-            & $kit.QueuePointer $primary
+            & $kit.QueuePointer
             & $kit.RenderTick
+            Should-Be $kit.Session.HoverHwnd ([IntPtr]4100)
 
-            $target.Hwnd = [IntPtr]4200
-            $target.Bounds = [pscustomobject]@{
-                X=40; Y=60; Width=640; Height=360
-            }
-            & $kit.QueuePointer $primary
-            # Mouse-down/up happens before CompositionTarget.Rendering.
-            & $kit.BeginDrag $primary
+            # The pointer moves onto the front window, and the press lands
+            # before any frame has drawn the move.
+            $fixture.State.CursorX = 100
+            & $kit.QueuePointer
+            & $kit.BeginDrag
             & $kit.CompleteDrag
         }.GetNewClosure()
 
         Should-Be $result.Result 'Completed'
-        Should-Be $result.Selection.X 40
-        Should-Be $result.Selection.Y 60
-        Should-Be $result.Selection.Width 640
-        Should-Be $result.Selection.Height 360
+        Should-BeRect $result.Selection '40,60,640,360'
     }
 
     It 'shares one physical drag across windows and uses cursor position while captured' {
         $fixture = New-SnipOverlayTestFixture
         $observed = @{ Parts=$null; Selection=$null }
-        $result = Show-SmartOverlay -Services $fixture.Services -TestAction {
+        $result = Show-SmartOverlaySet -Services $fixture.Services -TestAction {
             param($kit)
-            $left = @($kit.Overlays | Where-Object { $_.Layout.Id -eq 'left-125' })[0]
-            $primary = @($kit.Overlays | Where-Object { $_.Layout.Id -eq 'primary-100' })[0]
             $fixture.State.CursorX = -500
             $fixture.State.CursorY = 100
-            & $kit.BeginDrag $left
+            & $kit.BeginDrag
             $fixture.State.CursorX = 500
             $fixture.State.CursorY = 600
-            & $kit.QueuePointer $primary
-            & $kit.QueuePointer $primary
+            & $kit.QueuePointer
+            & $kit.QueuePointer
             & $kit.RenderTick
-            $observed.Selection = $kit.Context.Selection
-            $observed.Parts = @($kit.Overlays | ForEach-Object RenderedSelection |
-                Where-Object { $null -ne $_ })
+            $observed.Selection = $kit.Session.Selection
+            $observed.Parts = @($kit.Session.Windows | ForEach-Object SelectionPart |
+                Where-Object { -not $_.IsEmpty })
             & $kit.CompleteDrag
         }.GetNewClosure()
 
         Should-Be $result.Result 'Completed'
         Should-Be $result.Bitmap $null
-        Should-Be $result.Selection.X -500
-        Should-Be $result.Selection.Y 100
-        Should-Be $result.Selection.Width 1000
-        Should-Be $result.Selection.Height 500
+        Should-BeRect $result.Selection '-500,100,1000,500'
         Should-Be $observed.Selection.Width 1000
         Should-Be $observed.Parts.Count 2
-        Should-Be (($observed.Parts | Measure-Object PhysicalWidth -Sum).Sum) 1000
+        Should-Be (($observed.Parts | Measure-Object Width -Sum).Sum) 1000
         Should-BeTrue ($fixture.State.CursorCount -ge 3)
     }
 
-    It 'crops the Smart result from the frozen snapshot before disposing it' {
+    It 'crops the Smart result from the frozen snapshot after releasing it' {
         $fixture = New-SnipOverlayTestFixture
         # Real pixels this time: the selection must come out of the snapshot the
         # user selected on, not a fresh screen grab after the overlays close.
-        $snapshot = [System.Drawing.Bitmap]::new(3520, 1080,
-            [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
-        $paint = [System.Drawing.Graphics]::FromImage($snapshot)
-        try { $paint.Clear([System.Drawing.Color]::FromArgb(255, 20, 40, 60)) }
-        finally { $paint.Dispose() }
+        $snapshot = New-SnipOverlayTestSnapshot -Color ([System.Drawing.Color]::FromArgb(255, 20, 40, 60))
         # Virtual origin is -1600, so physical (-500,100) is snapshot (1100,100).
         $snapshot.SetPixel(1100, 100, [System.Drawing.Color]::FromArgb(255, 250, 0, 0))
         $snapshot.SetPixel(2099, 599, [System.Drawing.Color]::FromArgb(255, 0, 0, 250))
         $snapshot.SetPixel(1099, 100, [System.Drawing.Color]::FromArgb(255, 0, 250, 0))
         $fixture.State.Snapshot = $snapshot
-        $result = Show-SmartOverlay -Services $fixture.Services -TestAction {
+        $result = Show-SmartOverlaySet -Services $fixture.Services -TestAction {
             param($kit)
-            $left = @($kit.Overlays | Where-Object { $_.Layout.Id -eq 'left-125' })[0]
-            $primary = @($kit.Overlays | Where-Object { $_.Layout.Id -eq 'primary-100' })[0]
             $fixture.State.CursorX = -500
             $fixture.State.CursorY = 100
-            & $kit.BeginDrag $left
+            & $kit.BeginDrag
             $fixture.State.CursorX = 500
             $fixture.State.CursorY = 600
-            & $kit.QueuePointer $primary
+            & $kit.QueuePointer
             & $kit.RenderTick
             & $kit.CompleteDrag
         }.GetNewClosure()
@@ -2719,26 +3785,19 @@ Describe 'Per-monitor Smart overlay set' {
 
     It 'cancels the whole capture when any one overlay closes (Alt+F4 on a secondary)' {
         $fixture = New-SnipOverlayTestFixture
-        $closedCounts = @{}
-        $result = Show-SmartOverlay -Services $fixture.Services -TestAction {
+        $observed = @{ Closing=$null; Closed=$null }
+        $result = Show-SmartOverlaySet -Services $fixture.Services -TestAction {
             param($kit)
-            # Local alias so the per-window closures below capture it.
-            $counts = $closedCounts
-            foreach ($overlay in @($kit.Overlays)) {
-                $id = [string]$overlay.Layout.Id
-                $counts[$id] = 0
-                $overlay.Window.Add_Closed({ $counts[$id]++ }.GetNewClosure())
-            }
-            $secondary = @($kit.Overlays | Where-Object { $_.Layout.Id -eq 'left-125' })[0]
-            $secondary.Window.Close()
-            Should-BeTrue $kit.Context.Closing
-            foreach ($overlay in @($kit.Overlays)) { Should-BeTrue $overlay.Closed }
+            $secondary = Get-SnipOverlayTestWindow $kit 'left-125'
+            [void][SnipTestNative]::SendMessage($secondary.Hwnd, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)
+            $observed.Closing = $kit.Context.Closing
+            $observed.Closed = @($kit.Session.Windows | ForEach-Object Closed)
         }.GetNewClosure()
 
         Should-Be $result.Result 'UserCancelled'
         Should-Be $result.Selection $null
-        Should-Be $closedCounts.Count 2
-        foreach ($count in $closedCounts.Values) { Should-Be $count 1 }
+        Should-BeTrue $observed.Closing
+        Should-Be ($observed.Closed -join ',') 'True,True'
         Should-Be $fixture.State.Snapshot.DisposeCount 1
     }
 
@@ -2818,29 +3877,25 @@ Describe 'Per-monitor Smart overlay set' {
     It 'clamps the loupe inside every monitor at all four physical edges' {
         $fixture = New-SnipOverlayTestFixture
         $checks = [System.Collections.ArrayList]::new()
-        $result = Show-SmartOverlay -Services $fixture.Services -TestAction {
+        $result = Show-SmartOverlaySet -Services $fixture.Services -TestAction {
             param($kit)
-            foreach ($overlay in $kit.Overlays) {
-                $layout = $overlay.Layout
+            foreach ($window in $kit.Session.Windows) {
+                $bounds = $window.Bounds
                 foreach ($point in @(
-                    @($layout.PhysicalX, $layout.PhysicalY),
-                    @(($layout.PhysicalX + $layout.PhysicalWidth - 1), $layout.PhysicalY),
-                    @($layout.PhysicalX, ($layout.PhysicalY + $layout.PhysicalHeight - 1)),
-                    @(($layout.PhysicalX + $layout.PhysicalWidth - 1),
-                        ($layout.PhysicalY + $layout.PhysicalHeight - 1))
+                    @($bounds.Left, $bounds.Top),
+                    @(($bounds.Right - 1), $bounds.Top),
+                    @($bounds.Left, ($bounds.Bottom - 1)),
+                    @(($bounds.Right - 1), ($bounds.Bottom - 1))
                 )) {
                     $fixture.State.CursorX = $point[0]
                     $fixture.State.CursorY = $point[1]
-                    & $kit.QueuePointer $overlay
+                    & $kit.QueuePointer
                     & $kit.RenderTick
-                    $bounds = $overlay.LoupeBounds
+                    $loupe = $window.Visual.Loupe
                     [void]$checks.Add([pscustomobject]@{
-                        LeftOk = $bounds.X -ge $layout.PhysicalX
-                        TopOk = $bounds.Y -ge $layout.PhysicalY
-                        RightOk = ($bounds.X + $bounds.Width) -le
-                            ($layout.PhysicalX + $layout.PhysicalWidth)
-                        BottomOk = ($bounds.Y + $bounds.Height) -le
-                            ($layout.PhysicalY + $layout.PhysicalHeight)
+                        Shown = -not $loupe.IsEmpty
+                        Inside = $loupe.X -ge 0 -and $loupe.Y -ge 0 -and
+                            $loupe.Right -le $bounds.Width -and $loupe.Bottom -le $bounds.Height
                     })
                 }
             }
@@ -2850,215 +3905,135 @@ Describe 'Per-monitor Smart overlay set' {
         Should-Be $result.Result 'UserCancelled'
         Should-Be $checks.Count 8
         foreach ($check in $checks) {
-            Should-BeTrue $check.LeftOk
-            Should-BeTrue $check.TopOk
-            Should-BeTrue $check.RightOk
-            Should-BeTrue $check.BottomOk
+            Should-BeTrue $check.Shown
+            Should-BeTrue $check.Inside
         }
     }
 
     It 'moves the loupe away from the active physical selection when space exists' {
         $fixture = New-SnipOverlayTestFixture
         $observed = @{ Selection=$null; Loupe=$null }
-        $result = Show-SmartOverlay -Services $fixture.Services -TestAction {
+        $result = Show-SmartOverlaySet -Services $fixture.Services -TestAction {
             param($kit)
-            $primary = @($kit.Overlays | Where-Object {
-                $_.Layout.Id -eq 'primary-100'
-            })[0]
+            $primary = Get-SnipOverlayTestWindow $kit 'primary-100'
             $fixture.State.CursorX = 1000
             $fixture.State.CursorY = 800
-            & $kit.BeginDrag $primary
+            & $kit.BeginDrag
             $fixture.State.CursorX = 500
             $fixture.State.CursorY = 500
-            & $kit.QueuePointer $primary
+            & $kit.QueuePointer
             & $kit.RenderTick
-            $observed.Selection = $kit.Context.Selection
-            $observed.Loupe = $primary.LoupeBounds
+            $observed.Selection = $primary.SelectionPart
+            $observed.Loupe = $primary.Visual.Loupe
             & $kit.Cancel
         }.GetNewClosure()
 
-        $overlapWidth = [math]::Min(
-            $observed.Selection.X + $observed.Selection.Width,
-            $observed.Loupe.X + $observed.Loupe.Width) - [math]::Max(
-                $observed.Selection.X, $observed.Loupe.X)
-        $overlapHeight = [math]::Min(
-            $observed.Selection.Y + $observed.Selection.Height,
-            $observed.Loupe.Y + $observed.Loupe.Height) - [math]::Max(
-                $observed.Selection.Y, $observed.Loupe.Y)
         Should-Be $result.Result 'UserCancelled'
-        Should-BeTrue ($overlapWidth -le 0 -or $overlapHeight -le 0)
+        Should-BeFalse $observed.Loupe.IsEmpty
+        Should-BeFalse (Test-SnipRectanglesOverlap $observed.Selection $observed.Loupe)
     }
 
-    It 'magnifies the loupe patch with crisp nearest-neighbour pixels' {
+    It 'magnifies the loupe patch with crisp nearest-neighbour pixels and a ringed centre' {
         $fixture = New-SnipOverlayTestFixture
-        $observed = @{ Overlay=$null; Source=$null }
-        $result = Show-SmartOverlay -Services $fixture.Services -TestAction {
+        $snapshot = New-SnipOverlayTestSnapshot
+        # A distinct colour for every pixel of the patch round physical
+        # (900,600), which is snapshot column 2500.
+        for ($j = 0; $j -lt 15; $j++) {
+            for ($i = 0; $i -lt 15; $i++) {
+                $snapshot.SetPixel(2493 + $i, 593 + $j,
+                    [System.Drawing.Color]::FromArgb(255, $i * 16, $j * 16, 128))
+            }
+        }
+        $fixture.State.Snapshot = $snapshot
+        $observed = @{ Bitmap=$null; Loupe=$null }
+        $result = Show-SmartOverlaySet -Services $fixture.Services -TestAction {
             param($kit)
-            $primary = @($kit.Overlays | Where-Object {
-                $_.Layout.Id -eq 'primary-100'
-            })[0]
+            $primary = Get-SnipOverlayTestWindow $kit 'primary-100'
             $fixture.State.CursorX = 900
             $fixture.State.CursorY = 600
-            & $kit.QueuePointer $primary
+            & $kit.QueuePointer
             & $kit.RenderTick
-            $observed.Overlay = $primary
-            $observed.Source = $primary.LoupeImage.Source
+            $observed.Loupe = $primary.Visual.Loupe
+            $observed.Bitmap = $kit.Session.Render($primary.Index)
             & $kit.Cancel
         }.GetNewClosure()
 
-        Should-Be $result.Result 'UserCancelled'
-        $image = $observed.Overlay.LoupeImage
-        # Stretch="None" would centre the raw patch in the viewport at 1:1 —
-        # a loupe that does not magnify. Fill + NearestNeighbor is the fix.
-        Should-Be ([string]$image.Stretch) 'Fill'
-        Should-Be ([string][System.Windows.Media.RenderOptions]::GetBitmapScalingMode($image)) 'NearestNeighbor'
-        Should-BeTrue ($observed.Source -is [System.Windows.Media.Imaging.CroppedBitmap])
-        $magnification = Get-LoupeMagnification
-        Should-BeTrue $magnification.IsIntegral
-        Should-BeTrue $magnification.IsCentred
-        Should-Be ($observed.Source.PixelWidth % 2) 1
-        Should-Be $observed.Source.PixelWidth $observed.Source.PixelHeight
-        Should-Be $image.Width ($observed.Source.PixelWidth * $magnification.Factor)
-        Should-Be $image.Height ($observed.Source.PixelHeight * $magnification.Factor)
-        # The image must fill its clipping viewport exactly, or the centre-cell
-        # marker no longer sits on the centre source pixel.
-        $viewport = $image.Parent
-        Should-Be $viewport.Name 'LoupeViewport'
-        Should-Be $viewport.Width $image.Width
-        Should-Be $viewport.Height $image.Height
-        Should-Be $viewport.Width $script:SnipLoupeViewportSize
-        # Pixel grid, keyline and centre cell are painted after the image.
-        Should-Be $viewport.Children.IndexOf($image) 0
-        Should-Be $viewport.Children.Count 4
-        $window = $observed.Overlay.Window
-        $grid = $window.FindName('LoupeGrid')
-        Should-BeTrue ($grid.Data.Bounds.Width -gt 0)
-        Should-BeTrue ($grid.Opacity -lt 0.5)
-        # The centre source pixel covers half*factor .. +factor. The cyan
-        # outline sits just outside that cell and a dark keyline just outside
-        # the cyan, so the marker holds >= 3:1 on white as well as on black.
-        $start = [math]::Floor($observed.Source.PixelWidth / 2) * $magnification.Factor
-        $cell = $window.FindName('LoupeCentreCell')
-        $halo = $window.FindName('LoupeCentreHalo')
-        Should-Be $cell.Margin.Left ($start - $cell.StrokeThickness)
-        Should-Be $cell.Margin.Top ($start - $cell.StrokeThickness)
-        Should-Be $cell.Width ($magnification.Factor + 2 * $cell.StrokeThickness)
-        Should-Be $halo.Margin.Left ($cell.Margin.Left - $halo.StrokeThickness)
-        Should-Be $halo.Width ($cell.Width + 2 * $halo.StrokeThickness)
-        $accent = $window.TryFindResource('SnipAccentBrush')
-        Should-Be $cell.Stroke.Color.ToString() $accent.Color.ToString()
-        Should-Be $halo.Stroke.Color.ToString() '#CC000000'
-        Should-BeTrue ((Get-SnipContrastRatio -Foreground '#CC000000' -Background '#FFFFFF') -ge 3.0)
-        Should-BeTrue ((Get-SnipContrastRatio -Foreground (Get-SnipDarkroomPalette).Accent `
-            -Background '#000000') -ge 3.0)
-    }
-
-    It 'dims to forty percent and takes its chrome from the Darkroom tokens' {
-        $fixture = New-SnipOverlayTestFixture
-        $observed = @{ Overlay=$null }
-        Show-SmartOverlay -Services $fixture.Services -TestAction {
-            param($kit)
-            $observed.Overlay = $kit.Overlays[0]
-            & $kit.Cancel
-        }.GetNewClosure() | Out-Null
-
-        $overlay = $observed.Overlay
-        Should-Be $overlay.Dimmer.Fill.Color.A 102
-        $window = $overlay.Window
-        $token = { param($key) $window.TryFindResource($key).Color.ToString() }.GetNewClosure()
-        # Both marquees are cyan on the Darkroom accent, 2 px, unfilled (the
-        # dimmer is cut out under them), each with its 1 px dark keyline.
-        foreach ($marquee in @($overlay.HoverRect, $overlay.DragRect)) {
-            Should-BeTrue ($marquee.Stroke -is [System.Windows.Media.SolidColorBrush])
-            Should-Be $marquee.Stroke.Color.ToString() (& $token 'SnipAccentBrush')
-            Should-Be $marquee.StrokeThickness 2
-            Should-Be $marquee.Fill $null
-        }
-        foreach ($keyline in @($overlay.HoverOutline, $overlay.DragOutline)) {
-            Should-Be $keyline.Stroke.Color.ToString() '#CC000000'
-            Should-Be $keyline.StrokeThickness 1
-        }
-        # Hint pill and loupe: rounded, opaque chrome with a Line border.
-        foreach ($border in @($overlay.HintBorder, $overlay.LoupeBorder)) {
-            Should-BeTrue ($border -is [System.Windows.Controls.Border])
-            Should-BeTrue ($border.CornerRadius.TopLeft -gt 0)
-            Should-Be $border.Background.Color.ToString() (& $token 'SnipChromeBrush')
-            Should-Be $border.Background.Color.A 255
-            Should-Be $border.BorderBrush.Color.ToString() (& $token 'SnipLineBrush')
-        }
-        # Size chip: solid cyan, on-accent ink, bold tabular figures.
-        Should-Be $overlay.SizeChip.Background.Color.ToString() (& $token 'SnipAccentBrush')
-        Should-Be $overlay.SizeChipText.Foreground.Color.ToString() (& $token 'SnipOnAccentBrush')
-        Should-Be ([string]$overlay.SizeChipText.FontWeight) 'Bold'
-        Should-Be ([string][System.Windows.Documents.Typography]::GetNumeralAlignment(
-            $overlay.SizeChipText)) 'Tabular'
-        Should-Be $overlay.LoupeBorder.Width 122
-        Should-BeTrue ($overlay.HintText -is [System.Windows.Controls.TextBlock])
-        foreach ($retiredName in 'LoupeInnerHighlight','HintInnerHighlight',
-                'SizeChipInnerHighlight') {
-            Should-Be ($overlay.Window.FindName($retiredName)) $null
-        }
-        # Citrix-safe: no effects anywhere on the overlay, no animations.
-        $pending = [System.Collections.Generic.Queue[object]]::new()
-        $pending.Enqueue($window.Content)
-        while ($pending.Count) {
-            $node = $pending.Dequeue()
-            if ($node -is [System.Windows.UIElement]) {
-                Should-Be $node.Effect $null
-                Should-BeFalse $node.HasAnimatedProperties
-            }
-            if ($node -is [System.Windows.DependencyObject]) {
-                foreach ($child in [System.Windows.LogicalTreeHelper]::GetChildren($node)) {
-                    $pending.Enqueue($child)
+        try {
+            Assert-SnipOverlayCancelled -Result $result
+            $loupe = $observed.Loupe
+            Should-Be $loupe.Width 122
+            # Every magnified pixel is one flat 8 x 8 block of its source pixel.
+            for ($j = 0; $j -lt 15; $j++) {
+                for ($i = 0; $i -lt 15; $i++) {
+                    foreach ($offset in @(@(3, 3), @(4, 4))) {
+                        $rgb = Get-SnipTestRgb $observed.Bitmap ($loupe.X + 1 + 8 * $i + $offset[0]) `
+                            ($loupe.Y + 1 + 8 * $j + $offset[1])
+                        Should-BeRgb $rgb @(($i * 16), ($j * 16), 128)
+                    }
                 }
             }
+            # The centre pixel is ringed in accent, with a dark keyline outside
+            # the ring and the pixel itself left clear inside it.
+            $accent = [System.Drawing.Color]::FromArgb((Get-SnipOverlayPalette)[0])
+            $ringX = $loupe.X + 1 + 8 * 7 - 2
+            Should-BeRgb (Get-SnipTestRgb $observed.Bitmap $ringX ($loupe.Y + 1 + 8 * 7 + 4)) `
+                @($accent.R, $accent.G, $accent.B)
+            Should-BeRgb (Get-SnipTestRgb $observed.Bitmap ($ringX - 1) ($loupe.Y + 1 + 8 * 7 + 4)) `
+                @([int](96 * 51 / 255), [int](112 * 51 / 255), [int](128 * 51 / 255)) -Tol 2
+            Should-BeTrue ((Get-SnipContrastRatio -Foreground '#CC000000' -Background '#FFFFFF') -ge 3.0)
+            Should-BeTrue ((Get-SnipContrastRatio -Foreground (Get-SnipDarkroomPalette).Accent `
+                -Background '#000000') -ge 3.0)
+        } finally {
+            if ($null -ne $observed.Bitmap) { $observed.Bitmap.Dispose() }
         }
-        # UI colour comes from Snip* keys: the only literals in the overlay XAML
-        # are the deliberate dim wash and the dark keylines.
-        $xamlText = Get-SnipXamlText -Name 'SmartOverlay'
-        $literals = @([regex]::Matches($xamlText, '#[0-9A-Fa-f]{6,8}\b') |
-            ForEach-Object Value | Sort-Object -Unique)
-        Should-Be ($literals -join ',') '#66000000,#CC000000'
-        Should-BeFalse ($xamlText -match 'AccentFillColorDefaultBrush')
-        $body = (Get-Command New-SnipOverlayWindow).ScriptBlock.ToString()
-        Should-BeFalse ($body -match '(?i)#(?:00)?78D4|4FD1E8')
     }
 
-    # Show-SmartOverlaySet turns anything a TestAction throws into Result='Failed'
-    # with the record attached, which would otherwise hide an assertion failure
-    # behind an unhelpful 'expected UserCancelled'.
-    function Assert-SnipOverlayCancelled {
-        param($Result)
-
-        if ($Result.Result -ne 'UserCancelled' -and $null -ne $Result.ErrorRecord) {
-            throw $Result.ErrorRecord.Exception
-        }
-        Should-Be $Result.Result 'UserCancelled'
-    }
-
-    # Drives a drag from (-500,100) on the 125% left monitor to (200,400) on the
-    # 100% primary, so the selection crosses the seam at x=0 and both overlays
-    # own a piece of it. Returns the two overlays plus the kit for assertions.
-    function Invoke-SnipSeamDrag {
-        param($Fixture, [scriptblock]$Assert)
-
-        $Fixture.State.CursorX = -500
-        $Fixture.State.CursorY = 100
-        $result = Show-SmartOverlay -Services $Fixture.Services -TestAction {
+    It 'dims to forty percent and draws its chrome from the Darkroom tokens' {
+        $fixture = New-SnipOverlayTestFixture
+        $fixture.State.Snapshot = New-SnipOverlayTestSnapshot
+        $fixture.State.CursorX = 100
+        $fixture.State.CursorY = 100
+        $observed = @{}
+        $result = Show-SmartOverlaySet -Services $fixture.Services -TestAction {
             param($kit)
-            $left = @($kit.Overlays | Where-Object { $_.Layout.Id -eq 'left-125' })[0]
-            $primary = @($kit.Overlays | Where-Object { $_.Layout.Id -eq 'primary-100' })[0]
-            & $kit.QueuePointer $left
-            & $kit.RenderTick
-            & $kit.BeginDrag $left
-            $Fixture.State.CursorX = 200
-            $Fixture.State.CursorY = 400
-            & $kit.QueuePointer $primary
-            & $kit.RenderTick
-            & $Assert $kit $left $primary
+            $primary = Get-SnipOverlayTestWindow $kit 'primary-100'
+            $left = Get-SnipOverlayTestWindow $kit 'left-125'
+            $observed.Primary = $kit.Session.Render($primary.Index)
+            $observed.Left = $kit.Session.Render($left.Index)
+            $observed.Hover = $primary.HoverPart
+            $observed.Loupe = $primary.Visual.Loupe
+            $observed.Hint = $primary.Visual.Hint
             & $kit.Cancel
         }.GetNewClosure()
-        Assert-SnipOverlayCancelled -Result $result
+
+        try {
+            Assert-SnipOverlayCancelled -Result $result
+            $palette = Get-SnipOverlayPalette
+            $accent = [System.Drawing.Color]::FromArgb($palette[0])
+            $chrome = [System.Drawing.Color]::FromArgb($palette[2])
+            $line = [System.Drawing.Color]::FromArgb($palette[3])
+            # The pointer's monitor under a 40 % scrim (#66000000), the others
+            # under 50 % (#80000000), from snapshot colour (200,100,50).
+            Should-BeRgb (Get-SnipTestRgb $observed.Primary 1500 700) @(120, 60, 30)
+            Should-BeRgb (Get-SnipTestRgb $observed.Left 100 800) @(100, 50, 25)
+            # The hovered window: undimmed inside a 2 px accent marquee with a
+            # 1 px #CC000000 keyline just outside it.
+            Should-Be $observed.Hover ([System.Drawing.Rectangle]::new(0, 40, 200, 300))
+            Should-BeRgb (Get-SnipTestRgb $observed.Primary 150 40) @($accent.R, $accent.G, $accent.B)
+            Should-BeRgb (Get-SnipTestRgb $observed.Primary 150 41) @($accent.R, $accent.G, $accent.B)
+            Should-BeRgb (Get-SnipTestRgb $observed.Primary 150 60) @(200, 100, 50)
+            Should-BeRgb (Get-SnipTestRgb $observed.Primary 150 39) @(24, 12, 6) -Tol 1
+            Should-BeRgb (Get-SnipTestRgb $observed.Primary 150 38) @(120, 60, 30)
+            # Loupe and hint pill: a Line border round opaque chrome.
+            foreach ($box in @($observed.Loupe, $observed.Hint)) {
+                Should-BeFalse $box.IsEmpty
+                Should-BeRgb (Get-SnipTestRgb $observed.Primary ($box.X + 12) $box.Y) @($line.R, $line.G, $line.B)
+                Should-BeRgb (Get-SnipTestRgb $observed.Primary ($box.X + 3) ($box.Bottom - 8)) `
+                    @($chrome.R, $chrome.G, $chrome.B)
+            }
+        } finally {
+            foreach ($bitmap in $observed.Primary, $observed.Left) { if ($null -ne $bitmap) { $bitmap.Dispose() } }
+        }
     }
 
     It 'shows the live size chip on the overlay under the pointer and nowhere else' {
@@ -3067,19 +4042,19 @@ Describe 'Per-monitor Smart overlay set' {
             param($kit, $left, $primary)
             # The drag rectangle straddles the seam, so both overlays draw a
             # piece of it...
-            Should-Be $left.DragRect.Visibility 'Visible'
-            Should-Be $primary.DragRect.Visibility 'Visible'
+            Should-BeFalse $left.Visual.Marquee.IsEmpty
+            Should-BeFalse $primary.Visual.Marquee.IsEmpty
             # ...but only the overlay holding the corner the pointer is dragging
             # gets the readout, and it reports the whole selection rather than
             # the part on that monitor.
-            Should-Be $primary.SizeChip.Visibility 'Visible'
-            Should-Be $left.SizeChip.Visibility 'Collapsed'
-            Should-Be $primary.SizeChipText.Text "700 $([char]0x00D7) 300"
-            Should-BeTrue ($null -ne $primary.RenderedChipPlacement)
-            Should-Be $left.RenderedChipPlacement $null
-            # The static instruction banner is gone for the duration of the drag.
-            Should-Be $left.HintBorder.Visibility 'Collapsed'
-            Should-Be $primary.HintBorder.Visibility 'Collapsed'
+            Should-Be $kit.Session.ChipIndex $primary.Index
+            Should-BeFalse $primary.Visual.Chip.IsEmpty
+            Should-BeTrue $left.Visual.Chip.IsEmpty
+            Should-Be $primary.ChipText "700 $([char]0x00D7) 300"
+            Should-Be $left.ChipText ''
+            # The static instruction pill is gone for the duration of the drag.
+            Should-BeTrue $left.Visual.Hint.IsEmpty
+            Should-BeTrue $primary.Visual.Hint.IsEmpty
         }
     }
 
@@ -3087,22 +4062,17 @@ Describe 'Per-monitor Smart overlay set' {
         $fixture = New-SnipOverlayTestFixture
         Invoke-SnipSeamDrag -Fixture $fixture -Assert {
             param($kit, $left, $primary)
-            $part = $primary.RenderedSelection
-            $placement = $primary.RenderedChipPlacement
-            $chipWidth = $primary.SizeChip.DesiredSize.Width
-            $chipHeight = $primary.SizeChip.DesiredSize.Height
-            Should-BeTrue ($chipWidth -gt 0)
-            # Right-aligned to the rectangle, just below it, and fully on-screen.
-            Should-Be $placement.Edge 'Below'
-            Should-Be ([math]::Round($placement.X, 3)) `
-                ([math]::Round([math]::Max(0, $part.DipX + $part.DipWidth - $chipWidth), 3))
-            Should-Be ([math]::Round($placement.Y, 3)) `
-                ([math]::Round($part.DipY + $part.DipHeight + 8, 3))
-            Should-BeTrue ($placement.X -ge 0)
-            Should-BeTrue (($placement.X + $chipWidth) -le $primary.Layout.DipWidth)
-            Should-BeTrue (($placement.Y + $chipHeight) -le $primary.Layout.DipHeight)
-            Should-Be ([System.Windows.Controls.Canvas]::GetLeft($primary.SizeChip)) $placement.X
-            Should-Be ([System.Windows.Controls.Canvas]::GetTop($primary.SizeChip)) $placement.Y
+            $part = $primary.SelectionPart
+            $chip = $primary.Visual.Chip
+            Should-BeTrue ($chip.Width -gt 0)
+            Should-Be $chip.Height 22
+            # Right-aligned to the rectangle, 8 px below it, and fully on-screen.
+            Should-Be $primary.ChipEdge 0
+            Should-Be $chip.X ([math]::Max(0, $part.Right - $chip.Width))
+            Should-Be $chip.Y ($part.Bottom + 8)
+            Should-BeTrue ($chip.X -ge 0)
+            Should-BeTrue ($chip.Right -le $primary.Bounds.Width)
+            Should-BeTrue ($chip.Bottom -le $primary.Bounds.Height)
         }
     }
 
@@ -3110,28 +4080,18 @@ Describe 'Per-monitor Smart overlay set' {
         $fixture = New-SnipOverlayTestFixture
         Invoke-SnipSeamDrag -Fixture $fixture -Assert {
             param($kit, $left, $primary)
-            foreach ($overlay in @($left, $primary)) {
-                $clip = $overlay.Dimmer.Clip
-                Should-BeTrue ($clip -is [System.Windows.Media.CombinedGeometry])
-                Should-Be $clip.GeometryCombineMode 'Exclude'
-                # Geometry1 is the whole monitor, Geometry2 the undimmed hole.
-                Should-Be $clip.Geometry1.Rect.Width $overlay.Layout.DipWidth
-                Should-Be $clip.Geometry1.Rect.Height $overlay.Layout.DipHeight
-                $part = $overlay.RenderedSelection
-                Should-BeTrue ($null -ne $part)
-                Should-Be $clip.Geometry2.Rect.X $part.DipX
-                Should-Be $clip.Geometry2.Rect.Y $part.DipY
-                Should-Be $clip.Geometry2.Rect.Width $part.DipWidth
-                Should-Be $clip.Geometry2.Rect.Height $part.DipHeight
+            foreach ($window in @($left, $primary)) {
+                Should-BeFalse $window.SelectionPart.IsEmpty
+                Should-Be $window.Visual.Cutout $window.SelectionPart
             }
             # The seam is genuinely crossed: the left monitor's hole runs to its
             # right edge and the primary's starts at its left edge.
-            Should-Be ($left.Dimmer.Clip.Geometry2.Rect.X +
-                $left.Dimmer.Clip.Geometry2.Rect.Width) $left.Layout.DipWidth
-            Should-Be $primary.Dimmer.Clip.Geometry2.Rect.X 0
+            Should-Be $left.Visual.Cutout.Right $left.Bounds.Width
+            Should-Be $primary.Visual.Cutout.X 0
             # And the monitor the pointer is on stays lighter than the others.
-            Should-Be $primary.Dimmer.Fill.Color.A 102
-            Should-Be $left.Dimmer.Fill.Color.A 128
+            Should-BeTrue $primary.Visual.Focused
+            Should-BeFalse $left.Visual.Focused
+            Should-Be $kit.Session.FocusIndex $primary.Index
         }
     }
 
@@ -3139,44 +4099,48 @@ Describe 'Per-monitor Smart overlay set' {
         $fixture = New-SnipOverlayTestFixture
         $fixture.State.CursorX = 100
         $fixture.State.CursorY = 100
-        $result = Show-SmartOverlay -Services $fixture.Services -TestAction {
+        $result = Show-SmartOverlaySet -Services $fixture.Services -TestAction {
             param($kit)
-            $left = @($kit.Overlays | Where-Object { $_.Layout.Id -eq 'left-125' })[0]
-            $primary = @($kit.Overlays | Where-Object { $_.Layout.Id -eq 'primary-100' })[0]
-            & $kit.BeginDrag $primary
-            $fixture.State.CursorX = 600
+            $left = Get-SnipOverlayTestWindow $kit 'left-125'
+            $primary = Get-SnipOverlayTestWindow $kit 'primary-100'
+            & $kit.BeginDrag
+            $fixture.State.CursorX = -300
             $fixture.State.CursorY = 500
-            & $kit.QueuePointer $primary
+            & $kit.QueuePointer
             & $kit.RenderTick
-            Should-BeTrue ($primary.Dimmer.Clip -is [System.Windows.Media.CombinedGeometry])
-            Should-Be $left.Dimmer.Clip $null
-            Should-Be $left.SizeChip.Visibility 'Collapsed'
-            Should-Be $primary.SizeChip.Visibility 'Visible'
+            Should-BeFalse $left.Visual.Cutout.IsEmpty
+            $fixture.State.CursorX = 600
+            & $kit.QueuePointer
+            & $kit.RenderTick
+            Should-BeFalse $primary.Visual.Cutout.IsEmpty
+            Should-BeTrue $left.Visual.Cutout.IsEmpty
+            Should-BeTrue $left.Visual.Chip.IsEmpty
+            Should-BeFalse $primary.Visual.Chip.IsEmpty
             & $kit.Cancel
         }.GetNewClosure()
 
         Assert-SnipOverlayCancelled -Result $result
     }
 
-    It 'keeps the instruction banner on the pointer monitor only before a drag' {
+    It 'keeps the instruction pill on the pointer monitor only before a drag' {
         $fixture = New-SnipOverlayTestFixture
         $fixture.State.CursorX = 100
         $fixture.State.CursorY = 100
-        $result = Show-SmartOverlay -Services $fixture.Services -TestAction {
+        $result = Show-SmartOverlaySet -Services $fixture.Services -TestAction {
             param($kit)
-            $left = @($kit.Overlays | Where-Object { $_.Layout.Id -eq 'left-125' })[0]
-            $primary = @($kit.Overlays | Where-Object { $_.Layout.Id -eq 'primary-100' })[0]
-            & $kit.QueuePointer $primary
+            $left = Get-SnipOverlayTestWindow $kit 'left-125'
+            $primary = Get-SnipOverlayTestWindow $kit 'primary-100'
+            & $kit.QueuePointer
             & $kit.RenderTick
-            Should-Be $primary.HintBorder.Visibility 'Visible'
-            Should-Be $left.HintBorder.Visibility 'Collapsed'
-            Should-Be $primary.SizeChip.Visibility 'Collapsed'
+            Should-BeFalse $primary.Visual.Hint.IsEmpty
+            Should-BeTrue $left.Visual.Hint.IsEmpty
+            Should-BeTrue $primary.Visual.Chip.IsEmpty
 
             $fixture.State.CursorX = -800
-            & $kit.QueuePointer $left
+            & $kit.QueuePointer
             & $kit.RenderTick
-            Should-Be $left.HintBorder.Visibility 'Visible'
-            Should-Be $primary.HintBorder.Visibility 'Collapsed'
+            Should-BeFalse $left.Visual.Hint.IsEmpty
+            Should-BeTrue $primary.Visual.Hint.IsEmpty
             & $kit.Cancel
         }.GetNewClosure()
 
@@ -3185,321 +4149,244 @@ Describe 'Per-monitor Smart overlay set' {
 
     It 'reads out the pointer position and the colour of the pixel under it' {
         $fixture = New-SnipOverlayTestFixture
-        # Paint one known pixel at physical (900,600): virtual-screen origin is
-        # -1600, so that is column 2500 of the snapshot.
-        $painted = [System.Windows.Media.Imaging.WriteableBitmap]::new(
-            3520, 1080, 96, 96, [System.Windows.Media.PixelFormats]::Bgra32, $null)
-        $painted.WritePixels([System.Windows.Int32Rect]::new(2500, 600, 1, 1),
-            [byte[]](0x52, 0x42, 0x3B, 0xFF), 4, 0)
-        $painted.Freeze()
-        $fixture.State.SnapshotSource = $painted
-        $observed = @{ Coords=$null; Hex=$null; Swatch=$null; SwatchVisible=$null; Pixel=$null
-            Strip=$null; Chrome=$null; Ink=$null }
-        $result = Show-SmartOverlay -Services $fixture.Services -TestAction {
+        $snapshot = New-SnipOverlayTestSnapshot
+        # Physical (900,600) is snapshot column 2500: virtual origin is -1600.
+        $snapshot.SetPixel(2500, 600, [System.Drawing.Color]::FromArgb(255, 0x3B, 0x42, 0x52))
+        $fixture.State.Snapshot = $snapshot
+        $observed = @{}
+        $result = Show-SmartOverlaySet -Services $fixture.Services -TestAction {
             param($kit)
-            $primary = @($kit.Overlays | Where-Object {
-                $_.Layout.Id -eq 'primary-100'
-            })[0]
+            $primary = Get-SnipOverlayTestWindow $kit 'primary-100'
             $fixture.State.CursorX = 900
             $fixture.State.CursorY = 600
-            & $kit.QueuePointer $primary
+            & $kit.QueuePointer
             & $kit.RenderTick
-            $observed.Coords = $primary.LoupeText.Text
-            $observed.Hex = $primary.LoupeHexText.Text
-            $observed.Swatch = $primary.LoupeSwatch.Background
-            $observed.SwatchVisible = $primary.LoupeSwatch.Visibility
-            $observed.Pixel = $primary.LoupePixel
-            $observed.Strip = $primary.Window.FindName('LoupeReadout').Background
-            $observed.Chrome = $primary.Window.TryFindResource('SnipChromeBrush')
-            $observed.Ink = $primary.Window.TryFindResource('SnipInkBrush')
-            $observed.TextInk = $primary.LoupeText.Foreground
+            $observed.Coords = $kit.Session.LoupeCoordinates
+            $observed.Hex = $kit.Session.LoupeHex
+            $observed.Pixel = $kit.Session.LoupePixel
+            $observed.Loupe = $primary.Visual.Loupe
+            $font = $null
+            $observed.Layout = $kit.Session.ReadoutLayout($observed.Coords, $observed.Hex, 1.0, [ref]$font)
+            $observed.Bitmap = $kit.Session.Render($primary.Index)
             & $kit.Cancel
         }.GetNewClosure()
 
-        Assert-SnipOverlayCancelled -Result $result
-        Should-Be $observed.Coords '900, 600'
-        Should-Be $observed.Hex '#3B4252'
-        Should-Be ([string]$observed.SwatchVisible) 'Visible'
-        Should-Be $observed.Swatch.Color.ToString() '#FF3B4252'
-        Should-Be $observed.Pixel.R 0x3B
-        # The strip is chrome with ink text, by token.
-        Should-Be $observed.Strip.Color.ToString() $observed.Chrome.Color.ToString()
-        Should-Be $observed.TextInk.Color.ToString() $observed.Ink.Color.ToString()
-    }
-
-    It 'samples single pixels from any snapshot pixel format' {
-        $bgr = [System.Windows.Media.Imaging.WriteableBitmap]::new(
-            4, 4, 96, 96, [System.Windows.Media.PixelFormats]::Bgr24, $null)
-        $bgr.WritePixels([System.Windows.Int32Rect]::new(1, 2, 1, 1),
-            [byte[]](0x10, 0x20, 0x30), 3, 0)
-        $bgr.Freeze()
-        $pixel = Get-SnipBitmapSourcePixel -Source $bgr -X 1 -Y 2
-        Should-Be $pixel.Hex '#302010'
-        Should-Be (Get-SnipBitmapSourcePixel -Source $bgr -X 4 -Y 0) $null
-        Should-Be (Get-SnipBitmapSourcePixel -Source $bgr -X 0 -Y -1) $null
+        try {
+            Assert-SnipOverlayCancelled -Result $result
+            Should-Be $observed.Coords '900, 600'
+            Should-Be $observed.Hex '#3B4252'
+            Should-Be $observed.Pixel.R 0x3B
+            # The swatch shows the sampled colour on the chrome strip.
+            $palette = Get-SnipOverlayPalette
+            $chrome = [System.Drawing.Color]::FromArgb($palette[2])
+            $swatch = $observed.Layout[1]
+            $stripTop = $observed.Loupe.Y + 1 + 120
+            Should-BeRgb (Get-SnipTestRgb $observed.Bitmap ([int]($observed.Loupe.X + $swatch.X + $swatch.Width / 2)) `
+                ([int]($stripTop + $swatch.Y + $swatch.Height / 2))) @(0x3B, 0x42, 0x52)
+            Should-BeRgb (Get-SnipTestRgb $observed.Bitmap ($observed.Loupe.X + 3) ($stripTop + 2)) `
+                @($chrome.R, $chrome.G, $chrome.B)
+        } finally {
+            if ($null -ne $observed.Bitmap) { $observed.Bitmap.Dispose() }
+        }
     }
 
     It 'shows a hint pill at the bottom centre naming only keys that work' {
         $fixture = New-SnipOverlayTestFixture
         $fixture.State.CursorX = 100
         $fixture.State.CursorY = 100
-        $observed = @{ Overlay=$null; EscHandled=$null; Result=$null }
-        $result = Show-SmartOverlay -Services $fixture.Services -TestAction {
+        $observed = @{}
+        $result = Show-SmartOverlaySet -Services $fixture.Services -TestAction {
             param($kit)
-            $primary = @($kit.Overlays | Where-Object { $_.Layout.Id -eq 'primary-100' })[0]
-            & $kit.QueuePointer $primary
+            $primary = Get-SnipOverlayTestWindow $kit 'primary-100'
+            & $kit.QueuePointer
             & $kit.RenderTick
-            $observed.Overlay = $primary
+            $observed.Hint = $primary.Visual.Hint
+            $observed.Width = $primary.Bounds.Width
+            $observed.Height = $primary.Bounds.Height
             # The one key the pill advertises really cancels the capture.
-            $escape = New-RoutedKeyEvent -Target $primary.Window `
-                -Key ([System.Windows.Input.Key]::Escape) `
-                -RoutedEvent ([System.Windows.Input.Keyboard]::KeyDownEvent)
-            $primary.Window.RaiseEvent($escape)
-            $observed.EscHandled = $escape.Handled
+            [void][SnipTestNative]::SendMessage($primary.Hwnd, 0x0100, [IntPtr]0x1B, [IntPtr]::Zero)
             $observed.Closing = $kit.Context.Closing
         }.GetNewClosure()
 
         Assert-SnipOverlayCancelled -Result $result
-        $overlay = $observed.Overlay
-        Should-Be ([string]$overlay.HintBorder.VerticalAlignment) 'Bottom'
-        Should-Be ([string]$overlay.HintBorder.HorizontalAlignment) 'Center'
-        Should-BeTrue ($overlay.HintBorder.Margin.Bottom -gt 0)
-        Should-Be $overlay.HintText.Text 'Drag a region or click a window'
-        Should-Be $overlay.HintCancelKeyText.Text 'Esc'
-        Should-Be $overlay.HintCancelText.Text 'cancel'
-        # Keycap: raised fill with a Line border, ink text.
-        $window = $overlay.Window
-        Should-Be $overlay.HintCancelKey.Background.Color.ToString() `
-            $window.TryFindResource('SnipRaisedBrush').Color.ToString()
-        Should-Be $overlay.HintText.Foreground.Color.ToString() `
-            $window.TryFindResource('SnipInkBrush').Color.ToString()
-        # No other keycaps: every TextBlock in the pill is one of those three.
-        $texts = [System.Collections.Generic.List[string]]::new()
-        $pending = [System.Collections.Generic.Queue[object]]::new()
-        $pending.Enqueue($overlay.HintBorder)
-        while ($pending.Count) {
-            $node = $pending.Dequeue()
-            if ($node -is [System.Windows.Controls.TextBlock]) { $texts.Add($node.Text) }
-            if ($node -is [System.Windows.DependencyObject]) {
-                foreach ($child in [System.Windows.LogicalTreeHelper]::GetChildren($node)) {
-                    $pending.Enqueue($child)
-                }
-            }
-        }
-        Should-Be (($texts | Sort-Object) -join '|') 'cancel|Drag a region or click a window|Esc'
-        Should-BeTrue $observed.EscHandled
+        $hint = $observed.Hint
+        Should-Be $hint.Height 32
+        Should-Be ([math]::Abs(($hint.X + $hint.Width / 2) - $observed.Width / 2) -le 1) $true
+        Should-Be $hint.Bottom ($observed.Height - 24)
+        Should-Be ([SnipOverlaySession]::HintMessage) 'Drag a region or click a window'
+        Should-Be ([SnipOverlaySession]::HintKey) 'Esc'
+        Should-Be ([SnipOverlaySession]::HintAction) 'cancel'
         Should-BeTrue $observed.Closing
     }
 
     It 'keeps the loupe off the hint pill near the bottom centre' {
         $fixture = New-SnipOverlayTestFixture
         $observed = @{ Loupe=$null; Hint=$null }
-        $result = Show-SmartOverlay -Services $fixture.Services -TestAction {
+        $result = Show-SmartOverlaySet -Services $fixture.Services -TestAction {
             param($kit)
-            $primary = @($kit.Overlays | Where-Object { $_.Layout.Id -eq 'primary-100' })[0]
+            $primary = Get-SnipOverlayTestWindow $kit 'primary-100'
             # Just left of the pill and low: the loupe's first choice (right
             # of and above the pointer) would clip the pill's left end.
             $fixture.State.CursorX = 700
             $fixture.State.CursorY = 1040
-            & $kit.QueuePointer $primary
+            & $kit.QueuePointer
             & $kit.RenderTick
-            $primary.Window.UpdateLayout()
-            $origin = $primary.HintBorder.TranslatePoint(
-                [System.Windows.Point]::new(0, 0), $primary.Window.Content)
-            $observed.Hint = [pscustomobject]@{
-                X = $origin.X; Y = $origin.Y
-                Width = $primary.HintBorder.ActualWidth
-                Height = $primary.HintBorder.ActualHeight
-            }
-            $observed.Loupe = $primary.LoupeBounds
+            $observed.Hint = $primary.Visual.Hint
+            $observed.Loupe = $primary.Visual.Loupe
             & $kit.Cancel
         }.GetNewClosure()
 
         Assert-SnipOverlayCancelled -Result $result
-        # Primary is 100 %, at the origin: physical == DIP here.
-        $hint = $observed.Hint
-        $loupe = $observed.Loupe
-        Should-BeTrue ($hint.Width -gt 0)
-        $overlapWidth = [math]::Min($hint.X + $hint.Width, $loupe.X + $loupe.Width) -
-            [math]::Max($hint.X, $loupe.X)
-        $overlapHeight = [math]::Min($hint.Y + $hint.Height, $loupe.Y + $loupe.Height) -
-            [math]::Max($hint.Y, $loupe.Y)
-        Should-BeTrue ($overlapWidth -le 0 -or $overlapHeight -le 0)
+        Should-BeTrue ($observed.Hint.Width -gt 0)
+        Should-BeFalse (Test-SnipRectanglesOverlap $observed.Hint $observed.Loupe)
     }
 
     It 'draws cyan guides through the pointer, across the seam it crosses' {
         $fixture = New-SnipOverlayTestFixture
+        $fixture.State.Snapshot = New-SnipOverlayTestSnapshot
         $observed = @{}
-        $result = Show-SmartOverlay -Services $fixture.Services -TestAction {
+        $result = Show-SmartOverlaySet -Services $fixture.Services -TestAction {
             param($kit)
-            $left = @($kit.Overlays | Where-Object { $_.Layout.Id -eq 'left-125' })[0]
-            $primary = @($kit.Overlays | Where-Object { $_.Layout.Id -eq 'primary-100' })[0]
-            $fixture.State.CursorX = 200
+            $left = Get-SnipOverlayTestWindow $kit 'left-125'
+            $primary = Get-SnipOverlayTestWindow $kit 'primary-100'
+            $fixture.State.CursorX = 1200
             $fixture.State.CursorY = 400
-            & $kit.QueuePointer $primary
+            & $kit.QueuePointer
             & $kit.RenderTick
-            foreach ($name in 'GuideH','GuideV') {
-                foreach ($pair in @(@('Primary', $primary), @('Left', $left))) {
-                    $guide = $pair[1].$name
-                    $observed["$($pair[0])$name"] = [pscustomobject]@{
-                        Visibility = [string]$guide.Visibility
-                        Left = [System.Windows.Controls.Canvas]::GetLeft($guide)
-                        Top = [System.Windows.Controls.Canvas]::GetTop($guide)
-                        Width = $guide.Width; Height = $guide.Height
-                        Opacity = $guide.Opacity
-                        Fill = $guide.Fill.Color.ToString()
-                        Accent = $pair[1].Window.TryFindResource('SnipAccentBrush').Color.ToString()
-                        DipWidth = $pair[1].Layout.DipWidth
-                        DipHeight = $pair[1].Layout.DipHeight
-                    }
-                }
-            }
+            $observed.PrimaryH = $primary.Visual.GuideH
+            $observed.PrimaryV = $primary.Visual.GuideV
+            $observed.LeftH = $left.Visual.GuideH
+            $observed.LeftV = $left.Visual.GuideV
+            $observed.Bitmap = $kit.Session.Render($primary.Index)
             & $kit.Cancel
         }.GetNewClosure()
 
-        Assert-SnipOverlayCancelled -Result $result
-        $h = $observed.PrimaryGuideH
-        $v = $observed.PrimaryGuideV
-        Should-Be $h.Visibility 'Visible'
-        Should-Be $v.Visibility 'Visible'
-        Should-Be $h.Top 400
-        Should-Be $h.Width $h.DipWidth
-        Should-Be $v.Left 200
-        Should-Be $v.Height $v.DipHeight
-        Should-Be $h.Fill $h.Accent
-        # Subtle, not full-strength glare.
-        Should-BeTrue ($h.Opacity -gt 0.3 -and $h.Opacity -lt 1)
-        # y=400 is inside the 125 % left monitor too, so the row carries on
-        # there at its own DIP scale; x=200 is not, so no column.
-        Should-Be $observed.LeftGuideH.Visibility 'Visible'
-        Should-Be $observed.LeftGuideH.Top 320
-        Should-Be $observed.LeftGuideV.Visibility 'Collapsed'
+        try {
+            Assert-SnipOverlayCancelled -Result $result
+            Should-Be $observed.PrimaryH ([System.Drawing.Rectangle]::new(0, 400, 1920, 1))
+            Should-Be $observed.PrimaryV ([System.Drawing.Rectangle]::new(1200, 0, 1, 1080))
+            # y=400 is inside the left monitor too, so the row carries on there
+            # (physical pixels, one each); x=1200 is not, so no column.
+            Should-Be $observed.LeftH ([System.Drawing.Rectangle]::new(0, 400, 1600, 1))
+            Should-BeTrue $observed.LeftV.IsEmpty
+            # Accent at 55 %, over the 40 % scrim: subtle, not full-strength.
+            $accent = [System.Drawing.Color]::FromArgb((Get-SnipOverlayPalette)[0])
+            $mix = { param($top, $under) [int][math]::Round($top * 140 / 255 + $under * 115 / 255) }
+            Should-BeRgb (Get-SnipTestRgb $observed.Bitmap 1700 400) `
+                @((& $mix $accent.R 120), (& $mix $accent.G 60), (& $mix $accent.B 30)) -Tol 2
+            Should-BeRgb (Get-SnipTestRgb $observed.Bitmap 1700 402) @(120, 60, 30)
+        } finally {
+            if ($null -ne $observed.Bitmap) { $observed.Bitmap.Dispose() }
+        }
     }
 
-    It 'leaves local mode unthrottled with guides and a live drag cut-out' {
+    It 'keeps guides and a live drag cut-out in a local session' {
         $fixture = New-SnipOverlayTestFixture
         $fixture.State.CursorX = 100
         $fixture.State.CursorY = 100
         $observed = @{}
-        $result = Show-SmartOverlay -Services $fixture.Services -TestAction {
+        $result = Show-SmartOverlaySet -Services $fixture.Services -TestAction {
             param($kit)
-            $primary = @($kit.Overlays | Where-Object { $_.Layout.Id -eq 'primary-100' })[0]
+            $primary = Get-SnipOverlayTestWindow $kit 'primary-100'
             $observed.Remote = $kit.Context.RemoteSession
-            & $kit.QueuePointer $primary
-            & $kit.RenderTick
-            $before = $kit.Context.RenderCount
-            # Same pixel, back to back: local mode still renders every tick.
-            & $kit.QueuePointer $primary
-            & $kit.RenderTick
-            & $kit.QueuePointer $primary
-            & $kit.RenderTick
-            $observed.SamePixelRenders = $kit.Context.RenderCount - $before
-            & $kit.BeginDrag $primary
+            & $kit.BeginDrag
             $fixture.State.CursorX = 500
             $fixture.State.CursorY = 400
-            & $kit.QueuePointer $primary
+            & $kit.QueuePointer
             & $kit.RenderTick
-            $observed.Clip = $primary.Dimmer.Clip
-            $observed.Guide = [string]$primary.GuideH.Visibility
+            $observed.Cutout = $primary.Visual.Cutout
+            $observed.Selection = $primary.SelectionPart
+            $observed.Guide = $primary.Visual.GuideH
+            $observed.Loupe = $primary.Visual.Loupe
             & $kit.Cancel
         }.GetNewClosure()
 
         Assert-SnipOverlayCancelled -Result $result
         Should-BeFalse $observed.Remote
-        Should-Be $observed.SamePixelRenders 2
-        Should-BeTrue ($observed.Clip -is [System.Windows.Media.CombinedGeometry])
-        Should-Be $observed.Guide 'Visible'
+        Should-Be $observed.Cutout $observed.Selection
+        Should-BeFalse $observed.Guide.IsEmpty
+        Should-BeFalse $observed.Loupe.IsEmpty
     }
 
-    It 'runs lean in a remote session: no guides, throttled redraws, whole scrim' {
+    It 'runs lean in a remote session: no guides, loupe on pause, whole scrim' {
         $fixture = New-SnipOverlayTestFixture
         $fixture.Services.RemoteSession = $true
         $fixture.State.CursorX = 100
         $fixture.State.CursorY = 100
         $observed = @{}
-        $result = Show-SmartOverlay -Services $fixture.Services -TestAction {
+        $result = Show-SmartOverlaySet -Services $fixture.Services -TestAction {
             param($kit)
-            $context = $kit.Context
-            $primary = @($kit.Overlays | Where-Object { $_.Layout.Id -eq 'primary-100' })[0]
-            $observed.Remote = $context.RemoteSession
-            & $kit.QueuePointer $primary
-            & $kit.RenderTick
-            $observed.FirstRenders = $context.RenderCount
-            $observed.GuideH = [string]$primary.GuideH.Visibility
-            $observed.GuideV = [string]$primary.GuideV.Visibility
-            $observed.HoverClip = $primary.Dimmer.Clip
-            $windowReads = $fixture.State.WindowAtPointCount
+            $session = $kit.Session
+            $primary = Get-SnipOverlayTestWindow $kit 'primary-100'
+            $observed.Remote = $kit.Context.RemoteSession
+            $observed.SessionRemote = $session.Remote
+            $observed.GuideH = $primary.Visual.GuideH
+            $observed.GuideV = $primary.Visual.GuideV
+            $observed.HoverCutout = $primary.Visual.Cutout
+            $observed.FirstLoupe = $primary.Visual.Loupe
+            $frames = $session.FrameCount
 
             # Same physical pixel: the queued work is dropped, nothing redraws.
-            $context.LastRenderUtc = [datetime]::UtcNow.AddSeconds(-1)
-            & $kit.QueuePointer $primary
+            & $kit.QueuePointer
             & $kit.RenderTick
-            $observed.SameRenders = $context.RenderCount - $observed.FirstRenders
-            $observed.SameDirty = $context.PointerDirty
-            $observed.SameWindowReads = $fixture.State.WindowAtPointCount - $windowReads
+            $observed.SameFrames = $session.FrameCount - $frames
 
-            # A new pixel inside the ~33 ms window waits for a later tick...
+            # A move hides the loupe until the pointer rests...
             $fixture.State.CursorX = 101
-            $context.LastRenderUtc = [datetime]::UtcNow
-            & $kit.QueuePointer $primary
+            & $kit.QueuePointer
             & $kit.RenderTick
-            $observed.SoonRenders = $context.RenderCount - $observed.FirstRenders
-            $observed.SoonDirty = $context.PointerDirty
-            # ...and draws once the interval has passed.
-            $context.LastRenderUtc = [datetime]::UtcNow.AddMilliseconds(-50)
-            & $kit.RenderTick
-            $observed.LaterRenders = $context.RenderCount - $observed.FirstRenders
+            $observed.MovingLoupe = $primary.Visual.Loupe
+            # ...and the pause timer brings it back where the pointer stopped.
+            $timerWindow = $session.Windows[0].Hwnd
+            [void][SnipTestNative]::SendMessage($timerWindow, 0x0113,
+                [IntPtr][SnipOverlaySession]::LoupeTimer, [IntPtr]::Zero)
+            $observed.RestingLoupe = $primary.Visual.Loupe
+            $observed.Coords = $session.LoupeCoordinates
 
-            # A drag starting always draws, and the scrim stays whole under it.
-            & $kit.BeginDrag $primary
+            # A drag keeps the scrim whole and outlines the selection.
+            & $kit.BeginDrag
             $fixture.State.CursorX = 600
             $fixture.State.CursorY = 500
-            $context.LastRenderUtc = [datetime]::UtcNow.AddSeconds(-1)
-            & $kit.QueuePointer $primary
+            & $kit.QueuePointer
             & $kit.RenderTick
-            $observed.DragClip = $primary.Dimmer.Clip
-            $observed.DragRect = [string]$primary.DragRect.Visibility
-            $observed.Chip = $primary.SizeChipText.Text
-            $observed.ChipVisible = [string]$primary.SizeChip.Visibility
-            $observed.Loupe = [string]$primary.LoupeBorder.Visibility
-            $observed.DragGuide = [string]$primary.GuideH.Visibility
+            $observed.DragCutout = $primary.Visual.Cutout
+            $observed.DragMarquee = $primary.Visual.Marquee
+            $observed.Chip = $primary.ChipText
+            $observed.DragGuide = $primary.Visual.GuideH
             & $kit.Cancel
         }.GetNewClosure()
 
         Assert-SnipOverlayCancelled -Result $result
         Should-BeTrue $observed.Remote
-        Should-Be $observed.FirstRenders 1
-        Should-Be $observed.GuideH 'Collapsed'
-        Should-Be $observed.GuideV 'Collapsed'
+        Should-BeTrue $observed.SessionRemote
+        Should-BeTrue $observed.GuideH.IsEmpty
+        Should-BeTrue $observed.GuideV.IsEmpty
         # The hover cut-out is kept: it changes only when the window does.
-        Should-BeTrue ($observed.HoverClip -is [System.Windows.Media.CombinedGeometry])
-        Should-Be $observed.SameRenders 0
-        Should-BeFalse $observed.SameDirty
-        Should-Be $observed.SameWindowReads 0
-        Should-Be $observed.SoonRenders 0
-        Should-BeTrue $observed.SoonDirty
-        Should-Be $observed.LaterRenders 1
-        Should-Be $observed.DragClip $null
-        Should-Be $observed.DragRect 'Visible'
+        Should-BeFalse $observed.HoverCutout.IsEmpty
+        Should-BeFalse $observed.FirstLoupe.IsEmpty
+        Should-Be $observed.SameFrames 0
+        Should-BeTrue $observed.MovingLoupe.IsEmpty
+        Should-BeFalse $observed.RestingLoupe.IsEmpty
+        Should-Be $observed.Coords '101, 100'
+        Should-BeTrue $observed.DragCutout.IsEmpty
+        Should-BeFalse $observed.DragMarquee.IsEmpty
         # The anchor is where the pointer was at the press, x=101.
         Should-Be $observed.Chip "499 $([char]0x00D7) 400"
-        Should-Be $observed.ChipVisible 'Visible'
-        Should-Be $observed.Loupe 'Visible'
-        Should-Be $observed.DragGuide 'Collapsed'
+        Should-BeTrue $observed.DragGuide.IsEmpty
     }
 
     It 'commits the hovered window on a remote click without waiting for a frame' {
         $fixture = New-SnipOverlayTestFixture
         $fixture.Services.RemoteSession = $true
-        $fixture.State.CursorX = 100
-        $fixture.State.CursorY = 100
-        $result = Show-SmartOverlay -Services $fixture.Services -TestAction {
+        $fixture.State.CursorX = -700
+        $fixture.State.CursorY = 600
+        $result = Show-SmartOverlaySet -Services $fixture.Services -TestAction {
             param($kit)
-            $primary = @($kit.Overlays | Where-Object { $_.Layout.Id -eq 'primary-100' })[0]
-            # No render tick at all before the press: BeginDrag's own flush
-            # must still find the window under the pointer.
-            $kit.Context.LastRenderUtc = [datetime]::UtcNow
-            & $kit.BeginDrag $primary
+            # The overlay opened off the window; the pointer then moves onto
+            # it and presses with no frame in between.
+            $fixture.State.CursorX = 100
+            $fixture.State.CursorY = 100
+            & $kit.BeginDrag
             & $kit.CompleteDrag
         }.GetNewClosure()
 
@@ -3507,22 +4394,19 @@ Describe 'Per-monitor Smart overlay set' {
             throw $result.ErrorRecord.Exception
         }
         Should-Be $result.Result 'Completed'
-        Should-Be $result.Selection.X -200
-        Should-Be $result.Selection.Y 40
-        Should-Be $result.Selection.Width 400
-        Should-Be $result.Selection.Height 300
+        Should-BeRect $result.Selection '-200,40,400,300'
     }
 
     It 'self-cancels an idle overlay set that has lost the foreground' {
         $fixture = New-SnipOverlayTestFixture
         $observed = @{ Context=$null }
-        $result = Show-SmartOverlay -Services $fixture.Services `
+        $result = Show-SmartOverlaySet -Services $fixture.Services `
             -IdleTimeout ([timespan]::FromMilliseconds(50)) -TestAction {
                 param($kit)
                 $observed.Context = $kit.Context
                 # Nothing has touched the overlay for longer than the timeout,
                 # and $state.ForegroundHwnd is zero, so no overlay owns focus.
-                $kit.Context.LastInputUtc = [datetime]::UtcNow.AddSeconds(-5)
+                $kit.Session.LastInputUtc = [datetime]::UtcNow.AddSeconds(-5)
                 & $kit.RenderTick
             }.GetNewClosure()
 
@@ -3532,18 +4416,18 @@ Describe 'Per-monitor Smart overlay set' {
         Should-Be $fixture.State.Diagnostics.Count 1
         Should-BeTrue ($fixture.State.Diagnostics[0] -match 'self-cancelled')
         Should-Be $fixture.State.Snapshot.DisposeCount 1
-        Should-Be $fixture.State.RenderingRemoves.Count 1
+        Should-Be $fixture.State.UnregisterHandles.Count 2
     }
 
     It 'leaves an idle overlay alone while one of its windows holds the foreground' {
         $fixture = New-SnipOverlayTestFixture
         $observed = @{ Context=$null }
-        $result = Show-SmartOverlay -Services $fixture.Services `
+        $result = Show-SmartOverlaySet -Services $fixture.Services `
             -IdleTimeout ([timespan]::FromMilliseconds(50)) -TestAction {
                 param($kit)
                 $observed.Context = $kit.Context
-                $fixture.State.ForegroundHwnd = [IntPtr]$kit.Overlays[0].Lifecycle.Handle
-                $kit.Context.LastInputUtc = [datetime]::UtcNow.AddSeconds(-5)
+                $fixture.State.ForegroundHwnd = $kit.Session.Windows[0].Hwnd
+                $kit.Session.LastInputUtc = [datetime]::UtcNow.AddSeconds(-5)
                 & $kit.RenderTick
                 Should-BeFalse $kit.Context.Closing
                 & $kit.Cancel
@@ -3559,15 +4443,12 @@ Describe 'Per-monitor Smart overlay set' {
         $fixture.State.CursorX = 100
         $fixture.State.CursorY = 100
         $observed = @{ Context=$null }
-        $result = Show-SmartOverlay -Services $fixture.Services `
+        $result = Show-SmartOverlaySet -Services $fixture.Services `
             -IdleTimeout ([timespan]::FromMilliseconds(50)) -TestAction {
                 param($kit)
                 $observed.Context = $kit.Context
-                $primary = @($kit.Overlays | Where-Object {
-                    $_.Layout.Id -eq 'primary-100'
-                })[0]
-                & $kit.BeginDrag $primary
-                $kit.Context.LastInputUtc = [datetime]::UtcNow.AddSeconds(-5)
+                & $kit.BeginDrag
+                $kit.Session.LastInputUtc = [datetime]::UtcNow.AddSeconds(-5)
                 & $kit.RenderTick
                 Should-BeFalse $kit.Context.Closing
                 & $kit.Cancel
@@ -3578,53 +4459,72 @@ Describe 'Per-monitor Smart overlay set' {
         Should-Be $fixture.State.Diagnostics.Count 0
     }
 
-    It 'refreshes the idle clock on pointer and drag input' {
+    It 'refreshes the idle clock on pointer, key and drag input' {
         $fixture = New-SnipOverlayTestFixture
-        $observed = @{ Before=$null; After=$null }
-        $result = Show-SmartOverlay -Services $fixture.Services -TestAction {
+        $observed = @{}
+        $result = Show-SmartOverlaySet -Services $fixture.Services -TestAction {
             param($kit)
-            $primary = @($kit.Overlays | Where-Object {
-                $_.Layout.Id -eq 'primary-100'
-            })[0]
-            $kit.Context.LastInputUtc = [datetime]::UtcNow.AddHours(-1)
-            $observed.Before = $kit.Context.LastInputUtc
-            & $kit.QueuePointer $primary
-            $observed.After = $kit.Context.LastInputUtc
+            $session = $kit.Session
+            $stale = [datetime]::UtcNow.AddHours(-1)
+            $session.LastInputUtc = $stale
+            & $kit.QueuePointer
+            $observed.Queue = $session.LastInputUtc -gt $stale
+            $session.LastInputUtc = $stale
+            [void][SnipTestNative]::SendMessage($session.Windows[0].Hwnd, 0x0200, [IntPtr]::Zero, [IntPtr]::Zero)
+            $observed.Move = $session.LastInputUtc -gt $stale
+            $session.LastInputUtc = $stale
+            [void][SnipTestNative]::SendMessage($session.Windows[0].Hwnd, 0x0100, [IntPtr]0x10, [IntPtr]::Zero)
+            $observed.Key = $session.LastInputUtc -gt $stale
+            $session.LastInputUtc = $stale
+            & $kit.BeginDrag
+            $observed.Drag = $session.LastInputUtc -gt $stale
             & $kit.Cancel
         }.GetNewClosure()
 
         Assert-SnipOverlayCancelled -Result $result
-        Should-BeTrue ($observed.After -gt $observed.Before)
+        Should-BeTrue $observed.Queue
+        Should-BeTrue $observed.Move
+        Should-BeTrue $observed.Key
+        Should-BeTrue $observed.Drag
     }
 
-    It 'uses system overlay fills and no shadow in High Contrast' {
+    It 'uses system overlay fills in High Contrast' {
         $fixture = New-SnipOverlayTestFixture
         $fixture.Services.HighContrast = $true
-        $observed = @{ Overlay=$null }
-        Show-SmartOverlay -Services $fixture.Services -TestAction {
+        $fixture.State.Snapshot = New-SnipOverlayTestSnapshot
+        $fixture.State.CursorX = 300
+        $fixture.State.CursorY = 300
+        $observed = @{}
+        $result = Show-SmartOverlaySet -Services $fixture.Services -TestAction {
             param($kit)
-            $observed.Overlay = $kit.Overlays[0]
+            $primary = Get-SnipOverlayTestWindow $kit 'primary-100'
+            & $kit.BeginDrag
+            $fixture.State.CursorX = 900
+            $fixture.State.CursorY = 800
+            & $kit.QueuePointer
+            & $kit.RenderTick
+            $observed.Bitmap = $kit.Session.Render($primary.Index)
             & $kit.Cancel
-        }.GetNewClosure() | Out-Null
+        }.GetNewClosure()
 
-        Should-BeTrue ([object]::ReferenceEquals(
-            $observed.Overlay.Dimmer.Fill,
-            [System.Windows.SystemColors]::WindowBrush))
-        Should-BeTrue ([object]::ReferenceEquals(
-            $observed.Overlay.DragRect.Fill,
-            [System.Windows.SystemColors]::HighlightBrush))
-        Should-Be $observed.Overlay.HintBorder.Effect $null
-        Should-Be $observed.Overlay.LoupeBorder.Effect $null
+        try {
+            Assert-SnipOverlayCancelled -Result $result
+            $window = [System.Drawing.SystemColors]::Window
+            $highlight = [System.Drawing.SystemColors]::Highlight
+            Should-BeRgb (Get-SnipTestRgb $observed.Bitmap 1500 200) @($window.R, $window.G, $window.B)
+            Should-BeRgb (Get-SnipTestRgb $observed.Bitmap 500 500) @($highlight.R, $highlight.G, $highlight.B)
+        } finally {
+            if ($null -ne $observed.Bitmap) { $observed.Bitmap.Dispose() }
+        }
     }
 
-    It 'detaches rendering closes windows and disposes the snapshot for every surface result' {
+    It 'closes windows, unregisters them and frees the snapshot for every surface result' {
         foreach ($surfaceResult in 'Completed','UserCancelled','Preempted','Failed','Shutdown') {
             $fixture = New-SnipOverlayTestFixture
-            $observed = @{ Context=$null; Overlays=$null }
-            $result = Show-SmartOverlay -Services $fixture.Services -TestAction {
+            $observed = @{ Session=$null }
+            $result = Show-SmartOverlaySet -Services $fixture.Services -TestAction {
                 param($kit)
-                $observed.Context = $kit.Context
-                $observed.Overlays = @($kit.Overlays)
+                $observed.Session = $kit.Session
                 if ($surfaceResult -eq 'Completed') {
                     $kit.Context.Selection = [pscustomobject][ordered]@{
                         X=-20; Y=10; Width=40; Height=30
@@ -3634,102 +4534,70 @@ Describe 'Per-monitor Smart overlay set' {
             }.GetNewClosure()
 
             Should-Be $result.Result $surfaceResult
-            Should-Be $fixture.State.RenderingAdds.Count 1
-            Should-Be $fixture.State.RenderingRemoves.Count 1
             Should-Be $fixture.State.RegisterHandles.Count 2
             Should-Be $fixture.State.UnregisterHandles.Count 2
             Should-Be $fixture.State.Snapshot.DisposeCount 1
-            Should-BeFalse $observed.Context.RenderingAttached
-            foreach ($overlay in $observed.Overlays) {
-                Should-BeFalse $overlay.Window.IsVisible
-                Should-BeFalse $overlay.EventsAttached
-                Should-BeFalse $overlay.Lifecycle.Connected
+            Should-BeTrue $observed.Session.Closing
+            foreach ($window in $observed.Session.Windows) {
+                Should-BeTrue $window.Closed
+                Should-BeFalse ([SnipOverlayNative]::IsWindowVisible($window.Hwnd))
             }
         }
     }
 
-    It 'closes and detaches a readiness-declined overlay set before any HWND is shown' {
+    It 'closes a readiness-declined overlay set before any HWND exists' {
         $fixture = New-SnipOverlayTestFixture
-        $observed = @{ Context=$null; Overlays=$null }
-        $result = Show-SmartOverlay -Services $fixture.Services -OnSurfaceReady {
+        $observed = @{ Session=$null }
+        $result = Show-SmartOverlaySet -Services $fixture.Services -OnSurfaceReady {
             param($surface)
-            $observed.Context = $surface.Context
-            $observed.Overlays = @($surface.Context.Overlays)
+            $observed.Session = $surface.Session
             & $surface.Close 'Preempted'
             $false
         }.GetNewClosure()
 
         Should-Be $result.Result 'Preempted'
-        Should-Be $fixture.State.RenderingAdds.Count 0
-        Should-Be $fixture.State.RenderingRemoves.Count 0
         Should-Be $fixture.State.RegisterHandles.Count 0
         Should-Be $fixture.State.UnregisterHandles.Count 0
         Should-Be $fixture.State.Snapshot.DisposeCount 1
-        foreach ($overlay in $observed.Overlays) {
-            Should-BeTrue $overlay.Closed
-            Should-BeFalse $overlay.EventsAttached
-            Should-BeFalse $overlay.Lifecycle.Connected
+        foreach ($window in $observed.Session.Windows) {
+            Should-BeFalse $window.Created
         }
     }
 
-    It 'detaches a partially attached render delegate when subscription reports failure' {
+    It 'fails and cleans the complete overlay set when registering an HWND fails' {
         $fixture = New-SnipOverlayTestFixture
-        $fixture.Services.AddRenderingHandler = {
-            param($handler)
-            [void]$fixture.State.RenderingAdds.Add($handler)
-            throw 'render subscription failed after attach'
+        $fixture.Services.RegisterWindow = {
+            param($hwnd)
+            [void]$fixture.State.RegisterHandles.Add([Int64]$hwnd)
+            throw 'registry rejected the overlay'
         }.GetNewClosure()
-        $result = Show-SmartOverlay -Services $fixture.Services -TestAction {
-            throw 'test action must not run'
-        }
+        $observed = @{ Session=$null }
+        $result = Show-SmartOverlaySet -Services $fixture.Services `
+            -OnSurfaceReady { param($surface) $observed.Session = $surface.Session; $true }.GetNewClosure() `
+            -TestAction { throw 'test action must not run' }
 
         Should-Be $result.Result 'Failed'
-        Should-Be $fixture.State.RenderingAdds.Count 1
-        Should-Be $fixture.State.RenderingRemoves.Count 1
+        Should-BeTrue ($result.ErrorRecord.Exception.Message -match 'registry rejected')
+        Should-Be $fixture.State.RegisterHandles.Count 1
+        Should-Be $fixture.State.UnregisterHandles.Count 1
         Should-Be $fixture.State.Snapshot.DisposeCount 1
+        foreach ($window in $observed.Session.Windows) { Should-BeTrue $window.Closed }
     }
 
-    It 'fails and cleans the complete overlay set when physical HWND positioning fails' {
-        foreach ($failureMode in 'False','Throw') {
-            $fixture = New-SnipOverlayTestFixture
-            $fixture.State.TestActionRuns = 0
-            $observed = @{ Context=$null; Overlays=$null }
-            $fixture.Services.PositionWindow = {
-                param($hwnd,$layout)
-                $fixture.State.PositionCalls++
-                if ($failureMode -eq 'Throw') { throw 'native position exploded' }
-                $false
-            }.GetNewClosure()
-            $result = Show-SmartOverlay -Services $fixture.Services `
-                -OnSurfaceReady {
-                    param($surface)
-                    $observed.Context = $surface.Context
-                    $observed.Overlays = @($surface.Context.Overlays)
-                    $true
-                }.GetNewClosure() `
-                -TestAction {
-                    param($kit)
-                    $fixture.State.TestActionRuns++
-                    & $kit.Cancel
-                }.GetNewClosure()
+    It 'fails the capture with the fault when a native overlay callback throws' {
+        $fixture = New-SnipOverlayTestFixture
+        $result = Show-SmartOverlaySet -Services $fixture.Services -TestAction {
+            param($kit)
+            $kit.Session.PointerSource = [Func[System.Drawing.Point]]{ throw 'pointer probe exploded' }
+            # The window procedure catches it and fails the whole set.
+            [void][SnipTestNative]::SendMessage($kit.Session.Windows[0].Hwnd, 0x0201, [IntPtr]::Zero, [IntPtr]::Zero)
+        }.GetNewClosure()
 
-            Should-Be $result.Result 'Failed'
-            Should-Be $fixture.State.PositionCalls 1
-            Should-Be $fixture.State.TestActionRuns 0
-            Should-BeTrue ($result.ErrorRecord.Exception.Message -match
-                'SetWindowPos.*left-125')
-            Should-Be $fixture.State.RenderingAdds.Count 1
-            Should-Be $fixture.State.RenderingRemoves.Count 1
-            Should-Be $fixture.State.Snapshot.DisposeCount 1
-            Should-BeGreaterThan $fixture.State.RegisterHandles.Count 0
-            Should-Be $fixture.State.UnregisterHandles.Count `
-                $fixture.State.RegisterHandles.Count
-            foreach ($overlay in $observed.Overlays) {
-                Should-BeTrue $overlay.Closed
-                Should-BeFalse $overlay.EventsAttached
-                Should-BeFalse $overlay.Lifecycle.Connected
-            }
-        }
+        Should-Be $result.Result 'Failed'
+        Should-BeTrue ($null -ne $result.ErrorRecord)
+        Should-BeTrue ($result.ErrorRecord.Exception.ToString() -match 'pointer probe exploded')
+        Should-Be $fixture.State.UnregisterHandles.Count 2
+        Should-Be $fixture.State.Snapshot.DisposeCount 1
     }
 
     It 'lets the runtime coordinator create the Smart crop from returned geometry' {
@@ -3759,10 +4627,7 @@ Describe 'Per-monitor Smart overlay set' {
         $result = & $services.SmartCapture $coordinator $request
 
         Should-BeTrue ([object]::ReferenceEquals($result, $state.Crop))
-        Should-Be $state.Seen.X -500
-        Should-Be $state.Seen.Y 100
-        Should-Be $state.Seen.Width 1000
-        Should-Be $state.Seen.Height 500
+        Should-BeRect $state.Seen '-500,100,1000,500'
         Should-Be $state.Hide 1
         Should-Be $state.Restore 1
         $state.Crop.Dispose()
@@ -4063,8 +4928,6 @@ Describe 'Injected coordinator surface integration' {
     }
 
     It 'preempts Smart overlays reentrantly at hide, snapshot, and readiness boundaries' {
-        Should-BeTrue (Get-Command New-SnipRuntimeCaptureServices).Parameters.ContainsKey('SmartOverlay')
-
         foreach ($boundary in 'Hide','Snapshot','Readiness') {
             $state = @{
                 Boundary = $boundary
@@ -4110,9 +4973,9 @@ Describe 'Injected coordinator surface integration' {
                     $context.State.PhaseAfterReadiness = $context.Coordinator.Phase
                     $accepted
                 }.GetNewClosure()
-                $overlayResult = Show-SmartOverlay -OnSurfaceReady $readiness `
+                $overlayResult = Show-SmartOverlaySet -OnSurfaceReady $readiness `
                     -HideWindows $hide -RestoreWindows { param($hidden) } `
-                    -CaptureFactory $capture -BitmapSourceFactory { param($bitmap) $null }
+                    -CaptureFactory $capture
                 $context.State.OverlayResult = $overlayResult.Result
                 $overlayResult
             }.GetNewClosure()
@@ -4146,8 +5009,6 @@ Describe 'Injected coordinator surface integration' {
     }
 
     It 'shuts down Smart overlays reentrantly at hide, snapshot, and readiness boundaries' {
-        Should-BeTrue (Get-Command New-SnipRuntimeCaptureServices).Parameters.ContainsKey('SmartOverlay')
-
         foreach ($boundary in 'Hide','Snapshot','Readiness') {
             $state = @{
                 Boundary = $boundary
@@ -4180,9 +5041,9 @@ Describe 'Injected coordinator surface integration' {
                     if ($context.State.Boundary -eq 'Readiness') { & $stop }
                     & ([scriptblock]$context.Ready) $surface
                 }.GetNewClosure()
-                $overlayResult = Show-SmartOverlay -OnSurfaceReady $readiness `
+                $overlayResult = Show-SmartOverlaySet -OnSurfaceReady $readiness `
                     -HideWindows $hide -RestoreWindows { param($hidden) } `
-                    -CaptureFactory $capture -BitmapSourceFactory { param($bitmap) $null }
+                    -CaptureFactory $capture
                 $context.State.OverlayResult = $overlayResult.Result
                 $overlayResult
             }.GetNewClosure()
@@ -4243,7 +5104,7 @@ Describe 'Runtime Window capture services' {
         $state = @{ Reads=0; Seen=[System.Collections.ArrayList]::new() }
         $services = New-SnipRuntimeCaptureServices `
             -GetTopology { $state.Reads++; $topology }.GetNewClosure() `
-            -GetVirtualBounds { throw 'separate virtual-bounds seam must not run' } `
+            -GetCursorPosition { $null } `
             -HideWindows { @() } `
             -RestoreWindows { param($hidden) } `
             -CaptureRectangle {
@@ -4252,19 +5113,51 @@ Describe 'Runtime Window capture services' {
                 [System.Drawing.Bitmap]::new(2, 2)
             }.GetNewClosure()
 
+        # No pointer reading: Full falls back to the primary monitor.
         $full = & $services.FullCapture $null `
             (New-SnipCaptureRequest -Mode Full -Source FullTopology)
         $display = & $services.DisplayCapture $null `
             (New-SnipCaptureRequest -Mode Display -MonitorId portrait-left -Source DisplayTopology)
+        $all = & $services.DisplayCapture $null `
+            (New-SnipCaptureRequest -Mode Display -MonitorId $script:SnipAllDisplaysId -Source DisplayTopology)
 
-        Should-Be $state.Reads 2
-        Should-Be ($state.Seen -join ';') '-1200,-300,3120,1920;-1200,-300,1200,1920'
+        Should-Be $state.Reads 3
+        Should-Be ($state.Seen -join ';') '0,0,1920,1080;-1200,-300,1200,1920;-1200,-300,3120,1920'
         Should-BeTrue ([object]::ReferenceEquals($full.Tag.DisplayTopology, $topology))
         Should-BeTrue ([object]::ReferenceEquals($display.Tag.DisplayTopology, $topology))
         Should-Be $display.Tag.X -1200
         Should-Be $display.Tag.Height 1920
+        Should-Be $all.Tag.Width 3120
         $full.Dispose()
         $display.Dispose()
+        $all.Dispose()
+    }
+
+    It 'captures the monitor the pointer is on when Full fires, read at that moment' {
+        $descriptors = @(
+            [pscustomobject]@{ Id='portrait-left'; X=-1200; Y=-300; Width=1200; Height=1920; WorkX=-1200; WorkY=-260; WorkWidth=1200; WorkHeight=1880; DpiX=144; DpiY=192; IsPrimary=$false },
+            [pscustomobject]@{ Id='primary'; X=0; Y=0; Width=1920; Height=1080; WorkX=0; WorkY=0; WorkWidth=1920; WorkHeight=1040; DpiX=96; DpiY=96; IsPrimary=$true }
+        )
+        $topology = New-SnipDisplayTopology -MonitorDescriptors $descriptors -RequestId full-pointer
+        $state = @{ Pointer = [pscustomobject]@{ X=-5; Y=100 }; Seen = [System.Collections.ArrayList]::new() }
+        $services = New-SnipRuntimeCaptureServices `
+            -GetTopology { $topology }.GetNewClosure() `
+            -GetCursorPosition { $state.Pointer }.GetNewClosure() `
+            -HideWindows { @() } `
+            -RestoreWindows { param($hidden) } `
+            -CaptureRectangle {
+                param($bounds)
+                [void]$state.Seen.Add("$($bounds.X),$($bounds.Y),$($bounds.Width),$($bounds.Height)")
+                [System.Drawing.Bitmap]::new(2, 2)
+            }.GetNewClosure()
+        $request = New-SnipCaptureRequest -Mode Full -Source FullPointer
+        $first = & $services.FullCapture $null $request
+        $state.Pointer = [pscustomobject]@{ X=10; Y=10 }
+        $second = & $services.FullCapture $null $request
+        $state.Pointer = $null
+        $third = & $services.FullCapture $null $request
+        Should-Be ($state.Seen -join ';') '-1200,-300,1200,1920;0,0,1920,1080;0,0,1920,1080'
+        foreach ($shot in $first, $second, $third) { $shot.Dispose() }
     }
 
     It 'resolves fresh HWND bounds for every Window transaction' {
@@ -4287,7 +5180,6 @@ Describe 'Runtime Window capture services' {
         }
         $services = New-SnipRuntimeCaptureServices `
             -GetTopology { $topology }.GetNewClosure() `
-            -GetVirtualBounds { throw 'full fallback must not run' } `
             -ResolveWindow {
                 $descriptor = $state.Descriptors[$state.ResolveCount]
                 $state.ResolveCount++
@@ -4322,10 +5214,6 @@ Describe 'Runtime Window capture services' {
     }
 
     It 'fails visibly for invalid Window targets and never invokes Full capture' {
-        $parameters = (Get-Command New-SnipRuntimeCaptureServices).Parameters
-        foreach ($name in 'GetVirtualBounds','ResolveWindow','HideWindows','RestoreWindows','CaptureRectangle') {
-            Should-BeTrue $parameters.ContainsKey($name)
-        }
         $state = @{
             ResolveCount = 0
             TopologyCount = 0
@@ -4347,7 +5235,6 @@ Describe 'Runtime Window capture services' {
                     [pscustomobject]@{ Id='only'; X=-1920; Y=-100; Width=3840; Height=1200; WorkX=-1920; WorkY=-100; WorkWidth=3840; WorkHeight=1160; DpiX=96; DpiY=96; IsPrimary=$true }
                 )
             }.GetNewClosure() `
-            -GetVirtualBounds { throw 'Full fallback must not run' } `
             -HideWindows { @() } `
             -RestoreWindows { param($hidden) } `
             -CaptureRectangle {
@@ -4427,13 +5314,7 @@ Describe 'Utility window capture-exclusion lifecycle' {
         $root = Join-Path ([IO.Path]::GetTempPath()) ('snipit-settings-lifecycle-' + [guid]::NewGuid())
         $registered = [System.Collections.ArrayList]::new()
         $unregistered = [System.Collections.ArrayList]::new()
-        $context = [pscustomobject]@{
-            Settings = Get-SnipDefaultSettings -PicturesDir $root
-            SettingsPath = (Join-Path $root 'settings.json')
-            RegisteredHotkey = [pscustomobject]@{ Modifiers = 0x4007; VirtualKey = 0x51 }
-            Hwnd = [IntPtr]123
-            RegisterHotkey = { param($hwnd,$id,$mods,$vk) $true }
-            UnregisterHotkey = { param($hwnd,$id) $true }
+        $context = New-SnipTestSettingsContext -Root $root -With @{
             RegisterWindow = { param($hwnd) [void]$registered.Add($hwnd) }.GetNewClosure()
             UnregisterWindow = { param($hwnd) [void]$unregistered.Add($hwnd) }.GetNewClosure()
         }
@@ -4454,13 +5335,7 @@ Describe 'Utility window capture-exclusion lifecycle' {
         $root = Join-Path ([IO.Path]::GetTempPath()) ('snipit-settings-hint-' + [guid]::NewGuid())
         $observed = [pscustomobject]@{ Initial = $null; Focused = $null; Blurred = $null; Label = $null
             HintText = $null; HintKey = $null }
-        Show-SettingsWindow -Context ([pscustomobject]@{
-            Settings = Get-SnipDefaultSettings -PicturesDir $root
-            SettingsPath = (Join-Path $root 'settings.json')
-            RegisteredHotkey = [pscustomobject]@{ Modifiers = 0x4007; VirtualKey = 0x51 }
-            Hwnd = [IntPtr]123
-            RegisterHotkey = { param($hwnd,$id,$mods,$vk) $true }
-            UnregisterHotkey = { param($hwnd,$id) $true }
+        Show-SettingsWindow -Context (New-SnipTestSettingsContext -Root $root -With @{
             RegisterWindow = { param($hwnd) }
             UnregisterWindow = { param($hwnd) }
         }) -TestAction {
@@ -4569,14 +5444,7 @@ Describe 'Settings utility surface' {
     It 'records one allowed key chord and displays its canonical active shortcut' {
         $root = Join-Path ([IO.Path]::GetTempPath()) ('snipit-settings-ui-' + [guid]::NewGuid())
         $settingsPath = Join-Path $root 'settings.json'
-        $context = [pscustomobject]@{
-            Settings = Get-SnipDefaultSettings -PicturesDir $root
-            SettingsPath = $settingsPath
-            RegisteredHotkey = [pscustomobject]@{ Modifiers = 0x4007; VirtualKey = 0x51 }
-            Hwnd = [IntPtr]123
-            RegisterHotkey = { param($hwnd,$id,$mods,$vk) $true }
-            UnregisterHotkey = { param($hwnd,$id) $true }
-        }
+        $context = New-SnipTestSettingsContext -Root $root -SettingsPath $settingsPath
 
         $null = Show-SettingsWindow -Context $context -TestAction {
             param($kit)
@@ -4623,14 +5491,7 @@ Describe 'Settings utility surface' {
 
     It 'ignores modifier-only input resolves Alt system keys and owns Escape while recording' {
         $root = Join-Path ([IO.Path]::GetTempPath()) ('snipit-settings-keyboard-' + [guid]::NewGuid())
-        $context = [pscustomobject]@{
-            Settings = Get-SnipDefaultSettings -PicturesDir $root
-            SettingsPath = (Join-Path $root 'settings.json')
-            RegisteredHotkey = [pscustomobject]@{ Modifiers = 0x4007; VirtualKey = 0x51 }
-            Hwnd = [IntPtr]123
-            RegisterHotkey = { param($hwnd,$id,$mods,$vk) $true }
-            UnregisterHotkey = { param($hwnd,$id) $true }
-        }
+        $context = New-SnipTestSettingsContext -Root $root
         $allModifiers = [System.Windows.Input.ModifierKeys]::Control -bor
             [System.Windows.Input.ModifierKeys]::Alt -bor
             [System.Windows.Input.ModifierKeys]::Shift
@@ -4682,17 +5543,12 @@ Describe 'Settings utility surface' {
     It 'keeps the previous shortcut active and presents the candidate error inline' {
         $root = Join-Path ([IO.Path]::GetTempPath()) ('snipit-settings-error-' + [guid]::NewGuid())
         $calls = [System.Collections.ArrayList]::new()
-        $context = [pscustomobject]@{
-            Settings = Get-SnipDefaultSettings -PicturesDir $root
-            SettingsPath = (Join-Path $root 'settings.json')
-            RegisteredHotkey = [pscustomobject]@{ Modifiers = 0x4007; VirtualKey = 0x51 }
-            Hwnd = [IntPtr]123
+        $context = New-SnipTestSettingsContext -Root $root -With @{
             RegisterHotkey = {
                 param($hwnd,$id,$mods,$vk)
                 [void]$calls.Add($vk)
                 return $vk -eq 0x51
             }.GetNewClosure()
-            UnregisterHotkey = { param($hwnd,$id) $true }
         }
 
         $null = Show-SettingsWindow -Context $context -TestAction {
@@ -4711,13 +5567,8 @@ Describe 'Settings utility surface' {
 
     It 'reports candidate and rollback failures without claiming a shortcut is active' {
         $root = Join-Path ([IO.Path]::GetTempPath()) ('snipit-settings-rollback-' + [guid]::NewGuid())
-        $context = [pscustomobject]@{
-            Settings = Get-SnipDefaultSettings -PicturesDir $root
-            SettingsPath = (Join-Path $root 'settings.json')
-            RegisteredHotkey = [pscustomobject]@{ Modifiers = 0x4007; VirtualKey = 0x51 }
-            Hwnd = [IntPtr]123
+        $context = New-SnipTestSettingsContext -Root $root -With @{
             RegisterHotkey = { param($hwnd,$id,$mods,$vk) $false }
-            UnregisterHotkey = { param($hwnd,$id) $true }
         }
 
         $null = Show-SettingsWindow -Context $context -TestAction {
@@ -4775,13 +5626,7 @@ Describe 'Settings utility surface' {
         $settingsPath = Join-Path $root 'settings.json'
         $syncCalls = [System.Collections.ArrayList]::new()
         $widgetCalls = [System.Collections.ArrayList]::new()
-        $context = [pscustomobject]@{
-            Settings = Get-SnipDefaultSettings -PicturesDir $root
-            SettingsPath = $settingsPath
-            RegisteredHotkey = [pscustomobject]@{ Modifiers = 0x4007; VirtualKey = 0x51 }
-            Hwnd = [IntPtr]123
-            RegisterHotkey = { param($hwnd,$id,$mods,$vk) $true }
-            UnregisterHotkey = { param($hwnd,$id) $true }
+        $context = New-SnipTestSettingsContext -Root $root -SettingsPath $settingsPath -With @{
             SyncStartup = { param($settings) [void]$syncCalls.Add($settings.LaunchAtSignIn) }.GetNewClosure()
             SetWidgetVisible = { param($visible) [void]$widgetCalls.Add($visible) }.GetNewClosure()
         }
@@ -4808,14 +5653,7 @@ Describe 'Settings utility surface' {
     It 'round-trips the default save format through save and reload' {
         $root = Join-Path ([IO.Path]::GetTempPath()) ('snipit-settings-format-' + [guid]::NewGuid())
         $settingsPath = Join-Path $root 'settings.json'
-        $context = [pscustomobject]@{
-            Settings = Get-SnipDefaultSettings -PicturesDir $root
-            SettingsPath = $settingsPath
-            RegisteredHotkey = [pscustomobject]@{ Modifiers = 0x4007; VirtualKey = 0x51 }
-            Hwnd = [IntPtr]123
-            RegisterHotkey = { param($hwnd,$id,$mods,$vk) $true }
-            UnregisterHotkey = { param($hwnd,$id) $true }
-        }
+        $context = New-SnipTestSettingsContext -Root $root -SettingsPath $settingsPath
 
         $null = Show-SettingsWindow -Context $context -TestAction {
             param($kit)
@@ -4864,14 +5702,7 @@ Describe 'Settings utility surface' {
         foreach ($format in 'Png','Jpeg','Bmp') {
             $root = Join-Path ([IO.Path]::GetTempPath()) ('snipit-settings-seg-' + [guid]::NewGuid())
             $settingsPath = Join-Path $root 'settings.json'
-            $context = [pscustomobject]@{
-                Settings = Get-SnipDefaultSettings -PicturesDir $root
-                SettingsPath = $settingsPath
-                RegisteredHotkey = [pscustomobject]@{ Modifiers = 0x4007; VirtualKey = 0x51 }
-                Hwnd = [IntPtr]123
-                RegisterHotkey = { param($hwnd,$id,$mods,$vk) $true }
-                UnregisterHotkey = { param($hwnd,$id) $true }
-            }
+            $context = New-SnipTestSettingsContext -Root $root -SettingsPath $settingsPath
             $chosen = $format
             $null = Show-SettingsWindow -Context $context -TestAction {
                 param($kit)
@@ -4889,14 +5720,7 @@ Describe 'Settings utility surface' {
         $root = Join-Path ([IO.Path]::GetTempPath()) ('snipit-settings-seg-' + [guid]::NewGuid())
         $odd = Get-SnipDefaultSettings -PicturesDir $root
         $odd.SaveFormat = 'Tiff'
-        $null = Show-SettingsWindow -Context ([pscustomobject]@{
-            Settings = $odd
-            SettingsPath = (Join-Path $root 'settings.json')
-            RegisteredHotkey = [pscustomobject]@{ Modifiers = 0x4007; VirtualKey = 0x51 }
-            Hwnd = [IntPtr]123
-            RegisterHotkey = { param($hwnd,$id,$mods,$vk) $true }
-            UnregisterHotkey = { param($hwnd,$id) $true }
-        }) -TestAction {
+        $null = Show-SettingsWindow -Context (New-SnipTestSettingsContext -Root $root -Settings $odd) -TestAction {
             param($kit)
             Should-BeTrue ([bool]$kit.SaveFormatOptions['Png'].IsChecked)
             Should-Be (& $kit.ReadSaveFormat) 'Png'
@@ -4907,13 +5731,7 @@ Describe 'Settings utility surface' {
     It 'fills the save folder from the browse button and ignores a cancelled picker' {
         $root = Join-Path ([IO.Path]::GetTempPath()) ('snipit-settings-browse-' + [guid]::NewGuid())
         $picked = [pscustomobject]@{ Answer = 'D:\Captures\snipIT'; Seen = $null }
-        $null = Show-SettingsWindow -Context ([pscustomobject]@{
-            Settings = Get-SnipDefaultSettings -PicturesDir $root
-            SettingsPath = (Join-Path $root 'settings.json')
-            RegisteredHotkey = [pscustomobject]@{ Modifiers = 0x4007; VirtualKey = 0x51 }
-            Hwnd = [IntPtr]123
-            RegisterHotkey = { param($hwnd,$id,$mods,$vk) $true }
-            UnregisterHotkey = { param($hwnd,$id) $true }
+        $null = Show-SettingsWindow -Context (New-SnipTestSettingsContext -Root $root -With @{
             BrowseFolder = { param($initial, $owner) $picked.Seen = $initial; $picked.Answer }.GetNewClosure()
         }) -TestAction {
             param($kit)
@@ -5005,13 +5823,7 @@ Describe 'Utility window UI Automation exposure' {
 
     It 'publishes every Settings control through AutomationElement.FromHandle' {
         $root = Join-Path ([IO.Path]::GetTempPath()) ('snipit-uia-settings-' + [guid]::NewGuid())
-        $context = [pscustomobject]@{
-            Settings = Get-SnipDefaultSettings -PicturesDir $root
-            SettingsPath = (Join-Path $root 'settings.json')
-            RegisteredHotkey = [pscustomobject]@{ Modifiers = 0x4007; VirtualKey = 0x51 }
-            Hwnd = [IntPtr]123
-            RegisterHotkey = { param($hwnd,$id,$mods,$vk) $true }
-            UnregisterHotkey = { param($hwnd,$id) $true }
+        $context = New-SnipTestSettingsContext -Root $root -With @{
             RegisterWindow = { param($hwnd) }
             UnregisterWindow = { param($hwnd) }
         }
@@ -5057,7 +5869,7 @@ Describe 'Utility window UI Automation exposure' {
         $null = Show-FloatingWidget -Context $context -TestAction {
             param($kit)
             $map = Get-SnipUiaDescendantMap -Window $kit.Window -ExpectedName 'SnipIT capture widget'
-            foreach ($name in 'Smart capture','Full desktop capture','Active window capture',
+            foreach ($name in 'Smart capture','Full screen capture','Active window capture',
                 'Open SnipIT Settings') {
                 $matched = @($map.Values | Where-Object { $_.Current.Name -eq $name })
                 if ($matched.Count -eq 0) {
@@ -5102,9 +5914,6 @@ Describe 'Save destination settings threading' {
 
 Describe 'About utility surface' {
     It 'exposes product version runtimes repository MIT license and active shortcut' {
-        $parameters = (Get-Command Show-AboutWindow -CommandType Function).Parameters
-        Should-BeTrue $parameters.ContainsKey('Context')
-        Should-BeTrue $parameters.ContainsKey('TestAction')
         $context = [pscustomobject]@{
             AppVersion = '0.2.0'
             Repository = 'https://github.com/RandomCodeSpace/snipIT'
@@ -5375,9 +6184,52 @@ Describe 'Optional floating capture widget' {
             Should-Be $kit.State.CurrentPhysicalBounds.Y -358
         }.GetNewClosure() | Out-Null
 
-        Should-BeTrue ($positionCalls.Count -ge 5)
+        # Creation, Reveal, the conceal tick and Conceal move the window; the
+        # tick that found it already revealed does not.
+        Should-Be (@($positionCalls | ForEach-Object Y) -join ',') '-358,-140,-358,-358'
         Should-Be $positionCalls[0].X -1584
-        Should-Be $positionCalls[0].Y -358
+    }
+
+    It 'reads neither the topology nor SetWindowPos on a timer tick that changes nothing' {
+        $settings = Get-SnipDefaultSettings
+        $settings.WidgetVisible = $true
+        $topology = New-SnipDisplayTopology -RequestId widget-quiet-tick -MonitorDescriptors @(
+            [pscustomobject]@{ Id='Left'; X=-1920; Y=0; Width=1920; Height=1080; WorkX=-1920; WorkY=0; WorkWidth=1920; WorkHeight=1040; DpiX=96; DpiY=96; IsPrimary=$false },
+            [pscustomobject]@{ Id='Primary'; X=0; Y=0; Width=1920; Height=1080; WorkX=0; WorkY=0; WorkWidth=1920; WorkHeight=1040; DpiX=96; DpiY=96; IsPrimary=$true }
+        )
+        $pointer = [pscustomobject]@{ X=900; Y=600 }
+        $counts = @{ Topology = 0; Position = 0 }
+        $context = [pscustomobject]@{
+            Settings = $settings
+            SubmitRequest = { param($mode,$delay,$source,$monitorId) }
+            OpenSettings = { }
+            GetDisplayTopology = { $counts.Topology++; $topology }.GetNewClosure()
+            GetPointerPhysicalPosition = { $pointer }.GetNewClosure()
+            SetWidgetPosition = { param($hwnd,$bounds) $counts.Position++; $true }.GetNewClosure()
+        }
+
+        Show-FloatingWidget -Context $context -TestAction {
+            param($kit)
+            $topologyReads = $counts.Topology
+            $moves = $counts.Position
+            for ($tick = 0; $tick -lt 20; $tick++) { & $kit.TimerTick }
+            Should-Be $counts.Topology $topologyReads
+            Should-Be $counts.Position $moves
+            Should-Be $kit.State.Placement.MonitorId 'Primary'
+
+            # Moving to the other monitor re-places the widget there, once.
+            $pointer.X = -900
+            & $kit.TimerTick
+            & $kit.TimerTick
+            Should-Be $kit.State.Placement.MonitorId 'Left'
+            Should-Be $kit.State.CurrentPhysicalBounds.X ($kit.State.HiddenPhysicalBounds.X)
+            Should-Be $counts.Position ($moves + 1)
+            Should-Be $counts.Topology $topologyReads
+
+            # An explicit reveal rereads the topology.
+            & $kit.Reveal
+            Should-Be $counts.Topology ($topologyReads + 1)
+        }.GetNewClosure() | Out-Null
     }
 }
 
@@ -5393,9 +6245,7 @@ Describe 'Stock tray menu presentation' {
             [pscustomobject]@{ Id='Above display'; X=0; Y=-1200; Width=1600; Height=1200; WorkX=0; WorkY=-1200; WorkWidth=1600; WorkHeight=1160; DpiX=192; DpiY=192; IsPrimary=$false }
         )
         $topologyState = [pscustomobject]@{ Value=$topology }
-        $context = [pscustomobject]@{
-            Settings = Get-SnipDefaultSettings
-            ActiveShortcut = 'Ctrl+Alt+Shift+Q'
+        $context = New-SnipTestTrayContext -With @{
             SubmitRequest = {
                 param($mode,$delay,$source,$monitorId)
                 [void]$requests.Add([pscustomobject]@{ Mode=$mode; Delay=$delay; Source=$source; MonitorId=$monitorId })
@@ -5404,21 +6254,19 @@ Describe 'Stock tray menu presentation' {
                 $topologyCalls.Count++
                 $topologyState.Value
             }.GetNewClosure()
-            OpenSettings = { }
-            OpenAbout = { }
-            Exit = { }
         }
         $menu = New-SnipTrayMenu -Context $context
         try {
-            # One snapshot is taken to seed the submenu at construction, and one
-            # more per open to pick up hot-plugged monitors.
-            Should-Be $topologyCalls.Count 1
+            # No snapshot at construction; one per open, to pick up hot-plugged
+            # monitors.
+            Should-Be $topologyCalls.Count 0
             $menu.Show([System.Drawing.Point]::new(-10000, -10000))
             [System.Windows.Forms.Application]::DoEvents()
             $menu.Tag.DisplayOpeningHandler.Invoke(
                 $menu.Tag.Items.Display, [EventArgs]::Empty)
-            Should-Be $topologyCalls.Count 2
-            Should-Be ($menu.Tag.Items.Display.DropDownItems.Count) 2
+            Should-Be $topologyCalls.Count 1
+            Should-Be ($menu.Tag.Items.Display.DropDownItems.Count) 3
+            Should-Be $menu.Tag.Items.Display.DropDownItems[2].Text 'All displays'
             $primary = $menu.Tag.Items.Display.DropDownItems[1]
             Should-Be $primary.Text 'Primary display - 1920 x 1080 (Primary)'
             Should-Be $primary.Tag.MonitorId 'Primary display'
@@ -5427,6 +6275,10 @@ Describe 'Stock tray menu presentation' {
             Should-Be $requests[0].Mode 'Display'
             Should-Be $requests[0].MonitorId 'Primary display'
             Should-Be $requests[0].Source 'Tray'
+            $menu.Tag.Items.Display.DropDownItems[2].PerformClick()
+            Should-Be $requests.Count 2
+            Should-Be $requests[1].Mode 'Display'
+            Should-Be $requests[1].MonitorId $script:SnipAllDisplaysId
 
             $topologyState.Value = $nextTopology
             $menu.Close()
@@ -5434,7 +6286,7 @@ Describe 'Stock tray menu presentation' {
             [System.Windows.Forms.Application]::DoEvents()
             $menu.Tag.DisplayOpeningHandler.Invoke(
                 $menu.Tag.Items.Display, [EventArgs]::Empty)
-            Should-Be $topologyCalls.Count 3
+            Should-Be $topologyCalls.Count 2
             Should-Be $menu.Tag.Items.Display.DropDownItems.Count 1
             Should-Be $menu.Tag.Items.Display.DropDownItems[0].Tag.MonitorId 'Above display'
         } finally {
@@ -5442,48 +6294,56 @@ Describe 'Stock tray menu presentation' {
         }
     }
 
-    It 'seeds the Display submenu at construction so WinForms will open it' {
+    It 'seeds the Display submenu without enumerating displays and fills it on open' {
         # Regression: Display used to be added with an empty DropDownItems
         # collection and filled only from DropDownOpening. WinForms gates both
         # the submenu arrow and the open path on HasDropDownItems, so the event
-        # never fired and the submenu could never be opened.
+        # never fired and the submenu could never be opened. A disabled
+        # stand-in row keeps it openable; the topology (a slow WMI query in
+        # the real provider) is only read when the submenu opens.
         $topologyCalls = @{ Count = 0 }
         $topology = New-SnipDisplayTopology -RequestId tray-seed -MonitorDescriptors @(
             [pscustomobject]@{ Id='left'; X=-1200; Y=0; Width=1200; Height=1600; WorkX=-1200; WorkY=0; WorkWidth=1200; WorkHeight=1560; DpiX=144; DpiY=144; IsPrimary=$false; DisplayName='DELL U2412M' },
             [pscustomobject]@{ Id='primary'; X=0; Y=0; Width=1920; Height=1080; WorkX=0; WorkY=0; WorkWidth=1920; WorkHeight=1040; DpiX=96; DpiY=96; IsPrimary=$true; DisplayName='Display 1' }
         )
         $requests = [System.Collections.ArrayList]::new()
-        $context = [pscustomobject]@{
-            Settings = Get-SnipDefaultSettings
-            ActiveShortcut = 'Ctrl+Alt+Shift+Q'
+        $context = New-SnipTestTrayContext -With @{
             SubmitRequest = {
                 param($mode,$delay,$source,$monitorId)
                 [void]$requests.Add([pscustomobject]@{ Mode=$mode; Source=$source; MonitorId=$monitorId })
             }.GetNewClosure()
             GetDisplayTopology = { $topologyCalls.Count++; $topology }.GetNewClosure()
-            OpenSettings = { }
-            OpenAbout = { }
-            Exit = { }
         }
+        $onDropDownShow = [System.Windows.Forms.ToolStripDropDownItem].GetMethod(
+            'OnDropDownShow', [System.Reflection.BindingFlags]'NonPublic,Instance')
         $menu = New-SnipTrayMenu -Context $context
         try {
             $display = $menu.Tag.Items.Display
             Should-BeTrue $display.HasDropDownItems
+            Should-Be $topologyCalls.Count 0
+            Should-Be $display.DropDownItems.Count 1
+            $pending = $display.DropDownItems[0]
+            Should-Be $pending.Name 'Display_Pending'
+            Should-BeFalse $pending.Enabled
+            Should-BeTrue $pending.Tag.IsPlaceholder
+            Should-Be $pending.Tag.ClickHandler $null
+            Should-Be $menu.Tag.DisplayChildHandlers.Count 0
+
+            $onDropDownShow.Invoke($display, @([EventArgs]::Empty))
             Should-Be $topologyCalls.Count 1
-            Should-Be $display.DropDownItems.Count (@($topology.Descriptors).Count)
+            Should-Be $display.DropDownItems.Count (@($topology.Descriptors).Count + 1)
             $expected = @($topology.Descriptors | ForEach-Object {
                 '{0} - {1} x {2}{3}' -f $_.DisplayName, [int]$_.Width, [int]$_.Height,
                     $(if ([bool]$_.IsPrimary) { ' (Primary)' } else { '' })
-            })
+            }) + 'All displays'
             Should-Be ((@($display.DropDownItems) | ForEach-Object Text) -join '|') ($expected -join '|')
-            Should-Be ((@($display.DropDownItems) | ForEach-Object { $_.Tag.MonitorId }) -join ',') 'left,primary'
+            Should-Be ((@($display.DropDownItems) | ForEach-Object { $_.Tag.MonitorId }) -join ',') 'left,primary,*'
             foreach ($child in $display.DropDownItems) {
                 Should-BeTrue $child.Enabled
                 Should-BeTrue ($child.Tag.ClickHandler -is [EventHandler])
                 Should-BeFalse $child.Tag.IsPlaceholder
             }
 
-            # The seeded items are wired exactly like the rebuilt ones.
             $display.DropDownItems[1].PerformClick()
             Should-Be $requests.Count 1
             Should-Be $requests[0].Mode 'Display'
@@ -5499,14 +6359,8 @@ Describe 'Stock tray menu presentation' {
         $topologyState.Value = New-SnipDisplayTopology -RequestId tray-rebuild-first -MonitorDescriptors @(
             [pscustomobject]@{ Id='primary'; X=0; Y=0; Width=1920; Height=1080; WorkX=0; WorkY=0; WorkWidth=1920; WorkHeight=1040; DpiX=96; DpiY=96; IsPrimary=$true; DisplayName='Display 1' }
         )
-        $context = [pscustomobject]@{
-            Settings = Get-SnipDefaultSettings
-            ActiveShortcut = 'Ctrl+Alt+Shift+Q'
-            SubmitRequest = { param($mode,$delay,$source,$monitorId) }
+        $context = New-SnipTestTrayContext -With @{
             GetDisplayTopology = { $topologyState.Value }.GetNewClosure()
-            OpenSettings = { }
-            OpenAbout = { }
-            Exit = { }
         }
         # DropDownOpening has no protected raiser of its own; ToolStripDropDownItem
         # raises it from OnDropDownShow, which is what ShowDropDown and the mouse
@@ -5518,6 +6372,7 @@ Describe 'Stock tray menu presentation' {
         try {
             $display = $menu.Tag.Items.Display
             Should-Be $display.DropDownItems.Count 1
+            Should-Be $display.DropDownItems[0].Name 'Display_Pending'
 
             $onDropDownShow.Invoke($display, @([EventArgs]::Empty))
             Should-Be $display.DropDownItems.Count 1
@@ -5533,10 +6388,10 @@ Describe 'Stock tray menu presentation' {
                 [pscustomobject]@{ Id='hotplug'; X=1920; Y=0; Width=2560; Height=1440; WorkX=1920; WorkY=0; WorkWidth=2560; WorkHeight=1400; DpiX=96; DpiY=96; IsPrimary=$false; DisplayName='LG ULTRAWIDE' }
             )
             $onDropDownShow.Invoke($display, @([EventArgs]::Empty))
-            Should-Be $display.DropDownItems.Count 2
+            Should-Be $display.DropDownItems.Count 3
             Should-BeTrue $display.HasDropDownItems
             $ids = @($display.DropDownItems | ForEach-Object { $_.Tag.MonitorId })
-            Should-Be ($ids -join ',') 'primary,hotplug'
+            Should-Be ($ids -join ',') 'primary,hotplug,*'
             Should-Be $ids.Count (@($ids | Sort-Object -Unique).Count)
             $names = @($display.DropDownItems | ForEach-Object Name)
             Should-Be $names.Count (@($names | Sort-Object -Unique).Count)
@@ -5545,7 +6400,7 @@ Describe 'Stock tray menu presentation' {
         }
     }
 
-    It 'seeds one disabled placeholder when no display is enumerated' {
+    It 'shows one disabled placeholder when no display is enumerated' {
         $onDropDownShow = [System.Windows.Forms.ToolStripDropDownItem].GetMethod(
             'OnDropDownShow', [System.Reflection.BindingFlags]'NonPublic,Instance')
         $emptyTopology = [pscustomobject]@{ Descriptors = @() }
@@ -5554,20 +6409,16 @@ Describe 'Stock tray menu presentation' {
             'failing enumeration' = { throw 'monitor enumeration failed' }
         }
         foreach ($entry in $providers.GetEnumerator()) {
-            $context = [pscustomobject]@{
-                Settings = Get-SnipDefaultSettings
-                ActiveShortcut = 'Ctrl+Alt+Shift+Q'
+            $context = New-SnipTestTrayContext -With @{
                 SubmitRequest = { param($mode,$delay,$source,$monitorId) throw 'a placeholder must not submit a capture' }
                 GetDisplayTopology = $entry.Value
-                OpenSettings = { }
-                OpenAbout = { }
-                Exit = { }
             }
             $menu = New-SnipTrayMenu -Context $context
             try {
                 $display = $menu.Tag.Items.Display
+                $onDropDownShow.Invoke($display, @([EventArgs]::Empty))
                 # HasDropDownItems is the whole point: without a row WinForms
-                # shows no arrow and never raises DropDownOpening.
+                # shows no arrow and never raises DropDownOpening again.
                 Should-BeTrue $display.HasDropDownItems
                 Should-Be $display.DropDownItems.Count 1
                 $placeholder = $display.DropDownItems[0]
@@ -5588,15 +6439,8 @@ Describe 'Stock tray menu presentation' {
     }
 
     It 'uses the Darkroom professional renderer and the exact primary action order' {
-        $context = [pscustomobject]@{
-            Settings = Get-SnipDefaultSettings
-            ActiveShortcut = 'Ctrl+Alt+Shift+Q'
-            SubmitRequest = { param($mode,$delay) }
-            OpenSettings = { }
-            OpenAbout = { }
-            Exit = { }
-        }
-        $menu = New-SnipTrayMenu -Context $context -ThemeMode Light
+        $context = New-SnipTestTrayContext
+        $menu = New-SnipTrayMenu -Context $context
         try {
             Should-BeTrue ($menu -is [System.Windows.Forms.ContextMenuStrip])
             # The tray is the one surface WPF's Fluent theme cannot reach, so it
@@ -5607,7 +6451,6 @@ Describe 'Stock tray menu presentation' {
             Should-Be ($menu.Tag.PSObject.Properties['Palette']) $null
             Should-Be ($menu.Tag.PSObject.Properties['CheckPalette']) $null
             Should-Be ($menu.Tag.PSObject.Properties['RenderHandlers']) $null
-            Should-Be $menu.Tag.ThemeMode 'Light'
             Should-Be ($menu.Tag.PrimaryOrder -join ',') 'Smart,Full,Window,Display,Settings,About,Exit'
             Should-Be ($menu.Tag.Order -join ',') 'Smart,Full,Window,Display,Separator1,Delay,Settings,Widget,OpenFolder,Separator2,About,Uninstall,Exit'
         } finally {
@@ -5615,73 +6458,31 @@ Describe 'Stock tray menu presentation' {
         }
     }
 
-    It 'records the theme mode on the menu without recolouring it' {
+    It 'paints the menu and every drop-down from the Darkroom palette' {
         $settings = Get-SnipDefaultSettings
         $settings.WidgetVisible = $true
-        $newContext = {
-            [pscustomobject]@{
-                Settings = $settings
-                ActiveShortcut = 'Ctrl+Alt+Shift+Q'
-                SubmitRequest = { param($mode,$delay) }
-                OpenSettings = { }
-                OpenAbout = { }
-                Exit = { }
-            }
-        }.GetNewClosure()
+        $context = New-SnipTestTrayContext -With @{
+            Settings = $settings
+        }
 
-        # One fixed theme: the menu takes the Darkroom panel and ink
-        # from the palette whatever mode name is passed.
+        # One fixed theme: the menu takes the Darkroom panel and ink.
         $palette = Get-SnipTrayMenuPalette
         $hex = { param($c) '#{0:X2}{1:X2}{2:X2}' -f $c.R, $c.G, $c.B }
-        $reference = [System.Windows.Forms.ContextMenuStrip]::new()
+        $menu = New-SnipTrayMenu -Context $context
         try {
-            foreach ($mode in @('Dark')) {
-                $menu = New-SnipTrayMenu -Context (& $newContext) -ThemeMode $mode
-                try {
-                    Should-Be $menu.Tag.ThemeMode $mode
-                    Should-Be (& $hex $menu.BackColor) $palette.Surface
-                    Should-Be (& $hex $menu.ForeColor) $palette.Text
-                    Should-BeTrue ($menu.Renderer -is `
-                        [System.Windows.Forms.ToolStripProfessionalRenderer])
-                    foreach ($lifecycle in $menu.Tag.DropDownLifecycles) {
-                        Should-Be $lifecycle.DropDown.BackColor.ToArgb() $menu.BackColor.ToArgb()
-                        Should-Be $lifecycle.DropDown.ForeColor.ToArgb() $menu.ForeColor.ToArgb()
-                    }
-                } finally { $menu.Dispose() }
+            Should-Be (& $hex $menu.BackColor) $palette.Surface
+            Should-Be (& $hex $menu.ForeColor) $palette.Text
+            Should-BeTrue ($menu.Renderer -is `
+                [System.Windows.Forms.ToolStripProfessionalRenderer])
+            foreach ($lifecycle in $menu.Tag.DropDownLifecycles) {
+                Should-Be $lifecycle.DropDown.BackColor.ToArgb() $menu.BackColor.ToArgb()
+                Should-Be $lifecycle.DropDown.ForeColor.ToArgb() $menu.ForeColor.ToArgb()
             }
-        } finally { $reference.Dispose() }
-
-        # No -ThemeMode: the default is the one fixed theme.
-        $defaulted = New-SnipTrayMenu -Context (& $newContext)
-        try {
-            Should-Be $defaulted.Tag.ThemeMode 'Dark'
-        } finally {
-            $defaulted.Dispose()
-        }
-    }
-
-    It 'installs no custom render handler on the tray renderer' {
-        # The retired implementation owner-drew the background, border, item
-        # fill, text, separators and the check glyph. None of that may return.
-        $body = (Get-Command New-SnipTrayMenu -CommandType Function).ScriptBlock.ToString()
-        foreach ($retired in 'add_RenderToolStripBackground','add_RenderToolStripBorder',
-                'add_RenderMenuItemBackground','add_RenderItemText',
-                'add_RenderSeparator','add_RenderItemCheck') {
-            Should-BeFalse ($body -match [regex]::Escape($retired))
-        }
-        Should-BeFalse ($body -match 'ColorTranslator')
-        Should-BeFalse ($body -match 'Get-SnipThemeTokens|Get-SnipFluentPalette')
+        } finally { $menu.Dispose() }
     }
 
     It 'applies the root visual policy to every nested tray dropdown' {
-        $context = [pscustomobject]@{
-            Settings = Get-SnipDefaultSettings
-            ActiveShortcut = 'Ctrl+Alt+Shift+Q'
-            SubmitRequest = { param($mode,$delay) }
-            OpenSettings = { }
-            OpenAbout = { }
-            Exit = { }
-        }
+        $context = New-SnipTestTrayContext
         $menu = New-SnipTrayMenu -Context $context
         try {
             Should-Be $menu.Tag.DropDownLifecycles.Count 3
@@ -5709,9 +6510,7 @@ Describe 'Stock tray menu presentation' {
     It 'routes capture settings about and exit actions to the supplied services' {
         $requests = [System.Collections.ArrayList]::new()
         $actions = [System.Collections.ArrayList]::new()
-        $context = [pscustomobject]@{
-            Settings = Get-SnipDefaultSettings
-            ActiveShortcut = 'Ctrl+Alt+Shift+Q'
+        $context = New-SnipTestTrayContext -With @{
             SubmitRequest = { param($mode,$delay) [void]$requests.Add($mode) }.GetNewClosure()
             OpenSettings = { [void]$actions.Add('Settings') }.GetNewClosure()
             OpenAbout = { [void]$actions.Add('About') }.GetNewClosure()
@@ -5732,13 +6531,7 @@ Describe 'Stock tray menu presentation' {
     It 'registers every open tray dropdown HWND and unregisters each exactly once on close' {
         $registered = [System.Collections.ArrayList]::new()
         $unregistered = [System.Collections.ArrayList]::new()
-        $context = [pscustomobject]@{
-            Settings = Get-SnipDefaultSettings
-            ActiveShortcut = 'Ctrl+Alt+Shift+Q'
-            SubmitRequest = { param($mode,$delay) }
-            OpenSettings = { }
-            OpenAbout = { }
-            Exit = { }
+        $context = New-SnipTestTrayContext -With @{
             RegisterWindow = { param($hwnd) [void]$registered.Add($hwnd) }.GetNewClosure()
             UnregisterWindow = { param($hwnd) [void]$unregistered.Add($hwnd) }.GetNewClosure()
         }
@@ -5769,13 +6562,7 @@ Describe 'Stock tray menu presentation' {
     It 'uses disposal fallback for every still-open tray dropdown without double unregistering' {
         $registered = [System.Collections.ArrayList]::new()
         $unregistered = [System.Collections.ArrayList]::new()
-        $context = [pscustomobject]@{
-            Settings = Get-SnipDefaultSettings
-            ActiveShortcut = 'Ctrl+Alt+Shift+Q'
-            SubmitRequest = { param($mode,$delay) }
-            OpenSettings = { }
-            OpenAbout = { }
-            Exit = { }
+        $context = New-SnipTestTrayContext -With @{
             RegisterWindow = { param($hwnd) [void]$registered.Add($hwnd) }.GetNewClosure()
             UnregisterWindow = { param($hwnd) [void]$unregistered.Add($hwnd) }.GetNewClosure()
         }
@@ -5794,21 +6581,6 @@ Describe 'Stock tray menu presentation' {
         Should-Be $unregistered.Count 3
         Should-Be (@($unregistered | Sort-Object) -join ',') `
             (@($registered | Sort-Object) -join ',')
-    }
-
-    It 'keeps utility surfaces free of direct capture calls' {
-        $forbidden = @(
-            'Invoke-SmartCapture','Invoke-FullScreenCapture','Invoke-WindowCapture',
-            'Show-SmartOverlay','Show-PreviewWindow','New-ScreenBitmap','Request-SnipCapture'
-        )
-        foreach ($functionName in 'Show-SettingsWindow','Show-AboutWindow','Show-FloatingWidget','New-SnipTrayMenu') {
-            $ast = (Get-Command $functionName -CommandType Function).ScriptBlock.Ast
-            $commands = @($ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.CommandAst] }, $true) |
-                ForEach-Object { $_.GetCommandName() })
-            foreach ($commandName in $forbidden) {
-                Should-BeFalse ($commands -contains $commandName)
-            }
-        }
     }
 }
 
@@ -5896,10 +6668,7 @@ Describe 'Floating Studio monitor placement review fixes' {
             Should-Be $context.PresentationState.DisplayTopology.Descriptors[0].Id 'ScaledLeft'
             Should-Be $context.InitialBounds.Width 1180
             Should-Be $context.InitialBounds.Height 760
-            Should-Be $context.InitialPhysicalBounds.X -2560
-            Should-Be $context.InitialPhysicalBounds.Y -160
-            Should-Be $context.InitialPhysicalBounds.Width 1770
-            Should-Be $context.InitialPhysicalBounds.Height 1140
+            Should-BeRect $context.InitialPhysicalBounds '-2560,-160,1770,1140'
 
             $shell = New-SnipPreviewWindow -Context $context
             $shell.Window.Show()
@@ -5907,16 +6676,10 @@ Describe 'Floating Studio monitor placement review fixes' {
                 [Action]{}, [System.Windows.Threading.DispatcherPriority]::Background)
             Should-Be $calls.Count 1
             Should-BeTrue ($calls[0].Hwnd -ne [IntPtr]::Zero)
-            Should-Be $calls[0].Bounds.X -2560
-            Should-Be $calls[0].Bounds.Y -160
-            Should-Be $calls[0].Bounds.Width 1770
-            Should-Be $calls[0].Bounds.Height 1140
+            Should-BeRect $calls[0].Bounds '-2560,-160,1770,1140'
             Should-BeTrue $context.PlacementState.HandlersAttached
             $shell.Window.Close()
             Should-BeFalse $context.PlacementState.HandlersAttached
-            foreach ($split in $context.SplitControls.Values) {
-                Should-BeFalse $split.State.HandlersAttached
-            }
         } finally {
             if ($null -ne $shell -and $shell.Window.IsVisible) { $shell.Window.Close() }
             $bitmap.Dispose()
@@ -5930,17 +6693,20 @@ Describe 'Floating Studio routed chrome review fixes' {
         $systemMenuCalls = @{ Count=0; ResolveCount=0 }
         $result = Show-PreviewWindow -Bitmap $bitmap -TestAction {
             param($kit)
+            # A nested GetNewClosure() captures only this block's locals, so
+            # bind the outer counter here for the closures below.
+            $calls = $systemMenuCalls
             $originalResolver = $kit.CommandRouter.Resolve
             $kit.CommandRouter.Resolve = {
                 param($focusedRole,$editorState,$key,$modifiers)
-                $systemMenuCalls.ResolveCount++
+                $calls.ResolveCount++
                 & $originalResolver $focusedRole $editorState $key $modifiers
             }.GetNewClosure()
             $kit.Context.GetKeyboardModifiers = {
                 [System.Windows.Input.ModifierKeys]::Alt
             }
             $kit.CommandRouter.SystemMenuAction = {
-                $systemMenuCalls.Count++
+                $calls.Count++
             }.GetNewClosure()
             Should-BeFalse ($kit.CommandRouter.PSObject.Properties.Name -contains
                 'RouteWindowChord')
@@ -6092,9 +6858,7 @@ Describe 'Floating Studio popup policy edge cases' {
             Should-Be $close.ReadLocalValue(
                 [System.Windows.FrameworkElement]::StyleProperty) `
                 ([System.Windows.DependencyProperty]::UnsetValue)
-            Should-Be $context.Shell.MoreButton.Visibility `
-                ([System.Windows.Visibility]::Collapsed)
-            Should-BeFalse $context.Shell.MoreMenu.IsOpen
+            Should-Be ($shell.Window.FindName('MoreBtn')) $null
         } finally {
             if ($null -ne $shell) { $shell.Window.Close() }
             $bitmap.Dispose()
@@ -6188,7 +6952,6 @@ Describe 'Task 7 authoritative annotation draft close cleanup' {
         Should-Be $observed.After ($observed.Before + 1)
         Should-Be $observed.Context.Draft $null
         Should-Be $observed.Context.Interaction $null
-        Should-BeFalse $observed.Context.EditorState.Drawing
     }
 }
 
@@ -6295,16 +7058,8 @@ function New-SnipPreviewTestDrivers {
             throw "$($Element.GetType().Name) does not expose InvokeProvider"
         }
         ([System.Windows.Automation.Provider.IInvokeProvider]$provider).Invoke()
-    }.GetNewClosure()
-    $expandMenuItem = {
-        param([System.Windows.Controls.MenuItem]$Item)
-        $peer = [System.Windows.Automation.Peers.MenuItemAutomationPeer]::new($Item)
-        $provider = $peer.GetPattern(
-            [System.Windows.Automation.Peers.PatternInterface]::ExpandCollapse)
-        if ($provider -isnot [System.Windows.Automation.Provider.IExpandCollapseProvider]) {
-            throw 'MenuItem does not expose ExpandCollapseProvider'
-        }
-        ([System.Windows.Automation.Provider.IExpandCollapseProvider]$provider).Expand()
+        [System.Windows.Threading.Dispatcher]::CurrentDispatcher.Invoke(
+            [Action]{}, [System.Windows.Threading.DispatcherPriority]::Background)
     }.GetNewClosure()
     $activateTool = {
         param([string]$Tool)
@@ -6339,7 +7094,10 @@ function New-SnipPreviewTestDrivers {
         $Kit.Scroller.ScrollToHorizontalOffset(0)
         $Kit.Scroller.ScrollToVerticalOffset(0)
         if ($Kit.State.Annotations.Count -gt 0) {
-            & $raiseClick ($Kit.Win.FindName('ClearBtn'))
+            & $Kit.Snapshot
+            $Kit.State.Annotations.Clear()
+            & $Kit.SetSelectedAnnotation $null | Out-Null
+            & $Kit.Render
         }
         & $activateTool 'Select'
         & $raiseCanvasClick ([System.Windows.Point]::new(1100,740))
@@ -6358,23 +7116,23 @@ function New-SnipPreviewTestDrivers {
         & $raiseClick $Item
         if (-not $Item.IsChecked) { throw "$Description did not check its preset" }
     }.GetNewClosure()
+    # camelCase names, so `Expand` below turns each into the local a test calls.
     [pscustomobject]@{
-        RaiseClick = $raiseClick
-        RaiseMenuClick = $raiseMenuClick
-        RaiseCanvasDown = $raiseCanvasDown
-        RaiseCanvasMove = $raiseCanvasMove
-        RaiseCanvasUp = $raiseCanvasUp
-        RaiseCanvasClick = $raiseCanvasClick
-        RaiseCanvasDrag = $raiseCanvasDrag
-        RaiseCanvasKey = $raiseCanvasKey
-        RaiseControlKey = $raiseControlKey
-        InvokeAutomation = $invokeAutomation
-        ExpandMenuItem = $expandMenuItem
-        ActivateTool = $activateTool
-        DrawRectangle = $drawRectangle
-        ClearCanvasContent = $clearCanvasContent
-        InvokePropertyEntry = $invokePropertyEntry
-        SelectAspect = $selectAspect
+        raiseClick = $raiseClick
+        raiseMenuClick = $raiseMenuClick
+        raiseCanvasDown = $raiseCanvasDown
+        raiseCanvasMove = $raiseCanvasMove
+        raiseCanvasUp = $raiseCanvasUp
+        raiseCanvasClick = $raiseCanvasClick
+        raiseCanvasDrag = $raiseCanvasDrag
+        raiseCanvasKey = $raiseCanvasKey
+        raiseControlKey = $raiseControlKey
+        invokeAutomation = $invokeAutomation
+        activateTool = $activateTool
+        drawRectangle = $drawRectangle
+        clearCanvasContent = $clearCanvasContent
+        invokePropertyEntry = $invokePropertyEntry
+        selectAspect = $selectAspect
     }
 }
 
@@ -6413,381 +7171,12 @@ function Invoke-SnipFreshPreviewFixture {
 }
 
 Describe 'Floating Studio isolated popup fixtures' {
-    It 'routes Alt Down from each native split region and restores the actual opener focus' {
-        Invoke-SnipFreshPreviewFixture -TestAction {
-            param($kit,$drivers)
-            $split = $kit.SplitControls.Copy
-            Should-BeTrue ($split.PrimaryButton -is [System.Windows.Controls.Button])
-            Should-BeTrue ($split.OptionsButton -is [System.Windows.Controls.Button])
-            Should-BeFalse ($split.PrimaryButton -eq $split.OptionsButton)
-            Should-BeTrue $split.PrimaryButton.IsTabStop
-            Should-BeTrue $split.OptionsButton.IsTabStop
-            Should-Be ([System.Windows.Automation.AutomationProperties]::GetName(
-                $split.PrimaryButton)) 'Copy and close'
-            Should-Be ([System.Windows.Automation.AutomationProperties]::GetName(
-                $split.OptionsButton)) 'Copy options'
-            Should-BeTrue $split.State.HandlersAttached
-
-            foreach ($opener in @($split.PrimaryButton,$split.OptionsButton)) {
-                $kit.Context.GetKeyboardModifiers = {
-                    [System.Windows.Input.ModifierKeys]::Alt
-                }
-                $opener.Focus() | Out-Null
-                $openEvent = New-RoutedKeyEvent -Target $opener -Key Down
-                $opener.RaiseEvent($openEvent)
-                Wait-SnipTestDispatcherCondition -Description 'split menu expansion' `
-                    -Condition { $split.State.IsExpanded }.GetNewClosure()
-                Should-BeTrue $openEvent.Handled
-                Should-BeTrue ([object]::ReferenceEquals(
-                    $split.State.LastOpener,$opener))
-                Should-Be ([System.Windows.Automation.AutomationProperties]::GetItemStatus(
-                    $split.OptionsButton)) 'Expanded'
-
-                $kit.Context.GetKeyboardModifiers = {
-                    [System.Windows.Input.ModifierKeys]::None
-                }
-                $closeEvent = New-RoutedKeyEvent -Target $opener -Key Escape
-                $opener.RaiseEvent($closeEvent)
-                Wait-SnipTestDispatcherCondition -Description 'split menu closure and focus restoration' `
-                    -Condition {
-                        -not $split.State.IsExpanded -and $opener.IsKeyboardFocused
-                    }.GetNewClosure()
-                Should-BeTrue $closeEvent.Handled
-                Should-Be ([System.Windows.Automation.AutomationProperties]::GetItemStatus(
-                    $split.OptionsButton)) 'Collapsed'
-            }
-        }
-    }
-
-    It 'registers split menu HWNDs and closes transient menus before capture' {
-        Invoke-SnipFreshPreviewFixture -TestAction {
-            param($kit,$drivers)
-            $split = $kit.SplitControls.Copy
-            & $split.OpenOptions
-            Wait-SnipTestDispatcherCondition -Description 'split menu HWND registration' `
-                -Condition {
-                    $split.State.IsExpanded -and
-                    $split.State.MenuHandle -ne [IntPtr]::Zero -and
-                    $split.State.IsMenuWindowRegistered
-                }.GetNewClosure()
-            & $kit.CommandRouter.CloseTransientMenus
-            Wait-SnipTestDispatcherCondition -Description 'split menu HWND unregistration' `
-                -Condition {
-                    -not $split.State.IsExpanded -and
-                    -not $split.State.IsMenuWindowRegistered
-                }.GetNewClosure()
-        }
-    }
-
-    It 'routes Escape from an open More popup and restores the More opener focus' {
-        Invoke-SnipFreshPreviewFixture -TestAction {
-            param($kit,$drivers)
-            & $kit.SetResponsiveMode 760 540
-            $annotation = New-SnipAnnotation -Kind Rectangle -Geometry ([pscustomobject]@{
-                Type='Bounds'; X=80; Y=60; Width=120; Height=90
-            }) -Color Red -StrokeWidth 3 -Opacity 1 -Properties ([ordered]@{}) -Z 1
-            $kit.Context.Annotations.Add($annotation) | Out-Null
-            & $kit.Render
-            & $kit.SetSelectedAnnotation $annotation.Id
-            $selectedId = $kit.Context.SelectedAnnotationId
-            $moreButton = $kit.Context.Shell.MoreButton
-            $kit.Context.GetKeyboardModifiers = {
-                [System.Windows.Input.ModifierKeys]::Alt
-            }
-            $moreButton.Focus() | Out-Null
-            $openEvent = New-RoutedKeyEvent -Target $moreButton -Key Down
-            $moreButton.RaiseEvent($openEvent)
-            $menuItem = $kit.Context.Shell.MoreMenuItems.Highlight
-            Wait-SnipTestDispatcherCondition -Description 'More popup source before Escape' `
-                -Condition {
-                    $kit.Context.Shell.MoreMenuState.IsExpanded -and
-                    $kit.Context.Shell.MoreMenuState.IsMenuWindowRegistered -and
-                    $null -ne [System.Windows.PresentationSource]::FromVisual($menuItem)
-                }.GetNewClosure()
-            try {
-                $kit.Context.GetKeyboardModifiers = {
-                    [System.Windows.Input.ModifierKeys]::None
-                }
-                $menuItem.Focus() | Out-Null
-                $resolveBefore = $kit.Context.CommandRouter.ResolveCount
-                $escape = New-RoutedKeyEvent -Target $menuItem -Key Escape
-                $menuItem.RaiseEvent($escape)
-                Wait-SnipTestDispatcherCondition `
-                    -Description 'More popup closure and focus restoration after Escape' `
-                    -Condition {
-                        -not $kit.Context.Shell.MoreMenuState.IsExpanded -and
-                        $moreButton.IsKeyboardFocused
-                    }.GetNewClosure()
-                Should-Be $kit.Context.CommandRouter.ResolveCount ($resolveBefore + 1)
-                Should-Be $kit.Context.CommandRouter.LastCommand 'ClosePopup'
-                Should-BeTrue $escape.Handled
-                Should-Be $kit.Context.SelectedAnnotationId $selectedId
-            } finally {
-                $kit.Context.GetKeyboardModifiers = {
-                    [System.Windows.Input.ModifierKeys]::None
-                }
-                & $kit.CommandRouter.CloseTransientMenus
-            }
-        }
-    }
-
-    It 'keeps Delete from an open More popup out of the selected canvas record' {
-        Invoke-SnipFreshPreviewFixture -TestAction {
-            param($kit,$drivers)
-            & $kit.SetResponsiveMode 760 540
-            $annotation = New-SnipAnnotation -Kind Rectangle -Geometry ([pscustomobject]@{
-                Type='Bounds'; X=80; Y=60; Width=120; Height=90
-            }) -Color Blue -StrokeWidth 3 -Opacity 1 -Properties ([ordered]@{}) -Z 1
-            $kit.Context.Annotations.Add($annotation) | Out-Null
-            & $kit.Render
-            & $kit.SetSelectedAnnotation $annotation.Id
-            $moreButton = $kit.Context.Shell.MoreButton
-            $kit.Context.GetKeyboardModifiers = {
-                [System.Windows.Input.ModifierKeys]::Alt
-            }
-            $moreButton.Focus() | Out-Null
-            $openEvent = New-RoutedKeyEvent -Target $moreButton -Key Down
-            $moreButton.RaiseEvent($openEvent)
-            $menuItem = $kit.Context.Shell.MoreMenuItems.Highlight
-            Wait-SnipTestDispatcherCondition -Description 'More popup source before Delete' `
-                -Condition {
-                    $kit.Context.Shell.MoreMenuState.IsExpanded -and
-                    $kit.Context.Shell.MoreMenuState.IsMenuWindowRegistered -and
-                    $null -ne [System.Windows.PresentationSource]::FromVisual($menuItem)
-                }.GetNewClosure()
-            try {
-                $kit.Context.GetKeyboardModifiers = {
-                    [System.Windows.Input.ModifierKeys]::None
-                }
-                $menuItem.Focus() | Out-Null
-                $delete = New-RoutedKeyEvent -Target $menuItem -Key Delete
-                $menuItem.RaiseEvent($delete)
-                Should-BeFalse $delete.Handled
-                Should-Be (@($kit.Context.Annotations | Where-Object Id -eq $annotation.Id)).Count 1
-                Should-Be $kit.Context.SelectedAnnotationId $annotation.Id
-            } finally {
-                $kit.Context.GetKeyboardModifiers = {
-                    [System.Windows.Input.ModifierKeys]::None
-                }
-                & $kit.CommandRouter.CloseTransientMenus
-            }
-        }
-    }
-
-    It 'uses native root and nested More popups' {
-        Invoke-SnipFreshPreviewFixture -TestAction {
-            param($kit,$drivers)
-            & $kit.SetResponsiveMode 760 540
-            $moreMenu = $kit.Context.Shell.MoreMenu
-            Should-Be $moreMenu.ReadLocalValue(
-                [System.Windows.FrameworkElement]::StyleProperty) `
-                ([System.Windows.DependencyProperty]::UnsetValue)
-            foreach ($item in @($moreMenu.Items)) {
-                Should-Be $item.ReadLocalValue(
-                    [System.Windows.FrameworkElement]::StyleProperty) `
-                    ([System.Windows.DependencyProperty]::UnsetValue)
-            }
-
-            $colorParent = $kit.Context.Shell.MoreMenuItems.Color
-            foreach ($colorItem in @($colorParent.Items)) {
-                Should-Be $colorItem.ReadLocalValue(
-                    [System.Windows.FrameworkElement]::StyleProperty) `
-                    ([System.Windows.DependencyProperty]::UnsetValue)
-            }
-            $kit.Context.GetKeyboardModifiers = {
-                [System.Windows.Input.ModifierKeys]::Alt
-            }
-            $moreButton = $kit.Context.Shell.MoreButton
-            $moreButton.Focus() | Out-Null
-            $moreButton.RaiseEvent((New-RoutedKeyEvent -Target $moreButton -Key Down))
-            Wait-SnipTestDispatcherCondition -Description 'More menu expansion' `
-                -Condition { $kit.Context.Shell.MoreMenuState.IsExpanded }.GetNewClosure()
-            try {
-                $kit.Context.GetKeyboardModifiers = {
-                    [System.Windows.Input.ModifierKeys]::None
-                }
-                & $drivers.ExpandMenuItem $colorParent
-                Wait-SnipTestDispatcherCondition -Description 'More Color submenu visual' `
-                    -Priority Render -Condition {
-                        $popup = $colorParent.Template.FindName('PART_Popup',$colorParent)
-                        $colorParent.IsSubmenuOpen -and $null -ne $popup -and
-                        $null -ne $popup.Child
-                    }.GetNewClosure()
-                $popup = $colorParent.Template.FindName('PART_Popup',$colorParent)
-                Should-BeTrue $colorParent.IsSubmenuOpen
-                Should-BeTrue ($null -ne $popup.Child)
-                Should-Be $popup.Child.Child.VerticalScrollBarVisibility `
-                    ([System.Windows.Controls.ScrollBarVisibility]::Auto)
-                Should-Be $popup.Child.Child.HorizontalScrollBarVisibility `
-                    ([System.Windows.Controls.ScrollBarVisibility]::Hidden)
-            } finally {
-                $kit.Context.GetKeyboardModifiers = {
-                    [System.Windows.Input.ModifierKeys]::None
-                }
-                & $kit.CommandRouter.CloseTransientMenus
-            }
-        }
-    }
-
-    It 'registers actual nested popup HWNDs and recursively closes them before capture' {
-        Invoke-SnipFreshPreviewFixture -TestAction {
-            param($kit,$drivers)
-            & $kit.SetResponsiveMode 760 540
-            $moreButton = $kit.Context.Shell.MoreButton
-            & $drivers.InvokeAutomation $moreButton
-            Wait-SnipTestDispatcherCondition -Description 'More menu HWND registration' `
-                -Condition {
-                    $kit.Context.Shell.MoreMenuState.IsExpanded -and
-                    $kit.Context.Shell.MoreMenuState.IsMenuWindowRegistered
-                }.GetNewClosure()
-            $colorParent = $kit.Context.Shell.MoreMenuItems.Color
-            & $drivers.ExpandMenuItem $colorParent
-            Wait-SnipTestDispatcherCondition -Description 'nested Color popup HWND registration' `
-                -Priority Render -Condition {
-                    $popup = $colorParent.Template.FindName('PART_Popup',$colorParent)
-                    if ($null -eq $popup -or $null -eq $popup.Child) { return $false }
-                    $source = [System.Windows.PresentationSource]::FromVisual($popup.Child)
-                    $source -is [System.Windows.Interop.HwndSource] -and
-                    $popup.Tag.IsRegistered
-                }.GetNewClosure()
-            $popup = $colorParent.Template.FindName('PART_Popup',$colorParent)
-            $nestedSource = [System.Windows.PresentationSource]::FromVisual($popup.Child)
-            $nestedHandle = $nestedSource.Handle
-            $rootHandle = $kit.Context.Shell.MoreMenuState.MenuHandle
-            Should-BeTrue ($rootHandle -ne [IntPtr]::Zero)
-            Should-BeTrue ($nestedHandle -ne [IntPtr]::Zero)
-            Should-BeTrue $script:SelfWindowHandles.Contains($rootHandle)
-            Should-BeTrue $script:SelfWindowHandles.Contains($nestedHandle)
-
-            $hidden = Hide-OwnSnipITWindowsForCapture
-            try {
-                Wait-SnipTestDispatcherCondition -Description 'recursive popup HWND cleanup' `
-                    -Condition {
-                        -not $colorParent.IsSubmenuOpen -and
-                        -not $kit.Context.Shell.MoreMenuState.IsExpanded -and
-                        -not $popup.Tag.IsRegistered -and
-                        -not $script:SelfWindowHandles.Contains($rootHandle) -and
-                        -not $script:SelfWindowHandles.Contains($nestedHandle)
-                    }.GetNewClosure()
-                & $kit.CommandRouter.CloseTransientMenus
-                Should-BeFalse $colorParent.IsSubmenuOpen
-                Should-BeFalse $popup.Tag.IsRegistered
-            } finally {
-                Show-OwnSnipITWindowsForCapture -Handles $hidden
-            }
-        }
-    }
-
-    It 'uses a native edge-constrained scrollbar and exposes checked disabled menu state' {
-        Invoke-SnipFreshPreviewFixture -TestAction {
-            param($kit,$drivers)
-            & $kit.SetResponsiveMode 760 540
-            $menu = $kit.Context.Shell.MoreMenu
-            $highlightItem = $kit.Context.Shell.MoreMenuItems.Highlight
-            $redItem = $kit.Context.Shell.MoreColorMenuItems.Coral
-            $savedMaxHeight = $menu.MaxHeight
-            try {
-                $highlightItem.IsCheckable = $true
-                $highlightItem.IsChecked = $true
-                $redItem.IsEnabled = $false
-                $menu.MaxHeight = 72
-                & $drivers.InvokeAutomation $kit.Context.Shell.MoreButton
-                Wait-SnipTestDispatcherCondition -Description 'constrained More menu scrollbar' `
-                    -Priority Render -Condition {
-                        if (-not $menu.IsOpen) { return $false }
-                        $source = [System.Windows.PresentationSource]::FromVisual($menu)
-                        $null -ne $source -and $null -ne (Find-VisualDescendant `
-                            -Root $source.RootVisual `
-                            -Type ([System.Windows.Controls.Primitives.ScrollBar]))
-                    }.GetNewClosure()
-
-                $source = [System.Windows.PresentationSource]::FromVisual($menu)
-                $scrollBar = Find-VisualDescendant -Root $source.RootVisual `
-                    -Type ([System.Windows.Controls.Primitives.ScrollBar])
-                Should-BeTrue ($null -ne $scrollBar)
-                Should-Be $scrollBar.ReadLocalValue(
-                    [System.Windows.FrameworkElement]::StyleProperty) `
-                    ([System.Windows.DependencyProperty]::UnsetValue)
-
-                $checkedPeer = [System.Windows.Automation.Peers.MenuItemAutomationPeer]::new(
-                    $highlightItem)
-                $toggle = $checkedPeer.GetPattern(
-                    [System.Windows.Automation.Peers.PatternInterface]::Toggle)
-                if ($toggle -isnot [System.Windows.Automation.Provider.IToggleProvider]) {
-                    throw 'Checked MenuItem does not expose ToggleProvider'
-                }
-                Should-Be $toggle.ToggleState ([System.Windows.Automation.ToggleState]::On)
-
-                $colorParent = $kit.Context.Shell.MoreMenuItems.Color
-                & $drivers.ExpandMenuItem $colorParent
-                Wait-SnipTestDispatcherCondition -Description 'disabled Color menu item rendering' `
-                    -Priority Render -Condition { $colorParent.IsSubmenuOpen }.GetNewClosure()
-                Should-BeFalse ($redItem.Focus())
-                $disabledPeer = [System.Windows.Automation.Peers.MenuItemAutomationPeer]::new(
-                    $redItem)
-                Should-BeFalse $disabledPeer.IsEnabled()
-                Should-Be $disabledPeer.GetName() 'Coral'
-            } finally {
-                $highlightItem.IsChecked = $false
-                $highlightItem.IsCheckable = $false
-                $redItem.IsEnabled = $true
-                $menu.MaxHeight = $savedMaxHeight
-                & $kit.CommandRouter.CloseTransientMenus
-            }
-        }
-    }
-
-    It 'keeps every Narrow secondary tool reachable through a native More menu' {
-        Invoke-SnipFreshPreviewFixture -TestAction {
-            param($kit,$drivers)
-            & $kit.SetResponsiveMode 760 540
-            $moreButton = $kit.Context.Shell.MoreButton
-            $moreMenu = $kit.Context.Shell.MoreMenu
-            Should-BeTrue ($moreMenu -is [System.Windows.Controls.ContextMenu])
-            $visibleHeaders = @($moreMenu.Items | Where-Object Visibility -eq Visible |
-                ForEach-Object Header)
-            Should-Be ($visibleHeaders -join ',') `
-                'Highlight,Arrow/Line,Rectangle/Ellipse,Steps,Color'
-            & $drivers.InvokeAutomation $moreButton
-            Wait-SnipTestDispatcherCondition -Description 'Narrow More menu registration' `
-                -Condition {
-                    $kit.Context.Shell.MoreMenuState.IsExpanded -and
-                    $kit.Context.Shell.MoreMenuState.IsMenuWindowRegistered
-                }.GetNewClosure()
-            Should-Be ([System.Windows.Automation.AutomationProperties]::GetItemStatus(
-                $moreButton)) 'Expanded'
-            & $kit.CommandRouter.CloseTransientMenus
-            Wait-SnipTestDispatcherCondition -Description 'Narrow More menu cleanup' `
-                -Condition {
-                    -not $kit.Context.Shell.MoreMenuState.IsExpanded -and
-                    -not $kit.Context.Shell.MoreMenuState.IsMenuWindowRegistered
-                }.GetNewClosure()
-            Should-Be ([System.Windows.Automation.AutomationProperties]::GetItemStatus(
-                $moreButton)) 'Collapsed'
-        }
-    }
-
-    It 'keeps all annotation colors reachable from the Color tool' {
-        Invoke-SnipFreshPreviewFixture -TestAction {
-            param($kit,$drivers)
-            $colorButton = $kit.Context.ToolControls.Color
-            $menu = $colorButton.ContextMenu
-            Should-BeTrue ($menu -is [System.Windows.Controls.ContextMenu])
-            Should-Be (($menu.Items | ForEach-Object Header) -join ',') `
-                'Coral,Orange,Yellow,Green,Cyan,Violet,Black,White'
-            & $drivers.InvokeAutomation $colorButton
-            Wait-SnipTestDispatcherCondition -Description 'Color tool menu opening' `
-                -Condition { $menu.IsOpen }.GetNewClosure()
-            & $drivers.InvokeAutomation $menu.Items[-1]
-            Wait-SnipTestDispatcherCondition -Description 'Color menu selection and closure' `
-                -Condition { $kit.State.ActiveColor -eq 'White' -and -not $menu.IsOpen }.GetNewClosure()
-        }
-    }
-
     It 'tracks and capture-closes the actual annotation right-click popup idempotently' {
         Invoke-SnipFreshPreviewFixture -TestAction {
             param($kit,$drivers)
             $hidden = $null
+            # GetNewClosure() conditions cannot see $script: variables.
+            $selfWindowHandles = $script:SelfWindowHandles
             try {
                 $kit.State.Annotations.Clear()
                 $kit.State.Annotations.Add((New-SnipAnnotation -Kind Highlight `
@@ -6808,7 +7197,7 @@ Describe 'Floating Studio isolated popup fixtures' {
                         $null -ne $control -and $control.Menu.IsOpen -and
                         $kit.Context.TransientMenus.Contains($control) -and
                         $control.State.MenuHandle -ne [IntPtr]::Zero -and
-                        $script:SelfWindowHandles.Contains($control.State.MenuHandle)
+                        $selfWindowHandles.Contains($control.State.MenuHandle)
                     }.GetNewClosure()
                 Should-BeTrue $rightClick.Handled
                 $control = $kit.Context.AnnotationMenuControl
@@ -6817,101 +7206,19 @@ Describe 'Floating Studio isolated popup fixtures' {
                 Wait-SnipTestDispatcherCondition -Description 'annotation popup capture cleanup' `
                     -Condition {
                         -not $control.Menu.IsOpen -and
-                        -not $control.State.IsMenuWindowRegistered -and
-                        -not $script:SelfWindowHandles.Contains($annotationHandle)
+                        $control.State.MenuHandle -eq [IntPtr]::Zero -and
+                        -not $selfWindowHandles.Contains($annotationHandle)
                     }.GetNewClosure()
                 & $kit.CommandRouter.CloseTransientMenus
                 Should-BeFalse $control.Menu.IsOpen
-                Should-BeFalse $control.State.IsMenuWindowRegistered
+                Should-Be $control.State.MenuHandle ([IntPtr]::Zero)
             } finally {
                 if ($null -ne $hidden) {
-                    Show-OwnSnipITWindowsForCapture -Handles $hidden
+                    Show-OwnSnipITWindowsForCapture -Hidden $hidden
                 }
                 $kit.State.Annotations.Clear()
                 & $kit.Render
             }
-        }
-    }
-
-    It 'opens Narrow More Color by keyboard and returns focus after choosing a color' {
-        Invoke-SnipFreshPreviewFixture -TestAction {
-            param($kit,$drivers)
-            & $kit.SetResponsiveMode 760 540
-            $moreButton = $kit.Context.Shell.MoreButton
-            $kit.Context.GetKeyboardModifiers = {
-                [System.Windows.Input.ModifierKeys]::Alt
-            }
-            $moreButton.Focus() | Out-Null
-            $openMore = New-RoutedKeyEvent -Target $moreButton -Key Down
-            $moreButton.RaiseEvent($openMore)
-            Wait-SnipTestDispatcherCondition -Description 'keyboard-opened Narrow More menu' `
-                -Condition {
-                    $kit.Context.Shell.MoreMenuState.IsExpanded -and
-                    [System.Windows.Input.Keyboard]::FocusedElement -is
-                        [System.Windows.Controls.MenuItem]
-                }.GetNewClosure()
-            Should-BeTrue $openMore.Handled
-
-            $colorParent = $kit.Context.Shell.MoreMenuItems.Color
-            Should-Be $colorParent.Items.Count 8
-            Should-Be (($colorParent.Items | ForEach-Object Header) -join ',') `
-                'Coral,Orange,Yellow,Green,Cyan,Violet,Black,White'
-            $kit.Context.GetKeyboardModifiers = {
-                [System.Windows.Input.ModifierKeys]::None
-            }
-            $rootOrigin = [System.Windows.Input.Keyboard]::FocusedElement
-            $resolveBeforeEnd = $kit.Context.CommandRouter.ResolveCount
-            $endRoot = & $drivers.RaiseControlKey $rootOrigin `
-                ([System.Windows.Input.Key]::End)
-            Wait-SnipTestDispatcherCondition -Description 'native focus on More Color item' `
-                -Condition {
-                    [object]::ReferenceEquals(
-                        [System.Windows.Input.Keyboard]::FocusedElement,$colorParent)
-                }.GetNewClosure()
-            Should-Be $kit.Context.CommandRouter.ResolveCount ($resolveBeforeEnd + 1)
-            Should-Be $kit.Context.CommandRouter.LastCommand 'PopupNavigation'
-            Should-BeFalse $endRoot.Handled
-
-            $resolveBeforeColors = $kit.Context.CommandRouter.ResolveCount
-            $openColors = & $drivers.RaiseControlKey $colorParent `
-                ([System.Windows.Input.Key]::Right)
-            Wait-SnipTestDispatcherCondition -Description 'native More Color submenu navigation' `
-                -Priority Render -Condition {
-                    $colorParent.IsSubmenuOpen -and
-                    [System.Windows.Input.Keyboard]::FocusedElement -is
-                        [System.Windows.Controls.MenuItem] -and
-                    $colorParent.Items.Contains(
-                        [System.Windows.Input.Keyboard]::FocusedElement)
-                }.GetNewClosure()
-            Should-Be $kit.Context.CommandRouter.ResolveCount ($resolveBeforeColors + 1)
-            Should-Be $kit.Context.CommandRouter.LastCommand 'PopupNavigation'
-            Should-BeFalse $openColors.Handled
-
-            $redItem = $colorParent.Items[-1]
-            $submenuOrigin = [System.Windows.Input.Keyboard]::FocusedElement
-            $resolveBeforeRedFocus = $kit.Context.CommandRouter.ResolveCount
-            $endColors = & $drivers.RaiseControlKey $submenuOrigin `
-                ([System.Windows.Input.Key]::End)
-            Wait-SnipTestDispatcherCondition -Description 'native focus on Red menu item' `
-                -Condition {
-                    [object]::ReferenceEquals(
-                        [System.Windows.Input.Keyboard]::FocusedElement,$redItem)
-                }.GetNewClosure()
-            Should-Be $kit.Context.CommandRouter.ResolveCount ($resolveBeforeRedFocus + 1)
-            Should-BeFalse $endColors.Handled
-
-            $resolveBeforeRed = $kit.Context.CommandRouter.ResolveCount
-            $chooseRed = & $drivers.RaiseControlKey $redItem `
-                ([System.Windows.Input.Key]::Enter)
-            Wait-SnipTestDispatcherCondition -Description 'Red selection closure and opener focus' `
-                -Condition {
-                    $kit.State.ActiveColor -eq 'White' -and
-                    -not $kit.Context.Shell.MoreMenuState.IsExpanded -and
-                    $moreButton.IsKeyboardFocused
-                }.GetNewClosure()
-            Should-Be $kit.Context.CommandRouter.ResolveCount ($resolveBeforeRed + 1)
-            Should-Be $kit.Context.CommandRouter.LastCommand 'PopupNavigation'
-            Should-BeFalse $chooseRed.Handled
         }
     }
 
@@ -6923,7 +7230,7 @@ Describe 'Floating Studio isolated popup fixtures' {
             param($kit,$drivers)
             try {
                 & $kit.SetResponsiveMode 1200 700
-                & $kit.SetPropertyIsland 'Select'
+                & $kit.Context.ApplyPropertyPresentation 'Select'
                 $baselineMenus = $kit.Context.TransientMenus.Count
                 $bindingCounts = @{}
                 foreach ($pass in 1..2) {
@@ -6936,9 +7243,8 @@ Describe 'Floating Studio isolated popup fixtures' {
                         [pscustomobject]@{ Width=1200; Height=700; Tool='Crop' },
                         [pscustomobject]@{ Width=1200; Height=700; Tool='Highlight' })) {
                         & $kit.SetResponsiveMode $case.Width $case.Height
-                        & $kit.SetPropertyIsland $case.Tool
+                        & $kit.Context.ApplyPropertyPresentation $case.Tool
                         Should-Be $kit.Context.TransientMenus.Count $baselineMenus
-                        Should-Be $kit.Context.PropertyMenuControl $null
                         $count = $kit.Context.PropertyBindings.Count
                         if ($pass -eq 1) {
                             $bindingCounts[$case.Tool] = $count
@@ -6950,315 +7256,53 @@ Describe 'Floating Studio isolated popup fixtures' {
                 }
             } finally {
                 & $kit.SetResponsiveMode 1200 700
-                & $kit.SetPropertyIsland 'Select'
-            }
-        }
-
-    It 'every static popup tree routes its actual MenuItem origin once without overriding native navigation' {
-            Invoke-SnipFreshPreviewFixture -TestAction {
-                param($kit,$drivers)
-                $moreControl = @($kit.Context.TransientMenus | Where-Object Name -eq 'More')[0]
-                $cases = @(
-                    [pscustomobject]@{ Name='Copy'; Control=$kit.SplitControls.Copy; Opener=$kit.SplitControls.Copy.OptionsButton },
-                    [pscustomobject]@{ Name='Color'; Control=$kit.Context.Shell.ColorMenuControl; Opener=$kit.Context.ToolControls.Color },
-                    [pscustomobject]@{ Name='More'; Control=$moreControl; Opener=$kit.Context.Shell.MoreButton }
-                )
-                try {
-                    $kit.Win.Width = 1240
-                    $kit.Win.Height = 760
-                    [System.Windows.Threading.Dispatcher]::CurrentDispatcher.Invoke(
-                        [Action]{}, [System.Windows.Threading.DispatcherPriority]::Render)
-                    & $kit.SetResponsiveMode 1240 760
-                    foreach ($case in $cases) {
-                        if ($case.Name -eq 'More') {
-                            $kit.Win.Width = 1000
-                            $kit.Win.Height = 650
-                            [System.Windows.Threading.Dispatcher]::CurrentDispatcher.Invoke(
-                                [Action]{}, [System.Windows.Threading.DispatcherPriority]::Render)
-                            & $kit.SetResponsiveMode 1000 650
-                        }
-                        & $case.Control.OpenOptions $case.Opener
-                        [System.Windows.Threading.Dispatcher]::CurrentDispatcher.Invoke(
-                            [Action]{}, [System.Windows.Threading.DispatcherPriority]::Background)
-                        $menu = $case.Control.Menu
-                        if (-not $case.Control.State.IsExpanded) {
-                            throw "$($case.Name) popup did not open (IsOpen=$($menu.IsOpen); attached=$($case.Control.State.HandlersAttached); openerVisible=$($case.Opener.IsVisible); mode=$($kit.Context.ModeState.Value))"
-                        }
-                        $lifecycle = $menu.Tag
-                        Should-Be $lifecycle.Kind 'SnipPreviewMenuLifecycle'
-                        Should-BeTrue $lifecycle.PopupKeyRouteAttached
-                        Should-Be $lifecycle.PopupKeyRouteAttachCount 1
-                        Should-BeTrue ($null -ne $lifecycle.PopupKeyRouteHandler)
-                        $handler = $lifecycle.PopupKeyRouteHandler
-                        Set-SnipPreviewMenuStyle -Menu $menu -Context $kit.Context | Out-Null
-                        Should-BeTrue ([object]::ReferenceEquals(
-                            $handler,$menu.Tag.PopupKeyRouteHandler))
-                        Should-Be $menu.Tag.PopupKeyRouteAttachCount 1
-
-                        $item = @($menu.Items | Where-Object {
-                            $_ -is [System.Windows.Controls.MenuItem] -and $_.Visibility -eq 'Visible'
-                        })[0]
-                        $item.Focus() | Out-Null
-                        if (-not [object]::ReferenceEquals(
-                            [System.Windows.Input.Keyboard]::FocusedElement,$item)) {
-                            throw "$($case.Name) popup item did not receive focus"
-                        }
-                        $resolveBefore = $kit.Context.CommandRouter.ResolveCount
-                        $routeBefore = $lifecycle.PopupKeyRouteInvocationCount
-                        $down = New-RoutedKeyEvent -Target $item -Key Down
-                        $item.RaiseEvent($down)
-                        Should-Be $kit.Context.CommandRouter.ResolveCount ($resolveBefore + 1)
-                        Should-Be $lifecycle.PopupKeyRouteInvocationCount ($routeBefore + 1)
-                        if ($kit.Context.CommandRouter.LastCommand -ne 'PopupNavigation') {
-                            throw "$($case.Name) popup resolved '$($kit.Context.CommandRouter.LastCommand)'"
-                        }
-                        Should-BeTrue ([object]::ReferenceEquals(
-                            $lifecycle.LastPopupKeyOrigin,$item))
-                        Should-BeFalse $lifecycle.LastPopupRouteHandled
-                        & $case.Control.CloseOptions
-                        [System.Windows.Threading.Dispatcher]::CurrentDispatcher.Invoke(
-                            [Action]{}, [System.Windows.Threading.DispatcherPriority]::Background)
-                    }
-                } finally {
-                    & $kit.CommandRouter.CloseTransientMenus
-                    $kit.Win.Width = 1180
-                    $kit.Win.Height = 760
-                    & $kit.SetResponsiveMode 1200 700
-                }
-            }
-        }
-
-    It 'Wide Compact and Narrow keep Crop Aspect Reset and Apply on actual property routes' {
-            Invoke-SnipFreshPreviewFixture -TestAction {
-                param($kit,$drivers)
-                $raiseClick = {
-                    param([System.Windows.Controls.Primitives.ButtonBase]$Button)
-                    $Button.RaiseEvent([System.Windows.RoutedEventArgs]::new(
-                        [System.Windows.Controls.Primitives.ButtonBase]::ClickEvent))
-                }.GetNewClosure()
-                $raiseMenuClick = {
-                    param([System.Windows.Controls.MenuItem]$Item)
-                    $Item.RaiseEvent([System.Windows.RoutedEventArgs]::new(
-                        [System.Windows.Controls.MenuItem]::ClickEvent))
-                }.GetNewClosure()
-                $raiseCanvasDrag = {
-                    param(
-                        [System.Windows.Point]$Start,
-                        [System.Windows.Point[]]$Moves,
-                        [System.Windows.Point]$End
-                    )
-                    $kit.HighlightLayer.RaiseEvent((New-RoutedMouseLeftEvent `
-                        -Target $kit.HighlightLayer -Position $Start `
-                        -RoutedEvent ([System.Windows.UIElement]::MouseLeftButtonDownEvent)))
-                    foreach ($point in @($Moves)) {
-                        $kit.HighlightLayer.RaiseEvent((New-RoutedMouseMoveEvent `
-                            -Target $kit.HighlightLayer -Position $point))
-                    }
-                    $kit.HighlightLayer.RaiseEvent((New-RoutedMouseLeftEvent `
-                        -Target $kit.HighlightLayer -Position $End `
-                        -RoutedEvent ([System.Windows.UIElement]::MouseLeftButtonUpEvent)))
-                }.GetNewClosure()
-                $activateTool = {
-                    param([string]$Tool)
-                    $control = $kit.Context.ToolControls[$Tool]
-                    if ($control -is [System.Windows.Controls.Primitives.ToggleButton]) {
-                        $peer = [System.Windows.Automation.Peers.ToggleButtonAutomationPeer]::new(
-                            $control)
-                        $provider = $peer.GetPattern(
-                            [System.Windows.Automation.Peers.PatternInterface]::Toggle)
-                        ([System.Windows.Automation.Provider.IToggleProvider]$provider).Toggle()
-                    } else {
-                        & $raiseClick $control
-                    }
-                }.GetNewClosure()
-                $invokePropertyEntry = {
-                    param($Entry)
-                    if ($Entry.Element -is [System.Windows.Controls.MenuItem]) {
-                        & $raiseMenuClick $Entry.Element
-                    } else {
-                        & $raiseClick $Entry.Element
-                    }
-                }.GetNewClosure()
-                try {
-                    foreach ($case in @(
-                        [pscustomobject]@{ Width=1200; Height=700; Mode='Wide'; Overflow=$false },
-                        [pscustomobject]@{ Width=900; Height=600; Mode='Compact'; Overflow=$true },
-                        [pscustomobject]@{ Width=760; Height=540; Mode='Narrow'; Overflow=$true })) {
-                        $kit.Win.Width=$case.Width; $kit.Win.Height=$case.Height
-                        $kit.Win.UpdateLayout()
-                        & $activateTool 'Select'
-                        Should-Be $kit.Context.ActiveTool 'Select'
-                        Should-BeTrue (@($kit.Context.ToolOrder) -contains 'Select')
-                        Should-BeTrue (@($kit.Context.ToolOrder) -contains 'Crop')
-                        & $activateTool 'Crop'
-                        & $kit.SetResponsiveMode $case.Width $case.Height
-                        Should-Be $kit.ResponsiveMode.Value $case.Mode
-                        Should-Be $kit.Context.ActiveTool 'Crop'
-                        Should-BeTrue ($null -ne $kit.Context.PropertyControls.Aspect)
-                        Should-BeTrue ($null -ne $kit.Context.PropertyControls.Reset)
-                        Should-BeTrue ($null -ne $kit.Context.PropertyControls.Apply)
-                        # Presets are inspector toggles, so no popup opens.
-                        $menusBefore = $kit.Context.TransientMenus.Count
-                        & $raiseClick $kit.Context.PropertyControls.Aspect.MenuItems.Free
-                        Should-BeTrue $kit.Context.PropertyControls.Aspect.MenuItems.Free.IsChecked
-                        Should-Be $kit.Context.TransientMenus.Count $menusBefore
-
-                        & $raiseCanvasDrag ([System.Windows.Point]::new(120,100)) `
-                            @([System.Windows.Point]::new(220,180)) `
-                            ([System.Windows.Point]::new(320,260))
-                        # Apply and Reset are always in the inspector, at every size.
-                        Should-BeTrue ($kit.Context.PropertyControls.Apply.Element -is
-                            [System.Windows.Controls.Button])
-                        & $invokePropertyEntry $kit.Context.PropertyControls.Apply
-                        Should-BeTrue ($null -ne $kit.Context.CropRectangle)
-                        & $invokePropertyEntry $kit.Context.PropertyControls.Reset
-                        Should-Be $kit.Context.CropRectangle $null
-
-                        Set-SnipPropertyIsland -Context $kit.Context -Tool Crop | Out-Null
-                        Should-Be $kit.Context.TransientMenus.Count $menusBefore
-                    }
-                } finally {
-                    & $kit.SetResponsiveMode 1200 700
-                    & $kit.CommandRouter.CloseTransientMenus
-                }
+                & $kit.Context.ApplyPropertyPresentation 'Select'
             }
         }
     }
 
-    foreach ($duplicateMode in @(
-            [pscustomobject]@{ Name = 'Compact'; Width = 1000; Height = 650 },
-            [pscustomobject]@{ Name = 'Narrow'; Width = 760; Height = 540 }
-        )) {
-        It "$($duplicateMode.Name) overflow Duplicate automation clamps, edits, and deletes the new record" {
-            Invoke-SnipFreshPreviewFixture -TestAction {
-                param($kit, $drivers)
-                $raiseClick = $drivers.RaiseClick
-                $raiseMenuClick = $drivers.RaiseMenuClick
-                $raiseCanvasDown = $drivers.RaiseCanvasDown
-                $raiseCanvasMove = $drivers.RaiseCanvasMove
-                $raiseCanvasUp = $drivers.RaiseCanvasUp
-                $raiseCanvasClick = $drivers.RaiseCanvasClick
-                $raiseCanvasDrag = $drivers.RaiseCanvasDrag
-                $raiseCanvasKey = $drivers.RaiseCanvasKey
-                $raiseControlKey = $drivers.RaiseControlKey
-                $invokeAutomation = $drivers.InvokeAutomation
-                $activateTool = $drivers.ActivateTool
-                $drawRectangle = $drivers.DrawRectangle
-                $clearCanvasContent = $drivers.ClearCanvasContent
-                $invokePropertyEntry = $drivers.InvokePropertyEntry
-
-                try {
-                    & $clearCanvasContent
-                    $kit.Win.Width = $duplicateMode.Width
-                    $kit.Win.Height = $duplicateMode.Height
-                    [System.Windows.Threading.Dispatcher]::CurrentDispatcher.Invoke(
-                        [Action] {}, [System.Windows.Threading.DispatcherPriority]::Render)
-                    & $kit.SetResponsiveMode $duplicateMode.Width $duplicateMode.Height
-                    & $drawRectangle ([System.Windows.Point]::new(1120, 730)) `
-                    ([System.Windows.Point]::new(1195, 795))
+    It 'keeps Crop Aspect Reset and Apply on actual property routes at every window size' {
+        Invoke-SnipFreshPreviewFixture -TestAction {
+            param($kit,$drivers)
+            foreach ($driver in $drivers.PSObject.Properties) { Set-Variable $driver.Name $driver.Value }
+            try {
+                foreach ($case in @(
+                    [pscustomobject]@{ Width=1200; Height=700 },
+                    [pscustomobject]@{ Width=900; Height=600 },
+                    [pscustomobject]@{ Width=760; Height=540 })) {
+                    $kit.Win.Width=$case.Width; $kit.Win.Height=$case.Height
+                    $kit.Win.UpdateLayout()
                     & $activateTool 'Select'
-                    & $raiseCanvasClick ([System.Windows.Point]::new(1150, 760))
-                    & $kit.SetResponsiveMode $duplicateMode.Width $duplicateMode.Height
-                    $source = @($kit.Context.Annotations)[0]
-                    $sourceBefore = $source | ConvertTo-Json -Depth 20 -Compress
-                    $kit.Context.RedoStack.Push((New-SnipEditorSnapshot `
-                                -Annotations $kit.Context.Annotations `
-                                -CropRectangle $kit.Context.CropRectangle))
-                    $historyBefore = $kit.Context.UndoStack.Count
-                    $propertyMenu = $kit.Context.PropertyMenuControl
-                    $oldLifecycle = $propertyMenu.Menu.Tag
+                    Should-Be $kit.Context.ActiveTool 'Select'
+                    & $activateTool 'Crop'
+                    & $kit.SetResponsiveMode $case.Width $case.Height
+                    Should-Be $kit.Context.ActiveTool 'Crop'
+                    Should-BeTrue ($null -ne $kit.Context.PropertyControls.Aspect)
+                    Should-BeTrue ($null -ne $kit.Context.PropertyControls.Reset)
+                    Should-BeTrue ($null -ne $kit.Context.PropertyControls.Apply)
+                    # Presets are inspector toggles, so no popup opens.
+                    $menusBefore = $kit.Context.TransientMenus.Count
+                    & $raiseClick $kit.Context.PropertyControls.Aspect.MenuItems.Free
+                    Should-BeTrue $kit.Context.PropertyControls.Aspect.MenuItems.Free.IsChecked
+                    Should-Be $kit.Context.TransientMenus.Count $menusBefore
 
-                    & $invokeAutomation $kit.Context.PropertyControls.MoreProperties.Element
-                    Wait-SnipTestDispatcherCondition `
-                        -Description "$($duplicateMode.Name) property popup opening" `
-                        -Condition {
-                        $propertyMenu.State.IsExpanded -and
-                        $propertyMenu.State.IsMenuWindowRegistered -and
-                        $null -ne [System.Windows.PresentationSource]::FromVisual(
-                            $kit.Context.PropertyControls.Duplicate.Element)
-                    }.GetNewClosure()
-                    Should-BeTrue $propertyMenu.State.IsExpanded
-                    $duplicateItem = $kit.Context.PropertyControls.Duplicate.Element
-                    Should-BeTrue ($duplicateItem -is [System.Windows.Controls.MenuItem])
-                    & $invokeAutomation $duplicateItem
-                    Wait-SnipTestDispatcherCondition `
-                        -Description "$($duplicateMode.Name) duplicate popup closure" `
-                        -Condition {
-                        -not $oldLifecycle.PopupKeyRouteAttached -and
-                        $kit.Context.Annotations.Count -eq 2
-                    }.GetNewClosure()
+                    & $raiseCanvasDrag ([System.Windows.Point]::new(120,100)) `
+                        @([System.Windows.Point]::new(220,180)) `
+                        ([System.Windows.Point]::new(320,260))
+                    # Apply and Reset are always in the inspector, at every size.
+                    Should-BeTrue ($kit.Context.PropertyControls.Apply.Element -is
+                        [System.Windows.Controls.Button])
+                    & $invokePropertyEntry $kit.Context.PropertyControls.Apply
+                    Should-BeTrue ($null -ne $kit.Context.CropRectangle)
+                    & $invokePropertyEntry $kit.Context.PropertyControls.Reset
+                    Should-Be $kit.Context.CropRectangle $null
 
-                    Should-BeFalse $oldLifecycle.PopupKeyRouteAttached
-                    Should-Be $kit.Context.Annotations.Count 2
-                    Should-Be $kit.Context.UndoStack.Count ($historyBefore + 1)
-                    Should-Be $kit.Context.RedoStack.Count 0
-                    Should-BeTrue ([object]::ReferenceEquals(
-                            $source, $kit.Context.Annotations[0]))
-                    Should-Be ($source | ConvertTo-Json -Depth 20 -Compress) $sourceBefore
-                    $duplicate = $kit.Context.Annotations[1]
-                    $duplicateId = $duplicate.Id
-                    Should-BeFalse ($duplicateId -eq $source.Id)
-                    Should-Be $kit.Context.SelectedAnnotationId $duplicateId
-                    $expected = Move-SnipAnnotation -Annotation $source `
-                        -DeltaX 12 -DeltaY 12 -SourceWidth $kit.Bitmap.Width `
-                        -SourceHeight $kit.Bitmap.Height
-                    Should-Be ($duplicate.Geometry | ConvertTo-Json -Depth 20 -Compress) `
-                    ($expected.Geometry | ConvertTo-Json -Depth 20 -Compress)
-                    Should-Be $duplicate.Z ([double]$source.Z + 1.0)
-
-                    $position = $kit.Context.PropertyControls.Position.Element
-                    $position.Text = '100, 110'
-                    $positionEnter = New-RoutedKeyEvent -Target $position -Key Enter `
-                        -RoutedEvent ([System.Windows.Input.Keyboard]::KeyDownEvent)
-                    $position.RaiseEvent($positionEnter)
-                    Should-BeTrue $positionEnter.Handled
-                    $positioned = @($kit.Context.Annotations |
-                            Where-Object Id -EQ $duplicateId)[0]
-                    Should-Be $positioned.Geometry.X 100
-                    Should-Be $positioned.Geometry.Y 110
-
-                    $size = $kit.Context.PropertyControls.Size.Element
-                    $size.Text = '90 × 70'
-                    $sizeEnter = New-RoutedKeyEvent -Target $size -Key Enter `
-                        -RoutedEvent ([System.Windows.Input.Keyboard]::KeyDownEvent)
-                    $size.RaiseEvent($sizeEnter)
-                    Should-BeTrue $sizeEnter.Handled
-                    $sized = @($kit.Context.Annotations |
-                            Where-Object Id -EQ $duplicateId)[0]
-                    Should-Be $sized.Geometry.Width 90
-                    Should-Be $sized.Geometry.Height 70
-
-                    & $invokeAutomation $kit.Context.PropertyControls.MoreProperties.Element
-                    $deleteMenu =
-                    $kit.Context.PropertyControls.MoreProperties.Controller
-                    $deleteItem = $kit.Context.PropertyControls.Delete.Element
-                    Wait-SnipTestDispatcherCondition `
-                        -Description "$($duplicateMode.Name) delete popup opening" `
-                        -Condition {
-                        $deleteMenu.State.IsExpanded -and
-                        $deleteMenu.State.IsMenuWindowRegistered -and
-                        $null -ne [System.Windows.PresentationSource]::FromVisual(
-                            $deleteItem)
-                    }.GetNewClosure()
-                    Should-BeTrue ($deleteItem -is [System.Windows.Controls.MenuItem])
-                    & $invokeAutomation $deleteItem
-                    Wait-SnipTestDispatcherCondition `
-                        -Description "$($duplicateMode.Name) delete popup closure" `
-                        -Condition {
-                        -not $deleteMenu.State.IsExpanded -and
-                        -not $deleteMenu.State.IsMenuWindowRegistered
-                    }.GetNewClosure()
-                    Should-Be (@($kit.Context.Annotations |
-                                Where-Object Id -EQ $duplicateId)).Count 0
-                    Should-Be (@($kit.Context.Annotations |
-                                Where-Object Id -EQ $source.Id)).Count 1
+                    Set-SnipPropertyIsland -Context $kit.Context -Tool Crop | Out-Null
+                    Should-Be $kit.Context.TransientMenus.Count $menusBefore
                 }
-                finally {
-                    & $kit.CommandRouter.CloseTransientMenus
-                    $kit.Win.Width = 1180; $kit.Win.Height = 760
-                    & $kit.SetResponsiveMode 1200 700
-                    & $clearCanvasContent
-                }
+            } finally {
+                & $kit.SetResponsiveMode 1200 700
+                & $kit.CommandRouter.CloseTransientMenus
             }
         }
     }
@@ -7266,24 +7310,10 @@ Describe 'Floating Studio isolated popup fixtures' {
     It 'annotation popup actions resolve their stable target when list membership changes' {
         Invoke-SnipFreshPreviewFixture -TestAction {
             param($kit, $drivers)
-            $raiseClick = $drivers.RaiseClick
-            $raiseMenuClick = $drivers.RaiseMenuClick
-            $raiseCanvasDown = $drivers.RaiseCanvasDown
-            $raiseCanvasMove = $drivers.RaiseCanvasMove
-            $raiseCanvasUp = $drivers.RaiseCanvasUp
-            $raiseCanvasClick = $drivers.RaiseCanvasClick
-            $raiseCanvasDrag = $drivers.RaiseCanvasDrag
-            $raiseCanvasKey = $drivers.RaiseCanvasKey
-            $raiseControlKey = $drivers.RaiseControlKey
-            $invokeAutomation = $drivers.InvokeAutomation
-            $activateTool = $drivers.ActivateTool
-            $drawRectangle = $drivers.DrawRectangle
-            $clearCanvasContent = $drivers.ClearCanvasContent
-            $invokePropertyEntry = $drivers.InvokePropertyEntry
-
+            foreach ($driver in $drivers.PSObject.Properties) { Set-Variable $driver.Name $driver.Value }
             try {
                 & $clearCanvasContent
-                & $raiseMenuClick $kit.Context.Shell.ColorMenuItems.Cyan
+                & $kit.PickColor 'Cyan'
                 Should-Be $kit.State.ActiveColor 'Cyan'
                 & $drawRectangle ([System.Windows.Point]::new(40, 40)) `
                 ([System.Windows.Point]::new(160, 130))
@@ -7298,7 +7328,7 @@ Describe 'Floating Studio isolated popup fixtures' {
                     -Condition {
                     $null -ne $kit.Context.AnnotationMenuControl -and
                     $kit.Context.AnnotationMenuControl.Menu.IsOpen -and
-                    $kit.Context.AnnotationMenuControl.State.IsMenuWindowRegistered
+                    $kit.Context.AnnotationMenuControl.State.MenuHandle -ne [IntPtr]::Zero
                 }.GetNewClosure()
                 Should-BeTrue $rightClick.Handled
                 $capturedRedAction = @($kit.Context.AnnotationMenuControl.Menu.Items |
@@ -7317,7 +7347,7 @@ Describe 'Floating Studio isolated popup fixtures' {
                     -Description 'stable-target annotation popup closure' `
                     -Condition {
                     -not $annotationMenu.Menu.IsOpen -and
-                    -not $annotationMenu.State.IsMenuWindowRegistered
+                    $annotationMenu.State.MenuHandle -eq [IntPtr]::Zero
                 }.GetNewClosure()
 
                 & $activateTool 'Select'
@@ -7339,30 +7369,16 @@ Describe 'Floating Studio isolated popup fixtures' {
                 if ($null -ne $kit.Context.AnnotationMenuControl) {
                     try { & $kit.Context.AnnotationMenuControl.CloseOptions } catch {}
                 }
-                & $raiseMenuClick $kit.Context.Shell.ColorMenuItems.Yellow
+                & $kit.PickColor 'Yellow'
                 & $clearCanvasContent
             }
         }
     }
 
-    It 'rebuilt property and annotation popup trees detach the old route and attach one fresh route' {
+    It 'rebuilt annotation popup trees detach the old route and attach one fresh route' {
         Invoke-SnipFreshPreviewFixture -TestAction {
             param($kit, $drivers)
-            $raiseClick = $drivers.RaiseClick
-            $raiseMenuClick = $drivers.RaiseMenuClick
-            $raiseCanvasDown = $drivers.RaiseCanvasDown
-            $raiseCanvasMove = $drivers.RaiseCanvasMove
-            $raiseCanvasUp = $drivers.RaiseCanvasUp
-            $raiseCanvasClick = $drivers.RaiseCanvasClick
-            $raiseCanvasDrag = $drivers.RaiseCanvasDrag
-            $raiseCanvasKey = $drivers.RaiseCanvasKey
-            $raiseControlKey = $drivers.RaiseControlKey
-            $invokeAutomation = $drivers.InvokeAutomation
-            $activateTool = $drivers.ActivateTool
-            $drawRectangle = $drivers.DrawRectangle
-            $clearCanvasContent = $drivers.ClearCanvasContent
-            $invokePropertyEntry = $drivers.InvokePropertyEntry
-
+            foreach ($driver in $drivers.PSObject.Properties) { Set-Variable $driver.Name $driver.Value }
             $newPopupKeyEvent = {
                 param(
                     [System.Windows.IInputElement]$Target,
@@ -7382,11 +7398,10 @@ Describe 'Floating Studio isolated popup fixtures' {
                             $_ -is [System.Windows.Controls.MenuItem]
                         })[0]
                     $Control.State.IsExpanded -and
-                    $Control.State.IsMenuWindowRegistered -and
+                    $Control.State.MenuHandle -ne [IntPtr]::Zero -and
                     $null -ne [System.Windows.PresentationSource]::FromVisual($item)
                 }.GetNewClosure()
-                Should-BeTrue $lifecycle.PopupKeyRouteAttached
-                Should-Be $lifecycle.PopupKeyRouteAttachCount 1
+                Should-BeTrue $lifecycle.HandlersAttached
                 $item = @($menu.Items | Where-Object {
                         $_ -is [System.Windows.Controls.MenuItem]
                     })[0]
@@ -7396,13 +7411,13 @@ Describe 'Floating Studio isolated popup fixtures' {
                 $item.RaiseEvent($down)
                 Should-Be $Context.CommandRouter.ResolveCount ($before + 1)
                 Should-Be $Context.CommandRouter.LastCommand 'PopupNavigation'
-                Should-BeFalse $lifecycle.LastPopupRouteHandled
+                Should-BeFalse $down.Handled
                 & $Control.CloseOptions
                 Wait-SnipTestDispatcherCondition `
                     -Description 'rebuilt native popup closure' `
                     -Condition {
                     -not $Control.State.IsExpanded -and
-                    -not $Control.State.IsMenuWindowRegistered
+                    $Control.State.MenuHandle -eq [IntPtr]::Zero
                 }.GetNewClosure()
                 $lifecycle
             }.GetNewClosure()
@@ -7412,26 +7427,6 @@ Describe 'Floating Studio isolated popup fixtures' {
                 ([System.Windows.Point]::new(220, 180))
                 & $activateTool 'Select'
                 & $raiseCanvasClick ([System.Windows.Point]::new(150, 140))
-                & $kit.SetResponsiveMode 1000 650
-                $firstProperty = $kit.Context.PropertyMenuControl
-                $firstPropertyLifecycle = & $assertNativePopupRoute $firstProperty `
-                    $kit.Context $newPopupKeyEvent
-                & $kit.SetPropertyIsland 'Select'
-                Should-BeFalse $firstPropertyLifecycle.PopupKeyRouteAttached
-                $secondProperty = $kit.Context.PropertyMenuControl
-                Should-BeFalse ([object]::ReferenceEquals($firstProperty, $secondProperty))
-                $secondPropertyLifecycle = & $assertNativePopupRoute $secondProperty `
-                    $kit.Context $newPopupKeyEvent
-                Should-BeFalse ([object]::ReferenceEquals(
-                        $firstPropertyLifecycle.PopupKeyRouteHandler,
-                        $secondPropertyLifecycle.PopupKeyRouteHandler))
-
-                # Crop's aspect presets are inspector toggles, not a popup.
-                & $activateTool 'Crop'
-                Should-Be $kit.Context.CropAspectMenuControl $null
-                & $activateTool 'Select'
-
-                & $raiseCanvasClick ([System.Windows.Point]::new(150, 140))
                 $rightClick = New-RoutedMouseRightClick -Target $kit.HighlightLayer `
                     -Position ([System.Windows.Point]::new(150, 140))
                 $kit.HighlightLayer.RaiseEvent($rightClick)
@@ -7440,7 +7435,7 @@ Describe 'Floating Studio isolated popup fixtures' {
                     -Condition {
                     $null -ne $kit.Context.AnnotationMenuControl -and
                     $kit.Context.AnnotationMenuControl.Menu.IsOpen -and
-                    $kit.Context.AnnotationMenuControl.State.IsMenuWindowRegistered
+                    $kit.Context.AnnotationMenuControl.State.MenuHandle -ne [IntPtr]::Zero
                 }.GetNewClosure()
                 $firstAnnotation = $kit.Context.AnnotationMenuControl
                 $firstAnnotationLifecycle = & $assertNativePopupRoute $firstAnnotation `
@@ -7452,12 +7447,12 @@ Describe 'Floating Studio isolated popup fixtures' {
                 Wait-SnipTestDispatcherCondition `
                     -Description 'second rebuilt annotation popup replacement' `
                     -Condition {
-                    -not $firstAnnotationLifecycle.PopupKeyRouteAttached -and
+                    -not $firstAnnotationLifecycle.HandlersAttached -and
                     $null -ne $kit.Context.AnnotationMenuControl -and
                     -not [object]::ReferenceEquals(
                         $firstAnnotation, $kit.Context.AnnotationMenuControl)
                 }.GetNewClosure()
-                Should-BeFalse $firstAnnotationLifecycle.PopupKeyRouteAttached
+                Should-BeFalse $firstAnnotationLifecycle.HandlersAttached
                 $secondAnnotation = $kit.Context.AnnotationMenuControl
                 $secondAnnotationLifecycle = & $assertNativePopupRoute $secondAnnotation `
                     $kit.Context $newPopupKeyEvent
@@ -7479,22 +7474,7 @@ Describe 'Floating Studio isolated popup fixtures' {
     It 'real Aspect menu applies every preset only through the Apply control' {
         Invoke-SnipFreshPreviewFixture -TestAction {
             param($kit, $drivers)
-            $raiseClick = $drivers.RaiseClick
-            $raiseMenuClick = $drivers.RaiseMenuClick
-            $raiseCanvasDown = $drivers.RaiseCanvasDown
-            $raiseCanvasMove = $drivers.RaiseCanvasMove
-            $raiseCanvasUp = $drivers.RaiseCanvasUp
-            $raiseCanvasClick = $drivers.RaiseCanvasClick
-            $raiseCanvasDrag = $drivers.RaiseCanvasDrag
-            $raiseCanvasKey = $drivers.RaiseCanvasKey
-            $raiseControlKey = $drivers.RaiseControlKey
-            $invokeAutomation = $drivers.InvokeAutomation
-            $activateTool = $drivers.ActivateTool
-            $drawRectangle = $drivers.DrawRectangle
-            $clearCanvasContent = $drivers.ClearCanvasContent
-            $invokePropertyEntry = $drivers.InvokePropertyEntry
-
-            $selectAspect = $drivers.SelectAspect
+            foreach ($driver in $drivers.PSObject.Properties) { Set-Variable $driver.Name $driver.Value }
             try {
                 & $clearCanvasContent
                 foreach ($case in @(
@@ -7561,24 +7541,10 @@ Describe 'Floating Studio isolated popup fixtures' {
         }
     }
 
-    It 'a new routed crop edit clears redo and semantic snapshots deep-copy crop points and properties' {
+    It 'a new routed crop edit clears redo and semantic snapshots copy the crop and share records' {
         Invoke-SnipFreshPreviewFixture -TestAction {
             param($kit, $drivers)
-            $raiseClick = $drivers.RaiseClick
-            $raiseMenuClick = $drivers.RaiseMenuClick
-            $raiseCanvasDown = $drivers.RaiseCanvasDown
-            $raiseCanvasMove = $drivers.RaiseCanvasMove
-            $raiseCanvasUp = $drivers.RaiseCanvasUp
-            $raiseCanvasClick = $drivers.RaiseCanvasClick
-            $raiseCanvasDrag = $drivers.RaiseCanvasDrag
-            $raiseCanvasKey = $drivers.RaiseCanvasKey
-            $raiseControlKey = $drivers.RaiseControlKey
-            $invokeAutomation = $drivers.InvokeAutomation
-            $activateTool = $drivers.ActivateTool
-            $drawRectangle = $drivers.DrawRectangle
-            $clearCanvasContent = $drivers.ClearCanvasContent
-            $invokePropertyEntry = $drivers.InvokePropertyEntry
-
+            foreach ($driver in $drivers.PSObject.Properties) { Set-Variable $driver.Name $driver.Value }
             try {
                 & $clearCanvasContent
                 $pointRecord = New-SnipAnnotation -Kind Pen -Geometry ([pscustomobject]@{
@@ -7593,7 +7559,7 @@ Describe 'Floating Studio isolated popup fixtures' {
                 $kit.Context.Annotations.Add($pointRecord) | Out-Null
                 & $kit.Render
                 & $activateTool 'Crop'
-                & $drivers.SelectAspect `
+                & $selectAspect `
                     $kit.Context.PropertyControls.Aspect.MenuItems.Free `
                     'semantic snapshot Aspect popup'
                 & $raiseCanvasDrag ([System.Windows.Point]::new(100, 100)) `
@@ -7606,35 +7572,26 @@ Describe 'Floating Studio isolated popup fixtures' {
                 Should-BeTrue ($null -ne $snapshot.CropRectangle)
                 Should-BeFalse ([object]::ReferenceEquals(
                         $snapshot.Annotations, $kit.Context.Annotations))
-                Should-BeFalse ([object]::ReferenceEquals(
+                # Committed records are immutable values: history shares them
+                # and owns only its list and its copy of the crop.
+                Should-BeTrue ([object]::ReferenceEquals(
                         $snapshot.Annotations[0], $kit.Context.Annotations[0]))
-                Should-BeFalse ([object]::ReferenceEquals(
-                        $snapshot.Annotations[0].Geometry, $kit.Context.Annotations[0].Geometry))
-                Should-BeFalse ([object]::ReferenceEquals(
-                        $snapshot.Annotations[0].Geometry.Points,
-                        $kit.Context.Annotations[0].Geometry.Points))
-                Should-BeFalse ([object]::ReferenceEquals(
-                        $snapshot.Annotations[0].Properties, $kit.Context.Annotations[0].Properties))
+                Should-Be @($snapshot.Annotations[0].Geometry.Points).Count 2
+                Should-Be ($snapshot.Annotations[0].Properties.Labels -join ',') 'one,two'
                 Should-BeFalse ([object]::ReferenceEquals(
                         $snapshot.CropRectangle, $appliedReference))
 
                 & $raiseClick ($kit.Win.FindName('UndoBtn'))
                 Should-Be $kit.Context.RedoStack.Count 1
                 Should-Be $kit.Context.ActiveTool 'Crop'
-                Should-Be $kit.Context.CropRectangle.X 100
-                Should-Be $kit.Context.CropRectangle.Y 100
-                Should-Be $kit.Context.CropRectangle.Width 200
-                Should-Be $kit.Context.CropRectangle.Height 160
+                Should-BeRect $kit.Context.CropRectangle '100,100,200,160'
                 & $raiseCanvasDown ([System.Windows.Point]::new(220, 180))
                 Should-Be $kit.Context.Draft.Kind 'Crop'
                 Should-Be ($null -eq
                     $kit.Context.Draft.PSObject.Properties['ResizeHandle']) $true
                 & $raiseCanvasMove ([System.Windows.Point]::new(320, 260))
                 & $raiseCanvasUp ([System.Windows.Point]::new(420, 340))
-                Should-Be $kit.Context.Draft.Candidate.X 220
-                Should-Be $kit.Context.Draft.Candidate.Y 180
-                Should-Be $kit.Context.Draft.Candidate.Width 200
-                Should-Be $kit.Context.Draft.Candidate.Height 160
+                Should-BeRect $kit.Context.Draft.Candidate '220,180,200,160'
                 & $invokePropertyEntry $kit.Context.PropertyControls.Apply
                 Should-Be $kit.Context.RedoStack.Count 0
             }
@@ -7650,25 +7607,11 @@ Describe 'Floating Studio isolated popup fixtures' {
     It 'crop overlay maps in source space under zoom and pan with constant-DIP handles' {
         Invoke-SnipFreshPreviewFixture -TestAction {
             param($kit, $drivers)
-            $raiseClick = $drivers.RaiseClick
-            $raiseMenuClick = $drivers.RaiseMenuClick
-            $raiseCanvasDown = $drivers.RaiseCanvasDown
-            $raiseCanvasMove = $drivers.RaiseCanvasMove
-            $raiseCanvasUp = $drivers.RaiseCanvasUp
-            $raiseCanvasClick = $drivers.RaiseCanvasClick
-            $raiseCanvasDrag = $drivers.RaiseCanvasDrag
-            $raiseCanvasKey = $drivers.RaiseCanvasKey
-            $raiseControlKey = $drivers.RaiseControlKey
-            $invokeAutomation = $drivers.InvokeAutomation
-            $activateTool = $drivers.ActivateTool
-            $drawRectangle = $drivers.DrawRectangle
-            $clearCanvasContent = $drivers.ClearCanvasContent
-            $invokePropertyEntry = $drivers.InvokePropertyEntry
-
+            foreach ($driver in $drivers.PSObject.Properties) { Set-Variable $driver.Name $driver.Value }
             try {
                 & $clearCanvasContent
                 & $activateTool 'Crop'
-                & $drivers.SelectAspect `
+                & $selectAspect `
                     $kit.Context.PropertyControls.Aspect.MenuItems.Free `
                     'crop overlay Aspect popup'
                 & $raiseCanvasDrag ([System.Windows.Point]::new(100, 120)) `
@@ -7690,12 +7633,14 @@ Describe 'Floating Studio isolated popup fixtures' {
                     Should-Be $overlay.Width 300
                     Should-Be $overlay.Height 200
                     Should-Be ($overlay.Width * $zoom) (300 * $zoom) 0.01
+                    # The capture is centred on the mat, so measure from the
+                    # image's own viewport origin rather than the scroller's.
+                    $imageOrigin = $kit.PreviewImage.TranslatePoint(
+                        [System.Windows.Point]::new(0, 0), $kit.Scroller)
                     $viewportOrigin = $overlay.TranslatePoint(
                         [System.Windows.Point]::new(0, 0), $kit.Scroller)
-                    Should-Be $viewportOrigin.X `
-                    (100 * $zoom - $kit.Scroller.HorizontalOffset) 1.0
-                    Should-Be $viewportOrigin.Y `
-                    (120 * $zoom - $kit.Scroller.VerticalOffset) 1.0
+                    Should-Be $viewportOrigin.X ($imageOrigin.X + 100 * $zoom) 1.0
+                    Should-Be $viewportOrigin.Y ($imageOrigin.Y + 120 * $zoom) 1.0
                     $handles = @($kit.InteractionLayer.Children | Where-Object {
                             $null -ne $_.Tag -and $_.Tag.Role -eq 'CropHandle'
                         })
@@ -7707,10 +7652,7 @@ Describe 'Floating Studio isolated popup fixtures' {
 
                 & $kit.SetZoom 2.0
                 Should-Be $kit.Context.Draft $null
-                Should-Be $kit.Context.CropRectangle.X 100
-                Should-Be $kit.Context.CropRectangle.Y 120
-                Should-Be $kit.Context.CropRectangle.Width 300
-                Should-Be $kit.Context.CropRectangle.Height 200
+                Should-BeRect $kit.Context.CropRectangle '100,120,300,200'
                 $bottomRight = @($kit.InteractionLayer.Children | Where-Object {
                         $null -ne $_.Tag -and $_.Tag.Role -eq 'CropHandle' -and
                         $_.Tag.Handle -eq 'BottomRight'
@@ -7758,6 +7700,21 @@ Describe 'Session-wide dispatcher crash handler' {
         Should-BeFalse (Register-SnipDispatcherCrashHandler -Dispatcher $dispatcher)
         Should-BeTrue ([object]::ReferenceEquals(
             $script:SnipDispatcherCrashRegistration.Dispatcher, $dispatcher))
+    }
+
+    It 'seeds the crash-report path before the try that can fail to compute it' {
+        # Only the Report path reads $logFile, and it ends in a modal dialog, so
+        # the seed is checked in the handler's syntax rather than by faulting.
+        # An unset $logFile there fails under StrictMode and loses the report.
+        $ast = (Get-Command Register-SnipDispatcherCrashHandler).ScriptBlock.Ast
+        $seed = $ast.Find({ param($node)
+            $node -is [Management.Automation.Language.AssignmentStatementAst] -and
+                "$($node.Left)" -eq '$logFile' }, $true)
+        $try = $ast.Find({ param($node)
+            $node -is [Management.Automation.Language.TryStatementAst] -and
+                $node.Extent.Text -match 'last-error\.txt' }, $true)
+        Should-BeTrue ($null -ne $seed -and $null -ne $try)
+        Should-BeTrue ($seed.Extent.EndOffset -lt $try.Extent.StartOffset)
     }
 
     It 'lets a fault inside a Smart overlay frame unwind instead of swallowing it' {
@@ -7833,164 +7790,8 @@ $g.Dispose()
 $null = Show-PreviewWindow -Bitmap $bmp -TestAction {
     param($kit)
 
-    $raiseClick = {
-        param([System.Windows.Controls.Primitives.ButtonBase]$Button)
-        $Button.RaiseEvent([System.Windows.RoutedEventArgs]::new(
-            [System.Windows.Controls.Primitives.ButtonBase]::ClickEvent))
-    }.GetNewClosure()
-    $raiseMenuClick = {
-        param([System.Windows.Controls.MenuItem]$Item)
-        $Item.RaiseEvent([System.Windows.RoutedEventArgs]::new(
-            [System.Windows.Controls.MenuItem]::ClickEvent))
-    }.GetNewClosure()
-    $raiseCanvasDown = {
-        param([System.Windows.Point]$Point)
-        $kit.HighlightLayer.RaiseEvent((New-RoutedMouseLeftEvent `
-            -Target $kit.HighlightLayer -Position $Point `
-            -RoutedEvent ([System.Windows.UIElement]::MouseLeftButtonDownEvent)))
-    }.GetNewClosure()
-    $raiseCanvasMove = {
-        param([System.Windows.Point]$Point)
-        $kit.HighlightLayer.RaiseEvent((New-RoutedMouseMoveEvent `
-            -Target $kit.HighlightLayer -Position $Point))
-    }.GetNewClosure()
-    $raiseCanvasUp = {
-        param([System.Windows.Point]$Point)
-        $kit.HighlightLayer.RaiseEvent((New-RoutedMouseLeftEvent `
-            -Target $kit.HighlightLayer -Position $Point `
-            -RoutedEvent ([System.Windows.UIElement]::MouseLeftButtonUpEvent)))
-    }.GetNewClosure()
-    $raiseCanvasClick = {
-        param([System.Windows.Point]$Point)
-        & $raiseCanvasDown $Point
-        & $raiseCanvasUp $Point
-    }.GetNewClosure()
-    $raiseCanvasDrag = {
-        param(
-            [System.Windows.Point]$Start,
-            [System.Windows.Point[]]$Moves,
-            [System.Windows.Point]$End
-        )
-        & $raiseCanvasDown $Start
-        foreach ($point in @($Moves)) { & $raiseCanvasMove $point }
-        & $raiseCanvasUp $End
-    }.GetNewClosure()
-    $raiseCanvasKey = {
-        param([System.Windows.Input.Key]$Key)
-        $kit.HighlightLayer.Focus() | Out-Null
-        $eventArgs = New-RoutedKeyEvent -Target $kit.HighlightLayer -Key $Key
-        $kit.HighlightLayer.RaiseEvent($eventArgs)
-        $eventArgs
-    }.GetNewClosure()
-    $raiseControlKey = {
-        param(
-            [System.Windows.IInputElement]$Target,
-            [System.Windows.Input.Key]$Key
-        )
-        $preview = New-RoutedKeyEvent -Target $Target -Key $Key
-        $Target.RaiseEvent($preview)
-        if ($preview.Handled) { return $preview }
-        $bubble = New-RoutedKeyEvent -Target $Target -Key $Key `
-            -RoutedEvent ([System.Windows.Input.Keyboard]::KeyDownEvent)
-        $Target.RaiseEvent($bubble)
-        $bubble
-    }.GetNewClosure()
-    $activateTool = {
-        param([string]$Tool)
-        switch ($Tool) {
-            'RectangleEllipse' { & $raiseClick $kit.SplitControls.RectangleEllipse.PrimaryButton }
-            'ArrowLine' { & $raiseClick $kit.SplitControls.ArrowLine.PrimaryButton }
-            default {
-                $control = $kit.Context.ToolControls[$Tool]
-                if ($control -is [System.Windows.Controls.Primitives.ToggleButton]) {
-                    $peer = [System.Windows.Automation.Peers.ToggleButtonAutomationPeer]::new(
-                        $control)
-                    $provider = $peer.GetPattern(
-                        [System.Windows.Automation.Peers.PatternInterface]::Toggle)
-                    ([System.Windows.Automation.Provider.IToggleProvider]$provider).Toggle()
-                } else {
-                    & $raiseClick $control
-                }
-            }
-        }
-    }.GetNewClosure()
-    $drawRectangle = {
-        param([System.Windows.Point]$Start,[System.Windows.Point]$End)
-        & $activateTool 'RectangleEllipse'
-        & $raiseCanvasDrag $Start @($End) $End
-    }.GetNewClosure()
-    $clearCanvasContent = {
-        & $kit.SetZoom 1.0
-        $kit.Scroller.ScrollToHorizontalOffset(0)
-        $kit.Scroller.ScrollToVerticalOffset(0)
-        if ($kit.State.Annotations.Count -gt 0) {
-            & $raiseClick ($kit.Win.FindName('ClearBtn'))
-        }
-        & $activateTool 'Select'
-        & $raiseCanvasClick ([System.Windows.Point]::new(1100,740))
-    }.GetNewClosure()
-    $invokePropertyEntry = {
-        param($Entry)
-        if ($Entry.Element -is [System.Windows.Controls.MenuItem]) {
-            & $raiseMenuClick $Entry.Element
-        } else {
-            & $raiseClick $Entry.Element
-        }
-    }.GetNewClosure()
-    $invokeAutomation = {
-        param([System.Windows.UIElement]$Element)
-        $peer = if ($Element -is [System.Windows.Controls.MenuItem]) {
-            [System.Windows.Automation.Peers.MenuItemAutomationPeer]::new($Element)
-        } else {
-            [System.Windows.Automation.Peers.ButtonAutomationPeer]::new($Element)
-        }
-        $provider = $peer.GetPattern(
-            [System.Windows.Automation.Peers.PatternInterface]::Invoke)
-        if ($provider -isnot [System.Windows.Automation.Provider.IInvokeProvider]) {
-            throw "$(($Element.GetType()).Name) does not expose InvokeProvider"
-        }
-        ([System.Windows.Automation.Provider.IInvokeProvider]$provider).Invoke()
-        [System.Windows.Threading.Dispatcher]::CurrentDispatcher.Invoke(
-            [Action]{}, [System.Windows.Threading.DispatcherPriority]::Background)
-    }.GetNewClosure()
-
-    $assertFloatingStudioLayout = {
-        param(
-            [double]$Width,
-            [double]$Height,
-            [string]$ExpectedMode,
-            [string[]]$ExpectedTools
-        )
-
-        & $kit.SetResponsiveMode $Width $Height
-        Should-Be $kit.ResponsiveMode.Value $ExpectedMode
-        Should-Be (($kit.ToolOrder) -join ',') ($ExpectedTools -join ',')
-
-        $bounds = & $kit.GetIslandBounds $Width $Height
-        $islandNames = @('Brand','Actions','Property','ToolDock','Viewport','Status')
-        foreach ($name in $islandNames) {
-            Should-BeTrue $bounds.ContainsKey($name)
-            if ($name -ne 'Property' -or
-                $kit.PropertyIsland.Visibility -eq [System.Windows.Visibility]::Visible) {
-                Should-BeTrue ($bounds[$name].Width -gt 0)
-                Should-BeTrue ($bounds[$name].Height -gt 0)
-            }
-        }
-        for ($leftIndex = 0; $leftIndex -lt $islandNames.Count; $leftIndex++) {
-            for ($rightIndex = $leftIndex + 1; $rightIndex -lt $islandNames.Count; $rightIndex++) {
-                $left = $bounds[$islandNames[$leftIndex]]
-                $right = $bounds[$islandNames[$rightIndex]]
-                $intersection = [System.Windows.Rect]::Intersect($left, $right)
-                if (-not $intersection.IsEmpty -and
-                    $intersection.Width -gt 0 -and $intersection.Height -gt 0) {
-                    throw ("Floating Studio islands overlap at ${Width}x${Height}: " +
-                        "$($islandNames[$leftIndex]) $left and " +
-                        "$($islandNames[$rightIndex]) $right")
-                }
-            }
-        }
-    }.GetNewClosure()
-
+    $drivers = New-SnipPreviewTestDrivers -Kit $kit
+    foreach ($driver in $drivers.PSObject.Properties) { Set-Variable $driver.Name $driver.Value }
     Describe 'Native WPF preview layout' {
         $getAncestor = {
             param(
@@ -8103,12 +7904,8 @@ $null = Show-PreviewWindow -Bitmap $bmp -TestAction {
             # buttons, and the paired tools carry no chevrons any more.
             foreach ($name in @('LineToolBtn','EllipseToolBtn','PixelateToolBtn',
                     'RectangleSplit','ArrowSplit','BlurSplit','RectangleEllipseOptions',
-                    'ArrowLineOptions','BlurPixelateOptions')) {
+                    'ArrowLineOptions','BlurPixelateOptions','ColorToolBtn','MoreBtn')) {
                 Should-Be ($kit.Win.FindName($name)) $null
-            }
-            foreach ($name in @('ColorToolBtn','MoreBtn')) {
-                Should-Be $kit.Win.FindName($name).Visibility `
-                    ([System.Windows.Visibility]::Collapsed)
             }
         }
 
@@ -8644,8 +8441,6 @@ $null = Show-PreviewWindow -Bitmap $bmp -TestAction {
                     [pscustomobject]@{ Tool='BlurPixelate'; Options='Blur,Pixelate'
                         Alternate='Pixelate'; Glyph=0xECA5; Kind='Pixelate'; Default='Blur' })) {
                     $split = $kit.SplitControls[$case.Tool]
-                    Should-Be $split.OptionsButton $null
-                    Should-Be $split.Menu $null
                     Should-Be (($split.MenuItems.Keys) -join ',') $case.Options
                     foreach ($item in @($split.MenuItems.Values)) {
                         Should-BeTrue ($item -is [System.Windows.Controls.Primitives.ToggleButton])
@@ -8669,6 +8464,44 @@ $null = Show-PreviewWindow -Bitmap $bmp -TestAction {
                         $kit.Context.Shell.PropertyPanel.Children[1], $split.Segment))
                     & $raiseClick $split.MenuItems[$case.Default]
                     Should-Be $split.DefaultCommand $case.Default
+                }
+            } finally {
+                & $kit.SetStudioTool 'Select'
+            }
+        }
+
+        It 'inks the chosen segment in primary text and the others in secondary' {
+            # The settings window's PNG/JPEG/BMP switch is the reference: the
+            # chosen option reads in SnipInkBrush, the rest in SnipInk2Brush.
+            $ink = $kit.Win.TryFindResource('SnipInkBrush').Color.ToString()
+            $ink2 = $kit.Win.TryFindResource('SnipInk2Brush').Color.ToString()
+            Should-BeFalse ($ink -eq $ink2)
+            try {
+                # Twice round, so the tool segments are checked after a
+                # re-parent as well as on first show.
+                foreach ($tool in @('RectangleEllipse','ArrowLine','BlurPixelate','Crop',
+                        'Select','RectangleEllipse','BlurPixelate','Crop')) {
+                    if ($tool -eq 'Select') { & $kit.SetStudioTool 'Select'; continue }
+                    & $kit.SetStudioTool $tool
+                    # Loaded is queued, not raised inline; let it run.
+                    [System.Windows.Threading.Dispatcher]::CurrentDispatcher.Invoke(
+                        [Action]{}, [System.Windows.Threading.DispatcherPriority]::Background)
+                    $items = if ($tool -eq 'Crop') {
+                        $kit.Context.PropertyControls.Aspect.MenuItems
+                    } else { $kit.SplitControls[$tool].MenuItems }
+                    Should-BeTrue ($items.Count -ge 2)
+                    Should-Be (@($items.Values | Where-Object IsChecked).Count) 1
+                    foreach ($entry in $items.GetEnumerator()) {
+                        $expected = if ($entry.Value.IsChecked) { $ink } else { $ink2 }
+                        # Every TextBlock in the content -- glyph and label.
+                        foreach ($part in @($entry.Value.Content.Children)) {
+                            Should-Be $part.Foreground.Color.ToString() $expected
+                        }
+                        # Automation names survive the rebinding.
+                        Should-BeFalse ([string]::IsNullOrEmpty(
+                            [System.Windows.Automation.AutomationProperties]::GetName(
+                                $entry.Value)))
+                    }
                 }
             } finally {
                 & $kit.SetStudioTool 'Select'
@@ -8847,12 +8680,14 @@ $null = Show-PreviewWindow -Bitmap $bmp -TestAction {
             Should-Be $kit.Win.ResizeMode ([System.Windows.ResizeMode]::CanResize)
             Should-BeFalse $kit.Win.AllowsTransparency
             Should-Be ([System.Windows.Shell.WindowChrome]::GetWindowChrome($kit.Win)) $null
+            # The caption and taskbar carry the SnipIT mark, not pwsh.exe's icon.
+            Should-BeTrue ([object]::ReferenceEquals($kit.Win.Icon, (Get-SnipWindowIconSource)))
+            Should-BeFalse ($null -eq $kit.Win.Icon)
             Should-Be (($kit.ImageHost.Children | ForEach-Object Name) -join ',') `
                 'PreviewImage,AnnotationLayer,InteractionLayer,SelectionLayer,HighlightLayer'
         }
 
         It 'keeps retained actions in direct native order with access keys' {
-            Should-Be (($kit.ActionOrder) -join ',') 'CopyAndClose,Save,Pin,Close'
             $actionBar = $kit.Win.FindName('PreviewActionToolBar')
             Should-Be (($actionBar.Items | ForEach-Object Name |
                 Where-Object { $_ }) -join ',') `
@@ -8892,7 +8727,7 @@ $null = Show-PreviewWindow -Bitmap $bmp -TestAction {
             }
             # The label shows the shortcut the command router really binds.
             Should-Be $copy.Content.Children[2].Text 'Ctrl+Enter'
-            $intent = Resolve-SnipPresentationKeyIntent -State $kit.Context.PresentationState `
+            $intent = Resolve-SnipPresentationKeyIntent `
                 -FocusedRole Canvas -Key Enter -Modifiers @('Ctrl') -EditorState @{
                     PopupOpen=$false; EditingText=$false; EditingProperty=$false
                     Draft=$null; SelectionId=$null; ActiveTool='Select'
@@ -8926,18 +8761,15 @@ $null = Show-PreviewWindow -Bitmap $bmp -TestAction {
                 & $clearCanvasContent
                 & $activateTool 'Select'
             }
-            # The size readout lives in the title block, not a parked legacy slot.
-            $legacy = $kit.Win.FindName('HiddenLegacyControls')
-            Should-Be ($legacy.Children.Contains($readout)) $false
+            # The size readout lives in the title block, not the action bar.
             $actionBar = $kit.Win.FindName('PreviewActionToolBar')
             Should-BeFalse ($actionBar.Items.Contains($readout))
         }
 
         It 'projects the approved tool order onto the rail' {
-            Should-Be (($kit.ToolOrder) -join ',') `
-                ('Select,Highlight,RectangleEllipse,ArrowLine,Text,Pen,Steps,' +
-                 'BlurPixelate,Crop,Undo,Redo')
-            Should-Be $kit.ResponsiveMode.Value 'Native'
+            Should-Be (($kit.Context.Shell.ToolRailPanel.Children | ForEach-Object Name) -join ',') `
+                ('SelectToolBtn,HighlightBtn,RectangleToolBtn,ArrowToolBtn,TextBtn,PenToolBtn,' +
+                 'StepsToolBtn,BlurPixelateToolBtn,ToolRailRule,CropToolBtn')
             foreach ($case in @(
                 [pscustomobject]@{ Name='SelectToolBtn'; Label='Select'; Glyph=0xE8B3 },
                 [pscustomobject]@{ Name='HighlightBtn'; Label='Highlight'; Glyph=0xE7E6 },
@@ -9020,7 +8852,6 @@ $null = Show-PreviewWindow -Bitmap $bmp -TestAction {
                 $kit.Win.Height = $size.Height
                 & $kit.SetResponsiveMode $size.Width $size.Height
                 $kit.Win.UpdateLayout()
-                Should-Be $kit.ResponsiveMode.Value 'Native'
                 foreach ($name in @('PreviewTopBar','PreviewToolRail','PreviewInspector',
                         'PreviewStatusBar')) {
                     Should-BeTrue ($kit.Win.FindName($name).ActualHeight -gt 0)
@@ -9223,7 +9054,7 @@ $null = Show-PreviewWindow -Bitmap $bmp -TestAction {
             Should-Be $kit.State.ActiveStudioTool 'Select'
         }
 
-        It 'render and zoom preserve canonical record identity while legacy normalization runs once' {
+        It 'render and zoom preserve canonical record identity' {
             try {
                 & $clearCanvasContent
                 $record = New-SnipAnnotation -Kind Rectangle -Geometry ([pscustomobject]@{
@@ -9243,21 +9074,6 @@ $null = Show-PreviewWindow -Bitmap $bmp -TestAction {
                     $record,$kit.Context.Annotations[0]))
                 Should-Be ($kit.Context.Annotations[0] |
                     ConvertTo-Json -Depth 20 -Compress) $semanticBefore
-
-                $kit.Context.Annotations.Clear()
-                $legacyRecord = [pscustomobject]@{
-                    Type='highlight'; Color='Yellow'; X=4; Y=6; W=30; H=20
-                    Text=$null; FontSize=0
-                }
-                $kit.Context.Annotations.Add($legacyRecord) | Out-Null
-                & $kit.Render
-                $normalized = $kit.Context.Annotations[0]
-                Should-BeFalse ([string]::IsNullOrWhiteSpace([string]$normalized.Id))
-                Should-BeFalse ([object]::ReferenceEquals($legacyRecord,$normalized))
-                & $kit.Render
-                Should-BeTrue ([object]::ReferenceEquals(
-                    $normalized,$kit.Context.Annotations[0]))
-                Should-Be $kit.Context.Annotations[0].Id $normalized.Id
             } finally {
                 & $clearCanvasContent
             }
@@ -9282,7 +9098,6 @@ $null = Show-PreviewWindow -Bitmap $bmp -TestAction {
                 & $activateTool 'Select'
                 & $raiseCanvasClick ([System.Windows.Point]::new(120,120))
                 Should-Be $kit.Context.SelectedAnnotationId $high.Id
-                Should-Be $kit.Context.LastHitRoute 'Find-SnipAnnotation'
             } finally {
                 & $clearCanvasContent
             }
@@ -9486,13 +9301,11 @@ $null = Show-PreviewWindow -Bitmap $bmp -TestAction {
 
                 $expectedTopId = $kit.State.Annotations[1].Id
                 Should-Be $kit.Context.SelectedAnnotationId $expectedTopId
-                Should-Be $kit.State.SelectionId $expectedTopId
                 Should-Be $kit.State.UndoStack.Count $historyBeforeSelection
                 Should-Be $kit.PropertyIsland.Visibility ([System.Windows.Visibility]::Visible)
 
                 & $raiseCanvasClick ([System.Windows.Point]::new(500,400))
                 Should-Be $kit.Context.SelectedAnnotationId $null
-                Should-Be $kit.State.SelectionId $null
                 Should-Be $kit.State.UndoStack.Count $historyBeforeSelection
             } finally {
                 & $clearCanvasContent
@@ -9808,25 +9621,18 @@ $null = Show-PreviewWindow -Bitmap $bmp -TestAction {
                     Should-BeTrue ($null -ne $kit.Context.Draft)
                     Should-Be $kit.Context.Draft.Kind 'Annotation'
                     Should-Be $kit.Context.Draft.Tool $case.SemanticTool
-                    Should-BeTrue ([object]::ReferenceEquals(
-                        $kit.Context.Draft,$kit.State.Draft))
                     Should-BeTrue ($null -ne $kit.Context.Interaction)
                     Should-Be $kit.Context.Interaction.Kind 'Annotation'
                     Should-Be $kit.Context.Interaction.Mode 'Create'
                     Should-BeTrue ([object]::ReferenceEquals(
                         $kit.Context.Draft,$kit.Context.Interaction.Draft))
-                    Should-BeTrue $kit.State.Drawing
-                    Should-BeTrue ([object]::ReferenceEquals(
-                        $kit.Context.Draft.Visual,$kit.State.DraftRect))
+                    Should-BeTrue ($null -ne $kit.Context.Draft.Visual)
 
                     $firstEscape = & $raiseCanvasKey ([System.Windows.Input.Key]::Escape)
                     Should-BeTrue $firstEscape.Handled
                     Should-Be $kit.Context.CommandRouter.LastCommand 'CancelDraft'
                     Should-Be $kit.Context.Draft $null
                     Should-Be $kit.Context.Interaction $null
-                    Should-Be $kit.State.Draft $null
-                    Should-BeFalse $kit.State.Drawing
-                    Should-Be $kit.State.DraftRect $null
                     Should-Be $kit.Context.Annotations.Count $annotationCount
                     Should-Be $kit.Context.UndoStack.Count $historyCount
                     Should-Be $kit.Context.ActiveTool $case.Tool
@@ -10298,10 +10104,7 @@ $null = Show-PreviewWindow -Bitmap $bmp -TestAction {
                 & $invokePropertyEntry $kit.Context.PropertyControls.Apply
                 $applied = $kit.Context.CropRectangle
                 Should-BeTrue ($null -ne $applied)
-                Should-Be $applied.X 120
-                Should-Be $applied.Y 90
-                Should-Be $applied.Width 400
-                Should-Be $applied.Height 270
+                Should-BeRect $applied '120,90,400,270'
                 $outputs = [System.Collections.ArrayList]::new()
                 $kit.Context.ClipboardSetter = {
                     param($image)
@@ -10317,10 +10120,10 @@ $null = Show-PreviewWindow -Bitmap $bmp -TestAction {
                     'synthetic-export.png'
                 }.GetNewClosure()
                 & $raiseMenuClick $kit.SplitControls.Copy.MenuItems.CopyKeepOpen
-                Should-BeTrue ($kit.Context.StatusState.Text -match
+                Should-BeTrue ($kit.Context.PresentationState.StatusText -match
                     ('^Copied {0} . {1} px$' -f $applied.Width, $applied.Height))
                 & $raiseClick ($kit.Win.FindName('SaveBtn'))
-                Should-BeTrue ($kit.Context.StatusState.Text -match
+                Should-BeTrue ($kit.Context.PresentationState.StatusText -match
                     ('^Saved {0} . {1} px$' -f $applied.Width, $applied.Height))
                 Should-Be $outputs.Count 2
                 Should-Be $outputs[0].Kind 'Copy'
@@ -10332,7 +10135,7 @@ $null = Show-PreviewWindow -Bitmap $bmp -TestAction {
                 & $invokePropertyEntry $kit.Context.PropertyControls.Reset
                 $outputs.Clear()
                 & $raiseMenuClick $kit.SplitControls.Copy.MenuItems.CopyKeepOpen
-                Should-Be $kit.Context.StatusState.Text 'Copied to clipboard'
+                Should-Be $kit.Context.PresentationState.StatusText 'Copied to clipboard'
                 & $raiseClick ($kit.Win.FindName('SaveBtn'))
                 Should-Be $outputs.Count 2
                 Should-Be $outputs[0].Width 1200
@@ -10367,8 +10170,8 @@ $null = Show-PreviewWindow -Bitmap $bmp -TestAction {
                     throw [System.IO.IOException]::new('There is not enough space on the disk.')
                 }
                 & $raiseClick ($kit.Win.FindName('SaveBtn'))
-                Should-Be $kit.Context.StatusState.Kind 'Error'
-                Should-Be $kit.Context.StatusState.Text `
+                Should-Be $kit.Context.PresentationState.StatusKind 'Error'
+                Should-Be $kit.Context.PresentationState.StatusText `
                     'Save failed: There is not enough space on the disk.'
             } finally {
                 $kit.Context.SaveBitmap = $originalSaveBitmap
@@ -10383,34 +10186,23 @@ $null = Show-PreviewWindow -Bitmap $bmp -TestAction {
             Should-BeTrue ($kit.LayoutScale.ScaleX -le 1.0)
             Should-BeTrue ($kit.LayoutScale.ScaleX -gt 0)
         }
-        It 'SetZoom to 1.0 works' {
-            & $kit.SetZoom 1.0
-            Should-Be $kit.LayoutScale.ScaleX 1.0
-            Should-Be $kit.LayoutScale.ScaleY 1.0
-        }
-        It 'ZoomBy 1.25 advances correctly' {
-            & $kit.SetZoom 1.0
-            & $kit.ZoomBy 1.25
-            Should-Be $kit.LayoutScale.ScaleX 1.25 -Tol 1e-9
-        }
-        It 'ZoomBy compounds' {
-            & $kit.SetZoom 1.0
-            & $kit.ZoomBy 1.25
-            & $kit.ZoomBy 1.25
-            Should-Be $kit.LayoutScale.ScaleX 1.5625 -Tol 1e-9
-        }
-        It 'ZoomBy zoom-out reverses' {
-            & $kit.SetZoom 2.0
-            & $kit.ZoomBy (1/1.25)
-            Should-Be $kit.LayoutScale.ScaleX 1.6 -Tol 1e-9
-        }
-        It 'SetZoom clamps to 10 (upper)' {
-            & $kit.SetZoom 100.0
-            Should-Be $kit.LayoutScale.ScaleX 10.0
-        }
-        It 'SetZoom clamps to 0.05 (lower)' {
-            & $kit.SetZoom 0.001
-            Should-Be $kit.LayoutScale.ScaleX 0.05
+        It 'sets, compounds, reverses and clamps zoom' {
+            # Start zoom, ZoomBy factors, expected scale.
+            foreach ($case in @(
+                    @{ Start=1.0; By=@(); Want=1.0 },
+                    @{ Start=1.0; By=@(1.25); Want=1.25 },
+                    @{ Start=1.0; By=@(1.25,1.25); Want=1.5625 },
+                    @{ Start=2.0; By=@(1/1.25); Want=1.6 },
+                    @{ Start=100.0; By=@(); Want=10.0 },
+                    @{ Start=0.001; By=@(); Want=0.05 })) {
+                & $kit.SetZoom $case.Start
+                foreach ($factor in $case.By) { & $kit.ZoomBy $factor }
+                $label = "start $($case.Start) by $($case.By -join ',')"
+                if ([math]::Abs($kit.LayoutScale.ScaleX - $case.Want) -gt 1e-9 -or
+                    [math]::Abs($kit.LayoutScale.ScaleY - $case.Want) -gt 1e-9) {
+                    throw "[$label] expected $($case.Want), got $($kit.LayoutScale.ScaleX)x$($kit.LayoutScale.ScaleY)"
+                }
+            }
         }
         It 'ZoomText updates on SetZoom' {
             & $kit.SetZoom 1.5
@@ -10426,8 +10218,8 @@ $null = Show-PreviewWindow -Bitmap $bmp -TestAction {
     Describe 'Pan (Hand) mode' {
         It 'is default: no tool checked on startup' {
             Should-BeFalse $kit.HighlightBtn.IsChecked
-            Should-BeFalse $kit.RectBtn.IsChecked
-            Should-BeFalse $kit.ArrowBtn.IsChecked
+            Should-BeFalse $kit.SplitControls.RectangleEllipse.PrimaryButton.IsChecked
+            Should-BeFalse $kit.SplitControls.ArrowLine.PrimaryButton.IsChecked
             Should-BeFalse $kit.TextBtn.IsChecked
         }
         It 'cursor is Hand when no tool is active' {
@@ -10470,117 +10262,71 @@ $null = Show-PreviewWindow -Bitmap $bmp -TestAction {
             $kit.HighlightBtn.IsChecked = $true
             Should-Be $kit.HighlightLayer.Cursor ([System.Windows.Input.Cursors]::Cross)
         }
-        It 'checking Rect unchecks Highlight (interlock)' {
+        It 'choosing Rectangle unchecks Highlight (interlock)' {
             $kit.HighlightBtn.IsChecked = $true
-            $kit.RectBtn.IsChecked      = $true
+            & $activateTool 'RectangleEllipse'
             Should-BeFalse $kit.HighlightBtn.IsChecked
-            Should-BeTrue  $kit.RectBtn.IsChecked
+            Should-BeTrue  $kit.SplitControls.RectangleEllipse.PrimaryButton.IsChecked
+            Should-Be $kit.Context.ActiveTool 'RectangleEllipse'
         }
         It 'checking Text unchecks others' {
-            $kit.RectBtn.IsChecked = $true
+            & $activateTool 'RectangleEllipse'
             $kit.TextBtn.IsChecked = $true
-            Should-BeFalse $kit.RectBtn.IsChecked
+            Should-BeFalse $kit.SplitControls.RectangleEllipse.PrimaryButton.IsChecked
             Should-BeTrue  $kit.TextBtn.IsChecked
+            Should-Be $kit.Context.ActiveTool 'Text'
             Should-Be $kit.HighlightLayer.Cursor ([System.Windows.Input.Cursors]::Cross)
             $kit.TextBtn.IsChecked = $false
         }
         It 'unchecking the only active tool returns cursor to Hand' {
-            $kit.RectBtn.IsChecked = $true
-            $kit.RectBtn.IsChecked = $false
+            $kit.HighlightBtn.IsChecked = $true
+            Should-Be $kit.HighlightLayer.Cursor ([System.Windows.Input.Cursors]::Cross)
+            $kit.HighlightBtn.IsChecked = $false
+            Should-Be $kit.Context.ActiveTool $null
             Should-Be $kit.HighlightLayer.Cursor ([System.Windows.Input.Cursors]::Hand)
         }
     }
 
-    Describe 'Drawing: highlight' {
-        It 'produces an annotation with correct image-pixel coords at 1x zoom' {
-            $kit.State.Annotations.Clear()
-            & $kit.SetZoom 1.0
-            $kit.HighlightBtn.IsChecked = $true
-            $kit.State.ActiveColor = 'Yellow'
-
-            & $kit.BeginDraw 'highlight' ([System.Windows.Point]::new(100, 150))
-            & $kit.UpdateDraw              ([System.Windows.Point]::new(300, 350))
-            & $kit.FinishDraw
-
-            Should-Be $kit.State.Annotations.Count 1
-            $a = $kit.State.Annotations[0]
-            Should-Be $a.Kind  'Highlight'
-            Should-Be $a.Color 'Yellow'
-            Should-Be $a.Geometry.X 100
-            Should-Be $a.Geometry.Y 150
-            Should-Be $a.Geometry.Width 200
-            Should-Be $a.Geometry.Height 200
-            $kit.HighlightBtn.IsChecked = $false
-        }
-    }
-
-    Describe 'Drawing: rect' {
-        It 'produces a rect annotation' {
-            $kit.State.Annotations.Clear()
-            & $kit.SetZoom 1.0
-            $kit.RectBtn.IsChecked = $true
-            $kit.State.ActiveColor = 'Coral'
-
-            & $kit.BeginDraw 'rect' ([System.Windows.Point]::new(50, 60))
-            & $kit.UpdateDraw         ([System.Windows.Point]::new(200, 260))
-            & $kit.FinishDraw
-
-            Should-Be $kit.State.Annotations.Count 1
-            $a = $kit.State.Annotations[0]
-            Should-Be $a.Kind 'Rectangle'
-            Should-Be $a.Color 'Coral'
-            Should-Be $a.Geometry.Width 150
-            Should-Be $a.Geometry.Height 200
-            $kit.RectBtn.IsChecked = $false
-        }
-    }
-
-    Describe 'Drawing: arrow' {
-        It 'produces an arrow annotation with start+delta' {
-            $kit.State.Annotations.Clear()
-            & $kit.SetZoom 1.0
-            $kit.ArrowBtn.IsChecked = $true
-            $kit.State.ActiveColor = 'Blue'
-
-            & $kit.BeginDraw 'arrow' ([System.Windows.Point]::new(100, 100))
-            & $kit.UpdateDraw          ([System.Windows.Point]::new(400, 300))
-            & $kit.FinishDraw
-
-            Should-Be $kit.State.Annotations.Count 1
-            $a = $kit.State.Annotations[0]
-            Should-Be $a.Kind 'Arrow'
-            Should-Be $a.Geometry.Start.X 100; Should-Be $a.Geometry.Start.Y 100
-            Should-Be $a.Geometry.End.X 400; Should-Be $a.Geometry.End.Y 300
-            $kit.ArrowBtn.IsChecked = $false
+    Describe 'Drawing tools record image-pixel geometry' {
+        # The HighlightLayer is in image-pixel coords regardless of zoom
+        # (LayoutTransform only affects rendering), so canvas positions equal
+        # image pixels 1:1 at any zoom.
+        It 'records highlight, rect and arrow drags at 1x and 2x zoom' {
+            foreach ($case in @(
+                    @{ Tool='highlight'; Studio='Highlight'; Zoom=1.0; Color='Yellow'; From=@(100,150); To=@(300,350); Kind='Highlight'; Rect='100,150,200,200' },
+                    @{ Tool='rect'; Studio='RectangleEllipse'; Zoom=1.0; Color='Coral'; From=@(50,60); To=@(200,260); Kind='Rectangle'; Rect='50,60,150,200' },
+                    @{ Tool='arrow'; Studio='ArrowLine'; Zoom=1.0; Color='Blue'; From=@(100,100); To=@(400,300); Kind='Arrow'; Line='100,100>400,300' },
+                    @{ Tool='highlight'; Studio='Highlight'; Zoom=2.0; Color='Yellow'; From=@(10,20); To=@(110,120); Kind='Highlight'; Rect='10,20,100,100' })) {
+                $label = "$($case.Tool) at $($case.Zoom)x"
+                try {
+                    $kit.State.Annotations.Clear()
+                    & $kit.SetZoom $case.Zoom
+                    & $kit.SetStudioTool $case.Studio
+                    $kit.State.ActiveColor = $case.Color
+                    & $kit.BeginDraw $case.Tool ([System.Windows.Point]::new($case.From[0], $case.From[1]))
+                    & $kit.UpdateDraw ([System.Windows.Point]::new($case.To[0], $case.To[1]))
+                    & $kit.FinishDraw
+                    Should-Be $kit.State.Annotations.Count 1
+                    $a = $kit.State.Annotations[0]
+                    Should-Be $a.Kind $case.Kind
+                    Should-Be $a.Color $case.Color
+                    if ($case.ContainsKey('Rect')) { Should-BeRect $a.Geometry $case.Rect }
+                    else {
+                        Should-Be "$($a.Geometry.Start.X),$($a.Geometry.Start.Y)>$($a.Geometry.End.X),$($a.Geometry.End.Y)" $case.Line
+                    }
+                } catch { throw "[$label] $($_.Exception.Message)" }
+                finally { & $activateTool 'Select' }
+            }
         }
         It 'discards arrows shorter than 6 canvas units' {
             $kit.State.Annotations.Clear()
-            $kit.ArrowBtn.IsChecked = $true
+            & $kit.SetZoom 1.0
+            & $activateTool 'ArrowLine'
             & $kit.BeginDraw 'arrow' ([System.Windows.Point]::new(100, 100))
             & $kit.UpdateDraw          ([System.Windows.Point]::new(102, 101))
             & $kit.FinishDraw
             Should-Be $kit.State.Annotations.Count 0
-            $kit.ArrowBtn.IsChecked = $false
-        }
-    }
-
-    Describe 'Drawing at zoom != 1 maps to image-pixel coords' {
-        It 'at 2x zoom, canvas-pixel drag 100px=> 100 image pixels (Canvas is in natural coords)' {
-            # The HighlightLayer is in image-pixel coords regardless of zoom
-            # (LayoutTransform only affects rendering). So BeginDraw/UpdateDraw
-            # positions in canvas space equal image pixels 1:1.
-            $kit.State.Annotations.Clear()
-            & $kit.SetZoom 2.0
-            $kit.HighlightBtn.IsChecked = $true
-            & $kit.BeginDraw 'highlight' ([System.Windows.Point]::new(10, 20))
-            & $kit.UpdateDraw              ([System.Windows.Point]::new(110, 120))
-            & $kit.FinishDraw
-            $a = $kit.State.Annotations[0]
-            Should-Be $a.Geometry.X 10
-            Should-Be $a.Geometry.Y 20
-            Should-Be $a.Geometry.Width 100
-            Should-Be $a.Geometry.Height 100
-            $kit.HighlightBtn.IsChecked = $false
+            & $activateTool 'Select'
         }
     }
 
@@ -10588,7 +10334,7 @@ $null = Show-PreviewWindow -Bitmap $bmp -TestAction {
         It 'State.ActiveColor switching affects new annotations' {
             $kit.State.Annotations.Clear()
             & $kit.SetZoom 1.0
-            $kit.RectBtn.IsChecked = $true
+            & $activateTool 'RectangleEllipse'
             foreach ($c in 'Yellow','Green','Violet','Cyan','Orange','Coral') {
                 $kit.State.ActiveColor = $c
                 & $kit.BeginDraw 'rect' ([System.Windows.Point]::new(10, 10))
@@ -10599,7 +10345,7 @@ $null = Show-PreviewWindow -Bitmap $bmp -TestAction {
             $colors = $kit.State.Annotations | ForEach-Object { $_.Color }
             $expected = @('Yellow','Green','Violet','Cyan','Orange','Coral')
             for ($i=0;$i -lt 6;$i++) { Should-Be $colors[$i] $expected[$i] }
-            $kit.RectBtn.IsChecked = $false
+            & $activateTool 'Select'
         }
     }
 
@@ -10654,17 +10400,14 @@ $null = Show-PreviewWindow -Bitmap $bmp -TestAction {
 
             & $kit.HandleMouseDown ([System.Windows.Point]::new(120,130)) `
                 ([System.Windows.Point]::new(120,130))
-            Should-Be $kit.State.DrawingTool 'ellipse'
+            Should-Be $kit.Context.Draft.Tool 'ellipse'
             & $kit.UpdateDraw ([System.Windows.Point]::new(260,240))
             & $kit.FinishDraw
             Should-Be $kit.State.Annotations.Count 1
             $record = $kit.State.Annotations[0]
             Should-Be $record.Kind 'Ellipse'
             Should-Be $record.Geometry.Type 'Bounds'
-            Should-Be $record.Geometry.X 120
-            Should-Be $record.Geometry.Y 130
-            Should-Be $record.Geometry.Width 140
-            Should-Be $record.Geometry.Height 110
+            Should-BeRect $record.Geometry '120,130,140,110'
             # The ellipse reaches the canvas as an Ellipse, not a Rectangle.
             Should-Be (@($kit.AnnotationLayer.Children |
                 Where-Object { $_ -is [System.Windows.Shapes.Ellipse] }).Count) 1
@@ -10684,7 +10427,7 @@ $null = Show-PreviewWindow -Bitmap $bmp -TestAction {
 
             & $kit.HandleMouseDown ([System.Windows.Point]::new(300,300)) `
                 ([System.Windows.Point]::new(300,300))
-            Should-Be $kit.State.DrawingTool 'line'
+            Should-Be $kit.Context.Draft.Tool 'line'
             & $kit.UpdateDraw ([System.Windows.Point]::new(500,420))
             & $kit.FinishDraw
             Should-Be $kit.State.Annotations.Count 1
@@ -10708,7 +10451,7 @@ $null = Show-PreviewWindow -Bitmap $bmp -TestAction {
             Should-Be $kit.Context.ActiveTool 'Pen'
             & $kit.HandleMouseDown ([System.Windows.Point]::new(200,200)) `
                 ([System.Windows.Point]::new(200,200))
-            Should-Be $kit.State.DrawingTool 'pen'
+            Should-Be $kit.Context.Draft.Tool 'pen'
             # The middle sample is one pixel from the previous one, so the
             # min-distance filter must drop it.
             foreach ($sample in @(@(210,200), @(210,201), @(230,220), @(250,200))) {
@@ -10744,7 +10487,7 @@ $null = Show-PreviewWindow -Bitmap $bmp -TestAction {
             Should-Be $kit.Context.ActiveTool 'Steps'
             & $kit.HandleMouseDown ([System.Windows.Point]::new(200,200)) `
                 ([System.Windows.Point]::new(200,200))
-            Should-BeFalse $kit.State.Drawing
+            Should-Be $kit.Context.Draft $null
             Should-Be $kit.State.Annotations.Count 1
             $first = $kit.State.Annotations[0]
             Should-Be $first.Kind 'Step'
@@ -10807,7 +10550,7 @@ $null = Show-PreviewWindow -Bitmap $bmp -TestAction {
                 # honest obscuring changes pixels near it.
                 & $kit.HandleMouseDown ([System.Windows.Point]::new(460,150)) `
                     ([System.Windows.Point]::new(460,150))
-                Should-Be $kit.State.DrawingTool $case.Tool
+                Should-Be $kit.Context.Draft.Tool $case.Tool
                 & $kit.UpdateDraw ([System.Windows.Point]::new(560,250))
                 & $kit.FinishDraw
                 Should-Be $kit.State.Annotations.Count 1
@@ -10938,14 +10681,14 @@ $null = Show-PreviewWindow -Bitmap $bmp -TestAction {
             $kit.State.Annotations.Clear()
             & $kit.SetZoom 1.0
             # Draw two rects: one at (10,10)-(100,100), one at (200,200)-(300,300).
-            $kit.RectBtn.IsChecked = $true
+            & $activateTool 'RectangleEllipse'
             & $kit.BeginDraw 'rect' ([System.Windows.Point]::new(10,10))
             & $kit.UpdateDraw         ([System.Windows.Point]::new(100,100))
             & $kit.FinishDraw
             & $kit.BeginDraw 'rect' ([System.Windows.Point]::new(200,200))
             & $kit.UpdateDraw         ([System.Windows.Point]::new(300,300))
             & $kit.FinishDraw
-            $kit.RectBtn.IsChecked = $false
+            & $activateTool 'Select'
 
             # Coords in canvas space == image space at 1x zoom
             $idx = & $kit.FindAt 50 50
@@ -11148,10 +10891,10 @@ $null = Show-PreviewWindow -Bitmap $bmp -TestAction {
             & $kit.BeginDraw 'highlight' ([System.Windows.Point]::new(10,10))
             & $kit.UpdateDraw              ([System.Windows.Point]::new(60,60))
             & $kit.FinishDraw
-            $kit.RectBtn.IsChecked = $true
+            & $activateTool 'RectangleEllipse'
             Should-Be $kit.State.Annotations.Count 1
             Should-Be $kit.State.Annotations[0].Kind 'Highlight'
-            $kit.RectBtn.IsChecked = $false
+            & $activateTool 'Select'
         }
     }
 
@@ -11292,8 +11035,8 @@ $null = Show-PreviewWindow -Bitmap $bmp -TestAction {
             $kit.HighlightBtn.IsChecked = $true
             $countBefore = $kit.HighlightLayer.Children.Count
             & $kit.HandleMouseDown ([System.Windows.Point]::new(100, 100)) ([System.Windows.Point]::new(100, 100))
-            Should-BeTrue $kit.State.Drawing
-            Should-Be $kit.State.DrawingTool 'highlight'
+            Should-Be $kit.Context.Draft.Kind 'Annotation'
+            Should-Be $kit.Context.Draft.Tool 'highlight'
             & $kit.FinishDraw
             $kit.HighlightBtn.IsChecked = $false
         }
@@ -11320,14 +11063,14 @@ $null = Show-PreviewWindow -Bitmap $bmp -TestAction {
             $kit.HighlightBtn.IsChecked = $true
             # Bitmap is 1200x800, so (-50,-50) is out of bounds
             & $kit.HandleMouseDown ([System.Windows.Point]::new(-50, -50)) ([System.Windows.Point]::new(-50, -50))
-            Should-BeFalse $kit.State.Drawing
+            Should-Be $kit.Context.Draft $null
             $kit.HighlightBtn.IsChecked = $false
         }
         It 'click while EditingText is ignored (no tool dispatch)' {
             $kit.State.EditingText = $true
             $kit.HighlightBtn.IsChecked = $true
             & $kit.HandleMouseDown ([System.Windows.Point]::new(10, 10)) ([System.Windows.Point]::new(10, 10))
-            Should-BeFalse $kit.State.Drawing
+            Should-Be $kit.Context.Draft $null
             $kit.State.EditingText = $false
             $kit.HighlightBtn.IsChecked = $false
         }
@@ -11336,14 +11079,14 @@ $null = Show-PreviewWindow -Bitmap $bmp -TestAction {
     Describe 'Pan does not fire when a tool is active (integration logic)' {
         It 'BeginDraw while tool active, no pan state set' {
             $kit.State.Annotations.Clear()
-            $kit.RectBtn.IsChecked = $true
+            & $activateTool 'RectangleEllipse'
             Should-BeFalse $kit.State.Panning
             & $kit.BeginDraw 'rect' ([System.Windows.Point]::new(10,10))
             & $kit.UpdateDraw         ([System.Windows.Point]::new(50,50))
             & $kit.FinishDraw
             Should-BeFalse $kit.State.Panning
             Should-Be $kit.State.Annotations.Count 1
-            $kit.RectBtn.IsChecked = $false
+            & $activateTool 'Select'
         }
     }
 

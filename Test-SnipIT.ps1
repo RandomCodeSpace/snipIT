@@ -1,4 +1,5 @@
-# Cross-platform tests for SnipIT pure logic. No Pester dependency.
+# Cross-platform tests for SnipIT's portable Core and Presentation regions.
+# No Pester dependency.
 # Run: pwsh -NoProfile -File ./Test-SnipIT.ps1
 $ErrorActionPreference = 'Stop'
 
@@ -32,139 +33,70 @@ function ShouldBe { param($Actual, $Expected)
 }
 function ShouldBeTrue  { param($Value) if (-not $Value) { throw 'Expected $true' } }
 function ShouldBeFalse { param($Value) if ($Value)      { throw 'Expected $false' } }
+# Runs $Body once per case; a failure names the case (its Name, or its values).
+function Format-TestCase { param($Case)
+    if ($Case -is [hashtable] -and $Case.Name) { return $Case.Name }
+    (@($Case) | ForEach-Object {
+        if ($_ -isnot [hashtable]) { "$_" } else {
+            $table = $_
+            '{' + (@($table.Keys | Sort-Object | ForEach-Object { "$_=$($table[$_])" }) -join ';') + '}'
+        }
+    }) -join ' '
+}
+function ForEachCase { param([object[]]$Cases, [scriptblock]$Body)
+    foreach ($__case in $Cases) {
+        try { & $Body $__case } catch { throw "[$(Format-TestCase $__case)] $($_.Exception.Message)" }
+    }
+}
 
 Describe 'Get-DragRectangle'
-It 'normalizes when current is bottom-right of anchor' {
-    $r = Get-DragRectangle -AnchorX 10 -AnchorY 20 -CurrentX 100 -CurrentY 200
-    ShouldBe $r.X 10; ShouldBe $r.Y 20
-    ShouldBe $r.Width 90; ShouldBe $r.Height 180
-}
-It 'normalizes when current is top-left of anchor' {
-    $r = Get-DragRectangle -AnchorX 100 -AnchorY 200 -CurrentX 10 -CurrentY 20
-    ShouldBe $r.X 10; ShouldBe $r.Y 20
-    ShouldBe $r.Width 90; ShouldBe $r.Height 180
-}
-It 'normalizes when current is top-right of anchor' {
-    $r = Get-DragRectangle -AnchorX 10 -AnchorY 200 -CurrentX 100 -CurrentY 20
-    ShouldBe $r.X 10; ShouldBe $r.Y 20
-    ShouldBe $r.Width 90; ShouldBe $r.Height 180
-}
-It 'returns zero size when anchor equals current' {
-    $r = Get-DragRectangle -AnchorX 50 -AnchorY 50 -CurrentX 50 -CurrentY 50
-    ShouldBe $r.Width 0; ShouldBe $r.Height 0
-}
-It 'handles negative coordinates from a left-side secondary monitor' {
-    $r = Get-DragRectangle -AnchorX -100 -AnchorY 50 -CurrentX -300 -CurrentY 250
-    ShouldBe $r.X -300; ShouldBe $r.Y 50
-    ShouldBe $r.Width 200; ShouldBe $r.Height 200
+It 'normalizes every drag direction, including a negative left-side monitor' {
+    ForEachCase @(
+        # anchor x,y   current x,y   expected x,y,width,height
+        @(10, 20,      100, 200,     '10,20,90,180'),
+        @(100, 200,    10, 20,       '10,20,90,180'),
+        @(10, 200,     100, 20,      '10,20,90,180'),
+        @(50, 50,      50, 50,       '50,50,0,0'),
+        @(-100, 50,    -300, 250,    '-300,50,200,200')
+    ) {
+        param($c)
+        $r = Get-DragRectangle -AnchorX $c[0] -AnchorY $c[1] -CurrentX $c[2] -CurrentY $c[3]
+        ShouldBe "$($r.X),$($r.Y),$($r.Width),$($r.Height)" $c[4]
+    }
 }
 
 Describe 'Test-IsClickVsDrag'
-It 'reports click when both deltas under default threshold' {
-    ShouldBe (Test-IsClickVsDrag -AnchorX 100 -AnchorY 100 -CurrentX 102 -CurrentY 101) 'click'
-}
-It 'reports click on exact anchor' {
-    ShouldBe (Test-IsClickVsDrag -AnchorX 100 -AnchorY 100 -CurrentX 100 -CurrentY 100) 'click'
-}
-It 'reports drag when x exceeds threshold' {
-    ShouldBe (Test-IsClickVsDrag -AnchorX 100 -AnchorY 100 -CurrentX 110 -CurrentY 101) 'drag'
-}
-It 'reports drag when y exceeds threshold' {
-    ShouldBe (Test-IsClickVsDrag -AnchorX 100 -AnchorY 100 -CurrentX 102 -CurrentY 120) 'drag'
-}
-It 'respects custom threshold (10)' {
-    ShouldBe (Test-IsClickVsDrag -AnchorX 0 -AnchorY 0 -CurrentX 5 -CurrentY 5 -Threshold 10) 'click'
-    ShouldBe (Test-IsClickVsDrag -AnchorX 0 -AnchorY 0 -CurrentX 11 -CurrentY 0 -Threshold 10) 'drag'
-}
-It 'reports drag for negative delta exceeding threshold' {
-    ShouldBe (Test-IsClickVsDrag -AnchorX 100 -AnchorY 100 -CurrentX 80 -CurrentY 100) 'drag'
-}
-
-Describe 'Get-LoupeSourceRect'
-It 'centers source on cursor in middle of screen' {
-    $r = Get-LoupeSourceRect -MouseX 1000 -MouseY 500 -VsX 0 -VsY 0 -VsWidth 1920 -VsHeight 1080 -Size 18
-    ShouldBe $r.X 991; ShouldBe $r.Y 491
-}
-It 'clamps to left edge when cursor at x=0' {
-    $r = Get-LoupeSourceRect -MouseX 0 -MouseY 500 -VsX 0 -VsY 0 -VsWidth 1920 -VsHeight 1080
-    ShouldBe $r.X 0
-}
-It 'clamps to top edge when cursor at y=0' {
-    $r = Get-LoupeSourceRect -MouseX 500 -MouseY 0 -VsX 0 -VsY 0 -VsWidth 1920 -VsHeight 1080
-    ShouldBe $r.Y 0
-}
-It 'clamps to right edge when cursor near max x' {
-    $r = Get-LoupeSourceRect -MouseX 1920 -MouseY 500 -VsX 0 -VsY 0 -VsWidth 1920 -VsHeight 1080 -Size 18
-    ShouldBe $r.X (1920 - 18)
-}
-It 'clamps to bottom edge when cursor near max y' {
-    $r = Get-LoupeSourceRect -MouseX 500 -MouseY 1080 -VsX 0 -VsY 0 -VsWidth 1920 -VsHeight 1080 -Size 18
-    ShouldBe $r.Y (1080 - 18)
-}
-It 'handles negative virtual-screen origin (left monitor)' {
-    $r = Get-LoupeSourceRect -MouseX -500 -MouseY 200 -VsX -1920 -VsY 0 -VsWidth 3840 -VsHeight 1080 -Size 18
-    ShouldBe $r.X 1411
-}
-It 'samples an odd-sized patch by default so one pixel is dead centre' {
-    $r = Get-LoupeSourceRect -MouseX 1000 -MouseY 500 -VsX 0 -VsY 0 -VsWidth 1920 -VsHeight 1080
-    ShouldBe ($r.Size % 2) 1
-    $half = [math]::Floor($r.Size / 2)
-    ShouldBe ($r.X + $half) 1000
-    ShouldBe ($r.Y + $half) 500
-}
-
-Describe 'Get-LoupeMagnification'
-It 'magnifies the shipped loupe by a whole-number factor of 8' {
-    $m = Get-LoupeMagnification
-    ShouldBe $m.Factor 8
-    ShouldBeTrue $m.IsIntegral
-    ShouldBeTrue $m.IsCentred
-}
-It 'reports a fractional viewport-to-source ratio as not integral' {
-    $m = Get-LoupeMagnification -ViewportSize 136 -SourceSize 16
-    ShouldBeFalse $m.IsIntegral
-    ShouldBeFalse $m.IsCentred
-}
-It 'throws when the source size is not positive' {
-    $threw = $false
-    try { Get-LoupeMagnification -ViewportSize 136 -SourceSize 0 } catch { $threw = $true }
-    ShouldBeTrue $threw
-}
-
-Describe 'Get-LoupePosition'
-It 'places loupe to bottom-right when room available' {
-    $p = Get-LoupePosition -MouseX 100 -MouseY 100 -VsX 0 -VsY 0 -VsWidth 1920 -VsHeight 1080
-    ShouldBe $p.X 124; ShouldBe $p.Y 124
-}
-It 'flips loupe to left when near right edge' {
-    $p = Get-LoupePosition -MouseX 1900 -MouseY 100 -VsX 0 -VsY 0 -VsWidth 1920 -VsHeight 1080 -LoupeWidth 170
-    ShouldBeTrue ($p.X -lt 1900)
-}
-It 'flips loupe upward when near bottom edge' {
-    $p = Get-LoupePosition -MouseX 100 -MouseY 1070 -VsX 0 -VsY 0 -VsWidth 1920 -VsHeight 1080 -LoupeHeight 190
-    ShouldBeTrue ($p.Y -lt 1070)
+It 'reports click within the threshold and drag past it on either axis' {
+    ForEachCase @(
+        # anchor x,y  current x,y  threshold  expected
+        @(100, 100,   102, 101,    $null,     'click'),
+        @(100, 100,   100, 100,    $null,     'click'),
+        @(100, 100,   110, 101,    $null,     'drag'),
+        @(100, 100,   102, 120,    $null,     'drag'),
+        @(100, 100,   80, 100,     $null,     'drag'),
+        @(0, 0,       5, 5,        10,        'click'),
+        @(0, 0,       11, 0,       10,        'drag')
+    ) {
+        param($c)
+        $threshold = if ($null -ne $c[4]) { @{ Threshold = $c[4] } } else { @{} }
+        ShouldBe (Test-IsClickVsDrag -AnchorX $c[0] -AnchorY $c[1] `
+            -CurrentX $c[2] -CurrentY $c[3] @threshold) $c[5]
+    }
 }
 
 Describe 'Get-DefaultSnipFilename'
-It 'formats timestamp as snip-yyyyMMdd-HHmmss.png' {
-    $t = [datetime]'2026-04-15T02:46:12'
-    ShouldBe (Get-DefaultSnipFilename -Timestamp $t) 'snip-20260415-024612.png'
-}
-It 'pads single-digit values with zeros' {
-    $t = [datetime]'2026-01-05T03:04:05'
-    ShouldBe (Get-DefaultSnipFilename -Timestamp $t) 'snip-20260105-030405.png'
-}
-It 'uses .jpg for the Jpeg format' {
-    $t = [datetime]'2026-04-15T02:46:12'
-    ShouldBe (Get-DefaultSnipFilename -Timestamp $t -Format 'Jpeg') 'snip-20260415-024612.jpg'
-}
-It 'uses .bmp for the Bmp format' {
-    $t = [datetime]'2026-04-15T02:46:12'
-    ShouldBe (Get-DefaultSnipFilename -Timestamp $t -Format 'Bmp') 'snip-20260415-024612.bmp'
-}
-It 'uses .png for the explicit Png format' {
-    $t = [datetime]'2026-04-15T02:46:12'
-    ShouldBe (Get-DefaultSnipFilename -Timestamp $t -Format 'Png') 'snip-20260415-024612.png'
+It 'formats snip-yyyyMMdd-HHmmss, zero-padded, with the format''s extension' {
+    ForEachCase @(
+        @('2026-04-15T02:46:12', $null,  'snip-20260415-024612.png'),
+        @('2026-01-05T03:04:05', $null,  'snip-20260105-030405.png'),
+        @('2026-04-15T02:46:12', 'Png',  'snip-20260415-024612.png'),
+        @('2026-04-15T02:46:12', 'Jpeg', 'snip-20260415-024612.jpg'),
+        @('2026-04-15T02:46:12', 'Bmp',  'snip-20260415-024612.bmp')
+    ) {
+        param($c)
+        $format = if ($c[1]) { @{ Format = $c[1] } } else { @{} }
+        ShouldBe (Get-DefaultSnipFilename -Timestamp ([datetime]$c[0]) @format) $c[2]
+    }
 }
 It 'rejects a format outside the supported set' {
     $threw = $false
@@ -173,31 +105,113 @@ It 'rejects a format outside the supported set' {
 }
 
 Describe 'Get-ImageFormatNameFromPath'
-It 'returns Png for .png'  { ShouldBe (Get-ImageFormatNameFromPath 'a.png')  'Png' }
-It 'returns Jpeg for .jpg' { ShouldBe (Get-ImageFormatNameFromPath 'a.jpg')  'Jpeg' }
-It 'returns Jpeg for .jpeg'{ ShouldBe (Get-ImageFormatNameFromPath 'a.jpeg') 'Jpeg' }
-It 'is case-insensitive'   { ShouldBe (Get-ImageFormatNameFromPath 'A.JPEG') 'Jpeg' }
-It 'returns Bmp for .bmp'  { ShouldBe (Get-ImageFormatNameFromPath 'a.bmp')  'Bmp' }
-It 'defaults to Png for unknown extensions' { ShouldBe (Get-ImageFormatNameFromPath 'a.gif') 'Png' }
-It 'defaults to Png when no extension'      { ShouldBe (Get-ImageFormatNameFromPath 'a')     'Png' }
-It 'handles full Windows path' { ShouldBe (Get-ImageFormatNameFromPath 'C:/users/x/snip.jpg') 'Jpeg' }
+It 'maps image extensions case-insensitively and defaults to Png' {
+    ForEachCase @(
+        @('a.png', 'Png'), @('a.jpg', 'Jpeg'), @('a.jpeg', 'Jpeg'), @('A.JPEG', 'Jpeg'),
+        @('a.bmp', 'Bmp'), @('x.BMP', 'Bmp'), @('a.gif', 'Png'), @('x.tiff', 'Png'),
+        @('a', 'Png'), @('C:/users/x/snip.jpg', 'Jpeg'), @('.hidden.jpg', 'Jpeg')
+    ) { param($c) ShouldBe (Get-ImageFormatNameFromPath $c[0]) $c[1] }
+}
 
 Describe 'Test-CaptureRectValid'
-It 'accepts a 2x2 rect' { ShouldBeTrue  (Test-CaptureRectValid -Width 2 -Height 2) }
-It 'rejects 1x1'        { ShouldBeFalse (Test-CaptureRectValid -Width 1 -Height 1) }
-It 'rejects 0 width'    { ShouldBeFalse (Test-CaptureRectValid -Width 0 -Height 100) }
-It 'rejects 0 height'   { ShouldBeFalse (Test-CaptureRectValid -Width 100 -Height 0) }
-It 'accepts large rect' { ShouldBeTrue  (Test-CaptureRectValid -Width 3840 -Height 2160) }
-It 'respects custom MinSize' { ShouldBeFalse (Test-CaptureRectValid -Width 5 -Height 5 -MinSize 10) }
+It 'accepts a rect only when both sides reach MinSize' {
+    ForEachCase @(
+        # width height MinSize expected
+        @(2, 2, $null, $true), @(1, 1, $null, $false), @(0, 100, $null, $false),
+        @(100, 0, $null, $false), @(-5, 10, $null, $false), @(3840, 2160, $null, $true),
+        @(5, 5, 10, $false), @(2, 2, 2, $true), @(1, 2, 2, $false)
+    ) {
+        param($c)
+        $min = if ($null -ne $c[2]) { @{ MinSize = $c[2] } } else { @{} }
+        ShouldBe ([bool](Test-CaptureRectValid -Width $c[0] -Height $c[1] @min)) $c[3]
+    }
+}
 
 Describe 'Get-InstallPaths'
 It 'computes AppDir under LocalAppData and shortcut paths' {
     $p = Get-InstallPaths -LocalAppData '/tmp/lad' -DesktopDir '/tmp/d' -StartupDir '/tmp/s'
     ShouldBe $p.AppDir          (Join-Path '/tmp/lad' 'SnipIT')
-    ShouldBe $p.ScriptPath      (Join-Path (Join-Path '/tmp/lad' 'SnipIT') 'SnipIT.ps1')
+    ShouldBe $p.LegacyScriptPath (Join-Path (Join-Path '/tmp/lad' 'SnipIT') 'SnipIT.ps1')
     ShouldBe $p.Marker          (Join-Path (Join-Path '/tmp/lad' 'SnipIT') '.installed')
     ShouldBe $p.DesktopShortcut (Join-Path '/tmp/d' 'SnipIT.lnk')
     ShouldBe $p.StartupShortcut (Join-Path '/tmp/s' 'SnipIT.lnk')
+}
+
+It 'points the script path at the running script, not at the app folder' {
+    $running = [System.IO.Path]::GetFullPath((Join-Path ([IO.Path]::GetTempPath()) 'elsewhere/SnipIT.ps1'))
+    $p = Get-InstallPaths -LocalAppData '/tmp/lad' -DesktopDir '/tmp/d' -StartupDir '/tmp/s' `
+        -ScriptPath $running
+    ShouldBe $p.ScriptPath $running
+    ShouldBeTrue ($p.ScriptPath -ne $p.LegacyScriptPath)
+}
+It 'has no script path when there is no script file on disk' {
+    foreach ($none in $null, '') {
+        $p = Get-InstallPaths -LocalAppData '/tmp/lad' -ScriptPath $none
+        ShouldBe $p.ScriptPath $null
+    }
+}
+
+Describe 'Remove-SnipLegacyScriptCopy'
+function New-LegacyCopyCase {
+    $root = Join-Path ([IO.Path]::GetTempPath()) ('snipit-legacy-' + [guid]::NewGuid())
+    $paths = Get-InstallPaths -LocalAppData $root
+    New-Item -ItemType Directory -Force -Path $paths.AppDir | Out-Null
+    Set-Content -LiteralPath $paths.LegacyScriptPath -Value '# old copy'
+    [pscustomobject]@{ Root = $root; Paths = $paths; Log = [Collections.Generic.List[string]]::new() }
+}
+It 'deletes the old copy when another script is running, and logs one line' {
+    $case = New-LegacyCopyCase
+    try {
+        $other = Join-Path $case.Root 'Downloads/SnipIT.ps1'
+        $log = $case.Log
+        ShouldBeTrue (Remove-SnipLegacyScriptCopy -Paths $case.Paths -RunningScriptPath $other `
+            -Log { param($m) $log.Add($m) }.GetNewClosure())
+        ShouldBeFalse (Test-Path -LiteralPath $case.Paths.LegacyScriptPath)
+        ShouldBe $log.Count 1
+        # Idempotent: nothing left, nothing logged.
+        ShouldBeFalse (Remove-SnipLegacyScriptCopy -Paths $case.Paths -RunningScriptPath $other `
+            -Log { param($m) $log.Add($m) }.GetNewClosure())
+        ShouldBe $log.Count 1
+    } finally { Remove-Item -LiteralPath $case.Root -Recurse -Force -ErrorAction SilentlyContinue }
+}
+It 'leaves the file alone when it is the running script, whatever the casing' {
+    $case = New-LegacyCopyCase
+    try {
+        $log = $case.Log
+        $spelling = $case.Paths.LegacyScriptPath.ToUpperInvariant()
+        $same = if ($IsWindows) { $spelling } else { $case.Paths.LegacyScriptPath }
+        ShouldBeFalse (Remove-SnipLegacyScriptCopy -Paths $case.Paths -RunningScriptPath $same `
+            -Log { param($m) $log.Add($m) }.GetNewClosure())
+        ShouldBeTrue (Test-Path -LiteralPath $case.Paths.LegacyScriptPath)
+        ShouldBe $log.Count 0
+    } finally { Remove-Item -LiteralPath $case.Root -Recurse -Force -ErrorAction SilentlyContinue }
+}
+It 'keeps the old copy when there is no running script file to point shortcuts at' {
+    $case = New-LegacyCopyCase
+    try {
+        ShouldBeFalse (Remove-SnipLegacyScriptCopy -Paths $case.Paths -RunningScriptPath $null `
+            -Log { param($m) throw 'unexpected log' })
+        ShouldBeTrue (Test-Path -LiteralPath $case.Paths.LegacyScriptPath)
+    } finally { Remove-Item -LiteralPath $case.Root -Recurse -Force -ErrorAction SilentlyContinue }
+}
+It 'never throws when the delete fails' {
+    $case = New-LegacyCopyCase
+    try {
+        # A directory at the legacy path cannot be removed as a file.
+        Remove-Item -LiteralPath $case.Paths.LegacyScriptPath -Force
+        New-Item -ItemType Directory -Path $case.Paths.LegacyScriptPath | Out-Null
+        ShouldBeFalse (Remove-SnipLegacyScriptCopy -Paths $case.Paths `
+            -RunningScriptPath (Join-Path $case.Root 'x/SnipIT.ps1') -Log { param($m) throw 'log failed too' })
+    } finally { Remove-Item -LiteralPath $case.Root -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
+Describe 'Get-SnipHostPath'
+It 'uses pwsh.exe from $PSHOME when PowerShell runs inside dotnet.exe' {
+    ShouldBe (Get-SnipHostPath -ProcessPath (Join-Path 'tools' 'dotnet.exe')) (Join-Path $PSHOME 'pwsh.exe')
+}
+It 'returns the process path unchanged when it is pwsh.exe' {
+    $p = Join-Path 'tools' 'pwsh.exe'
+    ShouldBe (Get-SnipHostPath -ProcessPath $p) $p
 }
 
 Describe 'Get-ShortcutArguments'
@@ -210,153 +224,67 @@ It 'builds the launcher arg string with the script path quoted' {
 }
 
 Describe 'Test-SnipShortcutCurrent'
-$script:DesiredShortcut = [pscustomobject]@{
-    TargetPath   = 'C:\Program Files\PowerShell\7\pwsh.exe'
-    Arguments    = '-NoProfile -WindowStyle Hidden -Sta -File "C:\App\SnipIT.ps1"'
-    IconLocation = 'C:\App\SnipIT.ico,0'
+function New-TestShortcut {
+    param([hashtable]$With = @{}, [string[]]$Without = @(), [switch]$AsHashtable)
+    $fields = @{
+        TargetPath   = 'C:\Program Files\PowerShell\7\pwsh.exe'
+        Arguments    = '-NoProfile -WindowStyle Hidden -Sta -File "C:\App\SnipIT.ps1"'
+        IconLocation = 'C:\App\SnipIT.ico,0'
+    }
+    foreach ($key in $With.Keys) { $fields[$key] = $With[$key] }
+    foreach ($key in $Without) { $fields.Remove($key) }
+    if ($AsHashtable) { $fields } else { [pscustomobject]$fields }
 }
-It 'reports not-current when no shortcut exists yet' {
-    ShouldBeFalse (Test-SnipShortcutCurrent -Existing $null -Desired $script:DesiredShortcut)
-}
-It 'reports current when every managed field already matches' {
-    $existing = [pscustomobject]@{
-        TargetPath   = $script:DesiredShortcut.TargetPath
-        Arguments    = $script:DesiredShortcut.Arguments
-        IconLocation = $script:DesiredShortcut.IconLocation
+It 'reports current only when every managed field and the artwork stamp match' {
+    # The stamp: same target, arguments and .ico path but new artwork inside the
+    # .ico; without it the Desktop keeps Explorer's cached bitmap.
+    $stampA = Get-SnipShortcutDescription -IconStamp ('a' * 64)
+    $stampB = Get-SnipShortcutDescription -IconStamp ('b' * 64)
+    ForEachCase @(
+        @{ Name = 'no shortcut yet'; Existing = $null; Expected = $false }
+        @{ Name = 'every field matches'; Existing = (New-TestShortcut); Expected = $true }
+        @{ Name = 'target executable moved'; Expected = $false
+           Existing = (New-TestShortcut -With @{ TargetPath = 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe' }) }
+        @{ Name = 'script argument points elsewhere'; Expected = $false
+           Existing = (New-TestShortcut -With @{ Arguments = '-NoProfile -WindowStyle Hidden -Sta -File "C:\Old\SnipIT.ps1"' }) }
+        @{ Name = 'icon location drifted'; Expected = $false
+           Existing = (New-TestShortcut -With @{ IconLocation = 'C:\App\Old.ico,0' }) }
+        @{ Name = 'case and surrounding whitespace ignored'; Expected = $true
+           Existing = (New-TestShortcut -With @{ TargetPath = '  c:\program files\powershell\7\PWSH.EXE  '; IconLocation = 'c:\app\snipit.ico,0' }) }
+        @{ Name = 'empty desired field is unmanaged'; Expected = $true
+           Desired = (New-TestShortcut -With @{ IconLocation = '' })
+           Existing = (New-TestShortcut -With @{ IconLocation = ',0' }) }
+        @{ Name = 'existing lacks a managed field'; Expected = $false
+           Existing = (New-TestShortcut -Without IconLocation) }
+        @{ Name = 'hashtable snapshot'; Existing = (New-TestShortcut -AsHashtable); Expected = $true }
+        @{ Name = 'only the artwork stamp drifted'; Expected = $false
+           Desired = (New-TestShortcut -With @{ Description = $stampA })
+           Existing = (New-TestShortcut -With @{ Description = $stampB }) }
+        @{ Name = 'artwork stamp still matches'; Expected = $true
+           Desired = (New-TestShortcut -With @{ Description = $stampA })
+           Existing = (New-TestShortcut -With @{ Description = $stampA }) }
+        @{ Name = 'older shortcut carries no stamp'; Expected = $false
+           Desired = (New-TestShortcut -With @{ Description = $stampA })
+           Existing = (New-TestShortcut -With @{ Description = 'SnipIT - professional snipping tool' }) }
+    ) {
+        param($c)
+        $desired = if ($c.Desired) { $c.Desired } else { New-TestShortcut }
+        ShouldBe ([bool](Test-SnipShortcutCurrent -Existing $c.Existing -Desired $desired)) $c.Expected
     }
-    ShouldBeTrue (Test-SnipShortcutCurrent -Existing $existing -Desired $script:DesiredShortcut)
-}
-It 'reports not-current when the target executable moved' {
-    $existing = [pscustomobject]@{
-        TargetPath   = 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'
-        Arguments    = $script:DesiredShortcut.Arguments
-        IconLocation = $script:DesiredShortcut.IconLocation
-    }
-    ShouldBeFalse (Test-SnipShortcutCurrent -Existing $existing -Desired $script:DesiredShortcut)
-}
-It 'reports not-current when the script argument points elsewhere' {
-    $existing = [pscustomobject]@{
-        TargetPath   = $script:DesiredShortcut.TargetPath
-        Arguments    = '-NoProfile -WindowStyle Hidden -Sta -File "C:\Old\SnipIT.ps1"'
-        IconLocation = $script:DesiredShortcut.IconLocation
-    }
-    ShouldBeFalse (Test-SnipShortcutCurrent -Existing $existing -Desired $script:DesiredShortcut)
-}
-It 'reports not-current when the icon location drifted' {
-    $existing = [pscustomobject]@{
-        TargetPath   = $script:DesiredShortcut.TargetPath
-        Arguments    = $script:DesiredShortcut.Arguments
-        IconLocation = 'C:\App\Old.ico,0'
-    }
-    ShouldBeFalse (Test-SnipShortcutCurrent -Existing $existing -Desired $script:DesiredShortcut)
-}
-It 'ignores case and surrounding whitespace when comparing' {
-    $existing = [pscustomobject]@{
-        TargetPath   = '  c:\program files\powershell\7\PWSH.EXE  '
-        Arguments    = $script:DesiredShortcut.Arguments
-        IconLocation = 'c:\app\snipit.ico,0'
-    }
-    ShouldBeTrue (Test-SnipShortcutCurrent -Existing $existing -Desired $script:DesiredShortcut)
-}
-It 'treats an empty desired field as unmanaged and does not force a rewrite' {
-    $desired = [pscustomobject]@{
-        TargetPath   = $script:DesiredShortcut.TargetPath
-        Arguments    = $script:DesiredShortcut.Arguments
-        IconLocation = ''
-    }
-    $existing = [pscustomobject]@{
-        TargetPath   = $script:DesiredShortcut.TargetPath
-        Arguments    = $script:DesiredShortcut.Arguments
-        IconLocation = ',0'
-    }
-    ShouldBeTrue (Test-SnipShortcutCurrent -Existing $existing -Desired $desired)
-}
-It 'reports not-current when the existing shortcut lacks a managed field' {
-    $existing = [pscustomobject]@{
-        TargetPath = $script:DesiredShortcut.TargetPath
-        Arguments  = $script:DesiredShortcut.Arguments
-    }
-    ShouldBeFalse (Test-SnipShortcutCurrent -Existing $existing -Desired $script:DesiredShortcut)
-}
-It 'accepts a hashtable snapshot as well as a property bag' {
-    $existing = @{
-        TargetPath   = $script:DesiredShortcut.TargetPath
-        Arguments    = $script:DesiredShortcut.Arguments
-        IconLocation = $script:DesiredShortcut.IconLocation
-    }
-    ShouldBeTrue (Test-SnipShortcutCurrent -Existing $existing -Desired $script:DesiredShortcut)
-}
-It 'reports not-current when only the icon artwork stamp drifted' {
-    # Same target, same arguments, same .ico path — only the artwork inside the
-    # .ico changed. Without this the Desktop keeps Explorer's cached bitmap.
-    $desired = [pscustomobject]@{
-        TargetPath   = $script:DesiredShortcut.TargetPath
-        Arguments    = $script:DesiredShortcut.Arguments
-        IconLocation = $script:DesiredShortcut.IconLocation
-        Description  = Get-SnipShortcutDescription -IconStamp ('a' * 64)
-    }
-    $existing = [pscustomobject]@{
-        TargetPath   = $script:DesiredShortcut.TargetPath
-        Arguments    = $script:DesiredShortcut.Arguments
-        IconLocation = $script:DesiredShortcut.IconLocation
-        Description  = Get-SnipShortcutDescription -IconStamp ('b' * 64)
-    }
-    ShouldBeFalse (Test-SnipShortcutCurrent -Existing $existing -Desired $desired)
-}
-It 'reports current when the icon artwork stamp still matches' {
-    $description = Get-SnipShortcutDescription -IconStamp ('a' * 64)
-    $desired = [pscustomobject]@{
-        TargetPath   = $script:DesiredShortcut.TargetPath
-        Arguments    = $script:DesiredShortcut.Arguments
-        IconLocation = $script:DesiredShortcut.IconLocation
-        Description  = $description
-    }
-    $existing = [pscustomobject]@{
-        TargetPath   = $script:DesiredShortcut.TargetPath
-        Arguments    = $script:DesiredShortcut.Arguments
-        IconLocation = $script:DesiredShortcut.IconLocation
-        Description  = $description
-    }
-    ShouldBeTrue (Test-SnipShortcutCurrent -Existing $existing -Desired $desired)
-}
-It 'reports not-current when an older shortcut carries no stamp at all' {
-    $desired = [pscustomobject]@{
-        TargetPath   = $script:DesiredShortcut.TargetPath
-        Arguments    = $script:DesiredShortcut.Arguments
-        IconLocation = $script:DesiredShortcut.IconLocation
-        Description  = Get-SnipShortcutDescription -IconStamp ('a' * 64)
-    }
-    $existing = [pscustomobject]@{
-        TargetPath   = $script:DesiredShortcut.TargetPath
-        Arguments    = $script:DesiredShortcut.Arguments
-        IconLocation = $script:DesiredShortcut.IconLocation
-        Description  = 'SnipIT - professional snipping tool'
-    }
-    ShouldBeFalse (Test-SnipShortcutCurrent -Existing $existing -Desired $desired)
 }
 
 Describe 'Get-SnipShortcutDescription'
-It 'returns the plain description when there is no icon stamp' {
-    ShouldBe (Get-SnipShortcutDescription -IconStamp '') 'SnipIT - professional snipping tool'
-    ShouldBe (Get-SnipShortcutDescription -IconStamp '   ') 'SnipIT - professional snipping tool'
-    ShouldBe (Get-SnipShortcutDescription) 'SnipIT - professional snipping tool'
-}
-It 'folds the icon hash in, lowercased and truncated to 16 characters' {
-    $text = Get-SnipShortcutDescription -IconStamp '037CB62B5A3D6E7F0A4F160498DEFDE78D13D1764CE67E49CDA73239A0CE0161'
-    ShouldBe $text 'SnipIT - professional snipping tool (icon 037cb62b5a3d6e7f)'
-}
-It 'gives different artwork different descriptions' {
-    $a = Get-SnipShortcutDescription -IconStamp ('a' * 64)
-    $b = Get-SnipShortcutDescription -IconStamp ('b' * 64)
-    ShouldBeTrue ($a -ne $b)
-}
-It 'ignores surrounding whitespace on the stamp' {
-    ShouldBe (Get-SnipShortcutDescription -IconStamp "  abcdef0123456789  ") `
-        'SnipIT - professional snipping tool (icon abcdef0123456789)'
-}
-It 'keeps a stamp shorter than the truncation window intact' {
-    ShouldBe (Get-SnipShortcutDescription -IconStamp 'abc123') `
-        'SnipIT - professional snipping tool (icon abc123)'
+It 'folds the icon hash in, trimmed, lowercased and cut to 16 characters' {
+    $plain = 'SnipIT - professional snipping tool'
+    ShouldBe (Get-SnipShortcutDescription) $plain
+    ForEachCase @(
+        @('', $plain), @('   ', $plain),
+        @('037CB62B5A3D6E7F0A4F160498DEFDE78D13D1764CE67E49CDA73239A0CE0161', "$plain (icon 037cb62b5a3d6e7f)"),
+        @('  abcdef0123456789  ', "$plain (icon abcdef0123456789)"),
+        @('abc123', "$plain (icon abc123)")
+    ) { param($c) ShouldBe (Get-SnipShortcutDescription -IconStamp $c[0]) $c[1] }
+    ShouldBeTrue ((Get-SnipShortcutDescription -IconStamp ('a' * 64)) -ne
+        (Get-SnipShortcutDescription -IconStamp ('b' * 64)))
 }
 
 Describe 'Get-SnipShortcutField'
@@ -371,39 +299,19 @@ It 'trims a present value' {
 }
 
 Describe 'Resolve-SaveImagePath'
-It 'keeps a valid PNG path unchanged' {
-    ShouldBe (Resolve-SaveImagePath -Path '/tmp/a.png' -FilterFormat 'Png') '/tmp/a.png'
-}
-It 'keeps a valid JPG path unchanged even when filter is PNG' {
-    # User explicitly typed .jpg — respect their extension.
-    ShouldBe (Resolve-SaveImagePath -Path '/tmp/a.jpg' -FilterFormat 'Png') '/tmp/a.jpg'
-}
-It 'keeps a .jpeg extension (both supported jpeg forms)' {
-    ShouldBe (Resolve-SaveImagePath -Path '/tmp/a.jpeg' -FilterFormat 'Jpeg') '/tmp/a.jpeg'
-}
-It 'forces a non-image extension to match the PNG filter' {
-    $p = Resolve-SaveImagePath -Path '/tmp/a.txt' -FilterFormat 'Png'
-    ShouldBeTrue ($p.EndsWith('a.png'))
-}
-It 'forces a non-image extension to match the JPEG filter' {
-    $p = Resolve-SaveImagePath -Path '/tmp/a.txt' -FilterFormat 'Jpeg'
-    ShouldBeTrue ($p.EndsWith('a.jpg'))
-}
-It 'forces a non-image extension to match the BMP filter' {
-    $p = Resolve-SaveImagePath -Path '/tmp/a.txt' -FilterFormat 'Bmp'
-    ShouldBeTrue ($p.EndsWith('a.bmp'))
-}
-It 'appends the filter extension when path has no extension' {
-    $p = Resolve-SaveImagePath -Path '/tmp/a' -FilterFormat 'Png'
-    ShouldBeTrue ($p.EndsWith('a.png'))
-}
-It 'preserves the directory component when correcting extension' {
-    $p = Resolve-SaveImagePath -Path '/tmp/sub/foo.txt' -FilterFormat 'Bmp'
-    ShouldBeTrue ($p.EndsWith('foo.bmp'))
-    ShouldBeTrue ($p -like '*sub*foo.bmp')
-}
-It 'is case-insensitive for extension recognition' {
-    ShouldBe (Resolve-SaveImagePath -Path '/tmp/a.PNG' -FilterFormat 'Jpeg') '/tmp/a.PNG'
+It 'keeps an image extension the user typed and otherwise applies the filter''s' {
+    ForEachCase @(
+        # path, filter, expected (case-sensitive wildcard)
+        @('/tmp/a.png', 'Png', '/tmp/a.png'), @('/tmp/a.jpg', 'Png', '/tmp/a.jpg'),
+        @('/tmp/a.jpeg', 'Jpeg', '/tmp/a.jpeg'), @('/tmp/a.PNG', 'Jpeg', '/tmp/a.PNG'),
+        @('/tmp/a.txt', 'Png', '*a.png'), @('/tmp/a.txt', 'Jpeg', '*a.jpg'),
+        @('/tmp/a.txt', 'Bmp', '*a.bmp'), @('/tmp/a', 'Png', '*a.png'),
+        @('/tmp/sub/foo.txt', 'Bmp', '*sub*foo.bmp')
+    ) {
+        param($c)
+        $path = Resolve-SaveImagePath -Path $c[0] -FilterFormat $c[1]
+        if ($path -cnotlike $c[2]) { throw "Expected '$($c[2])' but got '$path'" }
+    }
 }
 
 Describe 'Resolve-SaveDialogTarget (no silent overwrite after extension correction)'
@@ -461,51 +369,31 @@ It 'never returns an empty reason' {
 
 Describe 'Get-SnipSaveDialogDefaults'
 $saveDialogStamp = [datetime]'2026-04-15T02:46:12'
-It 'opens in the configured folder with a PNG name and the PNG filter' {
-    $settings = [pscustomobject]@{ SaveFolder = '/tmp/bench'; SaveFormat = 'Png' }
-    $d = Get-SnipSaveDialogDefaults -Settings $settings -Now $saveDialogStamp
-    ShouldBe $d.InitialDirectory '/tmp/bench'
-    ShouldBe $d.FileName 'snip-20260415-024612.png'
-    ShouldBe $d.FilterIndex 1
+It 'names the file and picks the filter from the saved format, PNG when unknown' {
+    ForEachCase @(@('Png', 'png', 1), @('Jpeg', 'jpg', 2), @('Bmp', 'bmp', 3), @('Tiff', 'png', 1)) {
+        param($c)
+        $d = Get-SnipSaveDialogDefaults -Now $saveDialogStamp `
+            -Settings ([pscustomobject]@{ SaveFolder = '/tmp/bench'; SaveFormat = $c[0] })
+        ShouldBe $d.InitialDirectory '/tmp/bench'
+        ShouldBe $d.FileName "snip-20260415-024612.$($c[1])"
+        ShouldBe $d.FilterIndex $c[2]
+    }
 }
-It 'selects the JPEG filter and extension for the Jpeg setting' {
-    $settings = [pscustomobject]@{ SaveFolder = '/tmp/bench'; SaveFormat = 'Jpeg' }
-    $d = Get-SnipSaveDialogDefaults -Settings $settings -Now $saveDialogStamp
-    ShouldBe $d.FileName 'snip-20260415-024612.jpg'
-    ShouldBe $d.FilterIndex 2
-}
-It 'selects the BMP filter and extension for the Bmp setting' {
-    $settings = [pscustomobject]@{ SaveFolder = '/tmp/bench'; SaveFormat = 'Bmp' }
-    $d = Get-SnipSaveDialogDefaults -Settings $settings -Now $saveDialogStamp
-    ShouldBe $d.FileName 'snip-20260415-024612.bmp'
-    ShouldBe $d.FilterIndex 3
-}
-It 'falls back to PNG for an unknown persisted format' {
-    $settings = [pscustomobject]@{ SaveFolder = '/tmp/bench'; SaveFormat = 'Tiff' }
-    $d = Get-SnipSaveDialogDefaults -Settings $settings -Now $saveDialogStamp
-    ShouldBe $d.FileName 'snip-20260415-024612.png'
-    ShouldBe $d.FilterIndex 1
-}
-It 'falls back to the Pictures Snips folder when the save folder is empty' {
-    $settings = [pscustomobject]@{ SaveFolder = '   '; SaveFormat = 'Png' }
-    $d = Get-SnipSaveDialogDefaults -Settings $settings -Now $saveDialogStamp -PicturesDir '/tmp/pics'
-    ShouldBe $d.InitialDirectory (Join-Path '/tmp/pics' 'Snips')
-}
-It 'falls back to the Pictures Snips folder when settings are missing entirely' {
-    $d = Get-SnipSaveDialogDefaults -Settings $null -Now $saveDialogStamp -PicturesDir '/tmp/pics'
-    ShouldBe $d.InitialDirectory (Join-Path '/tmp/pics' 'Snips')
-    ShouldBe $d.FileName 'snip-20260415-024612.png'
-    ShouldBe $d.FilterIndex 1
-}
-It 'tolerates a settings object without the save properties' {
-    $d = Get-SnipSaveDialogDefaults -Settings ([pscustomobject]@{ Version = 1 }) `
-        -Now $saveDialogStamp -PicturesDir '/tmp/pics'
-    ShouldBe $d.InitialDirectory (Join-Path '/tmp/pics' 'Snips')
-    ShouldBe $d.FilterIndex 1
-}
-It 'defaults the folder to Snips when no pictures folder is known' {
-    $d = Get-SnipSaveDialogDefaults -Settings $null -Now $saveDialogStamp -PicturesDir ''
-    ShouldBe $d.InitialDirectory 'Snips'
+It 'falls back to Pictures\Snips when the folder is blank or the settings are missing' {
+    $snips = Join-Path '/tmp/pics' 'Snips'
+    ForEachCase @(
+        @{ Name = 'blank folder'; Pictures = '/tmp/pics'; Folder = $snips
+           Settings = [pscustomobject]@{ SaveFolder = '   '; SaveFormat = 'Png' } }
+        @{ Name = 'no settings'; Settings = $null; Pictures = '/tmp/pics'; Folder = $snips }
+        @{ Name = 'no save properties'; Settings = [pscustomobject]@{ Version = 1 }; Pictures = '/tmp/pics'; Folder = $snips }
+        @{ Name = 'no pictures folder known'; Settings = $null; Pictures = ''; Folder = 'Snips' }
+    ) {
+        param($c)
+        $d = Get-SnipSaveDialogDefaults -Settings $c.Settings -Now $saveDialogStamp -PicturesDir $c.Pictures
+        ShouldBe $d.InitialDirectory $c.Folder
+        ShouldBe $d.FileName 'snip-20260415-024612.png'
+        ShouldBe $d.FilterIndex 1
+    }
 }
 It 'matches the format the resolver would keep for the generated name' {
     $settings = [pscustomobject]@{ SaveFolder = '/tmp/bench'; SaveFormat = 'Jpeg' }
@@ -513,64 +401,6 @@ It 'matches the format the resolver would keep for the generated name' {
     $path = Join-Path $d.InitialDirectory $d.FileName
     ShouldBe (Resolve-SaveImagePath -Path $path -FilterFormat 'Jpeg') $path
     ShouldBe (Get-ImageFormatNameFromPath $path) 'Jpeg'
-}
-
-Describe 'Get-ZoomCenteredOffset'
-It 'keeps the same content point under the cursor at center of viewport' {
-    # Cursor at (400, 300) in viewport. Old offset 0, old scale 1, new scale 2.
-    # Content point under cursor before zoom: (400, 300). After 2x it's at (800, 600).
-    # New offset must shift so content (800, 600) maps back to viewport (400, 300).
-    $o = Get-ZoomCenteredOffset -CursorX 400 -CursorY 300 `
-        -OldScrollX 0 -OldScrollY 0 -OldScale 1 -NewScale 2 `
-        -ContentWidth 1920 -ContentHeight 1080 `
-        -ViewportWidth 800 -ViewportHeight 600
-    ShouldBe $o.X 400; ShouldBe $o.Y 300
-}
-It 'zooming in near the right edge clamps to the content boundary' {
-    # Cursor near right edge; after 2x zoom, the computed offset would exceed content-viewport.
-    $o = Get-ZoomCenteredOffset -CursorX 790 -CursorY 590 `
-        -OldScrollX 1000 -OldScrollY 400 -OldScale 1 -NewScale 2 `
-        -ContentWidth 2000 -ContentHeight 800 `
-        -ViewportWidth 800 -ViewportHeight 600
-    ShouldBe $o.X 1200   # max = ContentW - ViewportW = 2000 - 800
-    ShouldBe $o.Y 200    # max = ContentH - ViewportH = 800 - 600
-}
-It 'zooming out past the content fit clamps to zero' {
-    # Zoom from 2x down to 0.5x in a small image — no room to scroll.
-    $o = Get-ZoomCenteredOffset -CursorX 100 -CursorY 100 `
-        -OldScrollX 50 -OldScrollY 50 -OldScale 2 -NewScale 0.5 `
-        -ContentWidth 200 -ContentHeight 200 `
-        -ViewportWidth 400 -ViewportHeight 400
-    ShouldBe $o.X 0; ShouldBe $o.Y 0
-}
-It 'handles a zero OldScale gracefully (treats it as 1)' {
-    # Degenerate input; earlier zoom was a no-op. Should not divide by zero.
-    $o = Get-ZoomCenteredOffset -CursorX 50 -CursorY 50 `
-        -OldScrollX 0 -OldScrollY 0 -OldScale 0 -NewScale 2 `
-        -ContentWidth 1000 -ContentHeight 1000 `
-        -ViewportWidth 400 -ViewportHeight 400
-    ShouldBe $o.X 50; ShouldBe $o.Y 50
-}
-It 'a no-op scale change leaves the offset untouched' {
-    $o = Get-ZoomCenteredOffset -CursorX 123 -CursorY 456 `
-        -OldScrollX 77 -OldScrollY 88 -OldScale 1.5 -NewScale 1.5 `
-        -ContentWidth 2000 -ContentHeight 1500 `
-        -ViewportWidth 800 -ViewportHeight 600
-    ShouldBe $o.X 77; ShouldBe $o.Y 88
-}
-It 'matrix: 0.5x / 1x / 2x / 5x at viewport center produces sensible offsets' {
-    $row = 300; $col = 400
-    foreach ($s in 0.5, 1.0, 2.0, 5.0) {
-        $o = Get-ZoomCenteredOffset -CursorX $col -CursorY $row `
-            -OldScrollX 0 -OldScrollY 0 -OldScale 1 -NewScale $s `
-            -ContentWidth (4000) -ContentHeight (3000) `
-            -ViewportWidth 800 -ViewportHeight 600
-        # Expected: cursor*(s-1); clamped to [0, 4000-800] and [0, 3000-600]
-        $expectedX = [math]::Max(0.0, [math]::Min(3200.0, $col * ($s - 1)))
-        $expectedY = [math]::Max(0.0, [math]::Min(2400.0, $row * ($s - 1)))
-        ShouldBe $o.X $expectedX
-        ShouldBe $o.Y $expectedY
-    }
 }
 
 Describe 'Get-SnipZoomAnchoredOffset'
@@ -619,103 +449,58 @@ It 'clamps to the scrollable range' {
     ShouldBe $fits.X 0.0; ShouldBe $fits.Y 0.0
 }
 
-Describe 'Copy-AnnotationList'
+Describe 'New-SnipEditorSnapshot annotation list'
 It 'returns an empty ArrayList for null input' {
-    $r = Copy-AnnotationList $null
+    $r = (New-SnipEditorSnapshot -Annotations $null).Annotations
     ShouldBe $r.Count 0
 }
 It 'returns an empty ArrayList for an empty input' {
-    $r = Copy-AnnotationList @()
+    $r = (New-SnipEditorSnapshot -Annotations @()).Annotations
     ShouldBe $r.Count 0
 }
-It 'deep-copies a single highlight annotation' {
-    $src = @([pscustomobject]@{ Type='highlight'; Color='yellow'; X=10; Y=20; W=100; H=50; Text=$null; FontSize=0 })
-    $r = Copy-AnnotationList $src
-    ShouldBe $r.Count 1
-    ShouldBe $r[0].Kind 'Highlight'
-    ShouldBe $r[0].Geometry.Type 'Bounds'
-    ShouldBe $r[0].Geometry.X 10
-}
-It 'mutations on the copy do not affect the original' {
-    $orig = @([pscustomobject]@{ Type='rect'; Color='red'; X=5; Y=5; W=50; H=50; Text=$null; FontSize=0 })
-    $copy = Copy-AnnotationList $orig
-    $copy[0].Geometry.X = 999
-    ShouldBe $orig[0].X 5    # original untouched
-    ShouldBe $copy[0].Geometry.X 999
-}
-It 'preserves mixed annotation types (highlight + rect + arrow + text)' {
-    $src = @(
-        [pscustomobject]@{ Type='highlight'; Color='yellow'; X=0;  Y=0;  W=10; H=10; Text=$null;   FontSize=0 }
-        [pscustomobject]@{ Type='rect';      Color='blue';   X=10; Y=10; W=20; H=20; Text=$null;   FontSize=0 }
-        [pscustomobject]@{ Type='arrow';     Color='red';    X=20; Y=20; W=30; H=30; Text=$null;   FontSize=0 }
-        [pscustomobject]@{ Type='text';      Color='green';  X=30; Y=30; W=40; H=40; Text='hello'; FontSize=24 }
-    )
-    $r = Copy-AnnotationList $src
-    ShouldBe $r.Count 4
-    ShouldBe $r[0].Kind 'Highlight'
-    ShouldBe $r[1].Kind 'Rectangle'
-    ShouldBe $r[2].Kind 'Arrow'
-    ShouldBe $r[3].Kind 'Text'
-    ShouldBe $r[2].Geometry.Type 'Line'
-    ShouldBe $r[2].Geometry.End.X 50
-    ShouldBe $r[3].Properties.Text 'hello'
-    ShouldBe $r[3].Properties.FontSize 24
+It 'rejects the retired Type/X/Y/W/H annotation shape' {
+    $retired = [pscustomobject]@{ Type='rect'; Color='red'; X=5; Y=5; W=50; H=50; Text=$null; FontSize=0 }
+    $message = try { New-SnipEditorSnapshot -Annotations @($retired) | Out-Null; '' } catch { $_.Exception.Message }
+    ShouldBeTrue ($message -like '*must own a Kind and a Geometry*')
 }
 It 'undo-then-redo round trip: a sequence of copies yields identical content' {
     $original = @(
-        [pscustomobject]@{ Type='highlight'; Color='yellow'; X=1; Y=2; W=3; H=4; Text=$null; FontSize=0 }
-        [pscustomobject]@{ Type='text';      Color='red';    X=5; Y=6; W=7; H=8; Text='hi';  FontSize=16 }
+        New-SnipAnnotation -Kind Highlight -Geometry ([pscustomobject]@{
+            Type='Bounds'; X=1; Y=2; Width=3; Height=4 }) -Color yellow -StrokeWidth 1 `
+            -Opacity 1 -Properties ([ordered]@{}) -Z 0
+        New-SnipAnnotation -Kind Text -Geometry ([pscustomobject]@{
+            Type='TextBounds'; X=5; Y=6; Width=7; Height=8 }) -Color red -StrokeWidth 1 `
+            -Opacity 1 -Properties ([ordered]@{ Text='hi'; FontSize=16 }) -Z 0
     )
-    $snap1 = Copy-AnnotationList $original      # undo entry
-    $snap2 = Copy-AnnotationList $snap1         # redo entry after "undo"
-    $snap3 = Copy-AnnotationList $snap2         # restored after "redo"
+    $snap1 = (New-SnipEditorSnapshot -Annotations $original).Annotations      # undo entry
+    $snap2 = (New-SnipEditorSnapshot -Annotations $snap1).Annotations         # redo entry after "undo"
+    $snap3 = (New-SnipEditorSnapshot -Annotations $snap2).Annotations         # restored after "redo"
     ShouldBe $snap3.Count 2
     ShouldBe $snap3[0].Geometry.X 1
     ShouldBe $snap3[1].Properties.Text 'hi'
-    ShouldBe $snap3[0].Id $snap1[0].Id
-    ShouldBe $snap3[1].Id $snap1[1].Id
-    # And the original is untouched throughout
-    ShouldBe $original[0].X 1
+    ShouldBe $snap3[0].Id $original[0].Id
+    ShouldBe $snap3[1].Id $original[1].Id
+    ShouldBeFalse ([object]::ReferenceEquals($snap1, $snap3))
 }
 
 Describe 'Get-ClampedAnnotationRect'
-It 'passes through a rect that is fully inside' {
-    $r = Get-ClampedAnnotationRect -X 10 -Y 20 -Width 100 -Height 50 `
-        -BitmapWidth 1920 -BitmapHeight 1080
-    ShouldBe $r.X 10; ShouldBe $r.Y 20
-    ShouldBe $r.Width 100; ShouldBe $r.Height 50
-}
-It 'clamps negative origin to (0, 0)' {
-    $r = Get-ClampedAnnotationRect -X -5 -Y -10 -Width 100 -Height 80 `
-        -BitmapWidth 1920 -BitmapHeight 1080
-    ShouldBe $r.X 0; ShouldBe $r.Y 0
-}
-It 'clamps origin to the bitmap edge minus one when drawn past the right' {
-    $r = Get-ClampedAnnotationRect -X 2500 -Y 10 -Width 50 -Height 50 `
-        -BitmapWidth 1920 -BitmapHeight 1080
-    ShouldBe $r.X 1919
-}
-It 'shrinks an oversized width so it fits inside the bitmap' {
-    $r = Get-ClampedAnnotationRect -X 100 -Y 100 -Width 5000 -Height 50 `
-        -BitmapWidth 1920 -BitmapHeight 1080
-    ShouldBe $r.Width (1920 - 100)
-}
-It 'shrinks an oversized height so it fits inside the bitmap' {
-    $r = Get-ClampedAnnotationRect -X 100 -Y 100 -Width 50 -Height 5000 `
-        -BitmapWidth 1920 -BitmapHeight 1080
-    ShouldBe $r.Height (1080 - 100)
-}
-It 'guarantees a minimum 1x1 size when the origin is pinned to the far corner' {
-    $r = Get-ClampedAnnotationRect -X 2000 -Y 2000 -Width 10 -Height 10 `
-        -BitmapWidth 1920 -BitmapHeight 1080
-    ShouldBe $r.X 1919; ShouldBe $r.Y 1079
-    ShouldBe $r.Width 1; ShouldBe $r.Height 1
-}
-It 'handles a tiny 1x1 bitmap (degenerate but shouldn''t throw)' {
-    $r = Get-ClampedAnnotationRect -X 0 -Y 0 -Width 10 -Height 10 `
-        -BitmapWidth 1 -BitmapHeight 1
-    ShouldBe $r.X 0; ShouldBe $r.Y 0
-    ShouldBe $r.Width 1; ShouldBe $r.Height 1
+It 'pulls a rect inside the bitmap and keeps it at least 1x1' {
+    ForEachCase @(
+        # x, y, width, height, bitmap width, height, expected x,y,width,height
+        @(10, 20, 100, 50,     1920, 1080, '10,20,100,50'),
+        @(-5, -10, 100, 80,    1920, 1080, '0,0,*,*'),
+        @(2500, 10, 50, 50,    1920, 1080, '1919,*,*,*'),
+        @(100, 100, 5000, 50,  1920, 1080, '*,*,1820,*'),
+        @(100, 100, 50, 5000,  1920, 1080, '*,*,*,980'),
+        @(2000, 2000, 10, 10,  1920, 1080, '1919,1079,1,1'),
+        @(0, 0, 10, 10,        1, 1,       '0,0,1,1')
+    ) {
+        param($c)
+        $r = Get-ClampedAnnotationRect -X $c[0] -Y $c[1] -Width $c[2] -Height $c[3] `
+            -BitmapWidth $c[4] -BitmapHeight $c[5]
+        $actual = "$($r.X),$($r.Y),$($r.Width),$($r.Height)"
+        if ($actual -notlike $c[6]) { throw "Expected '$($c[6])' but got '$actual'" }
+    }
 }
 
 Describe 'Get-TrimmedRecent'
@@ -745,44 +530,6 @@ It 'handles empty array' {
 It 'exactly-at-cap returns the whole set' {
     $r = Get-TrimmedRecent -Items (1..100) -MaxDepth 100
     ShouldBe $r.Count 100
-}
-
-Describe 'Get-LoupePosition flip margins'
-It 'uses custom FlipMarginX when near right edge' {
-    $p = Get-LoupePosition -MouseX 1900 -MouseY 100 `
-        -VsX 0 -VsY 0 -VsWidth 1920 -VsHeight 1080 `
-        -LoupeWidth 170 -LoupeHeight 190 -FlipMarginX 20
-    # After flip: X = MouseX - LoupeWidth - FlipMarginX = 1900 - 170 - 20 = 1710
-    ShouldBe $p.X 1710
-}
-It 'uses custom FlipMarginY when near bottom edge' {
-    $p = Get-LoupePosition -MouseX 100 -MouseY 1070 `
-        -VsX 0 -VsY 0 -VsWidth 1920 -VsHeight 1080 `
-        -LoupeWidth 170 -LoupeHeight 190 -FlipMarginY 25
-    # After flip: Y = MouseY - LoupeHeight - FlipMarginY = 1070 - 190 - 25 = 855
-    ShouldBe $p.Y 855
-}
-It 'does not flip when loupe fits comfortably' {
-    $p = Get-LoupePosition -MouseX 500 -MouseY 500 `
-        -VsX 0 -VsY 0 -VsWidth 1920 -VsHeight 1080
-    ShouldBe $p.X 524
-    ShouldBe $p.Y 524
-}
-
-Describe 'Get-ImageFormatNameFromPath extra'
-It 'recognises uppercase .BMP' { ShouldBe (Get-ImageFormatNameFromPath 'x.BMP') 'Bmp' }
-It 'defaults .tiff to Png (unsupported)' { ShouldBe (Get-ImageFormatNameFromPath 'x.tiff') 'Png' }
-It 'handles dot-prefixed hidden filenames' { ShouldBe (Get-ImageFormatNameFromPath '.hidden.jpg') 'Jpeg' }
-
-Describe 'Test-CaptureRectValid edge'
-It 'accepts the exact MinSize boundary' {
-    ShouldBeTrue (Test-CaptureRectValid -Width 2 -Height 2 -MinSize 2)
-}
-It 'rejects width just below MinSize' {
-    ShouldBeFalse (Test-CaptureRectValid -Width 1 -Height 2 -MinSize 2)
-}
-It 'rejects negative dimensions' {
-    ShouldBeFalse (Test-CaptureRectValid -Width -5 -Height 10)
 }
 
 # Was 'Get-CropBounds DPI scenarios', which named a function that took no DPI
@@ -822,305 +569,57 @@ It 'maps a point on a monitor mounted above a negative-origin primary' {
 }
 
 Describe 'Test-IsSelfWindowHandle (capture-exclusion regression)'
-It 'returns false for [IntPtr]::Zero regardless of self set' {
-    ShouldBeFalse (Test-IsSelfWindowHandle -Hwnd ([IntPtr]::Zero) -SelfWindowHandles @([IntPtr]::new(5)))
-}
-It 'returns false for an untyped numeric zero regardless of self set' {
-    ShouldBeFalse (Test-IsSelfWindowHandle -Hwnd 0 -SelfWindowHandles @(5))
-}
-It 'ignores an untyped numeric zero entry in the self set' {
-    ShouldBeTrue (Test-IsSelfWindowHandle -Hwnd 7 -SelfWindowHandles @(0, 7))
-    ShouldBeFalse (Test-IsSelfWindowHandle -Hwnd 0 -SelfWindowHandles @(0))
-}
-It 'returns false for null hwnd' {
-    ShouldBeFalse (Test-IsSelfWindowHandle -Hwnd $null -SelfWindowHandles @([IntPtr]::new(5)))
-}
-It 'returns false when self set is null' {
-    ShouldBeFalse (Test-IsSelfWindowHandle -Hwnd ([IntPtr]::new(42)) -SelfWindowHandles $null)
-}
-It 'returns false when self set is empty' {
-    ShouldBeFalse (Test-IsSelfWindowHandle -Hwnd ([IntPtr]::new(42)) -SelfWindowHandles @())
-}
-It 'returns true when the hwnd matches a single self entry' {
-    ShouldBeTrue  (Test-IsSelfWindowHandle -Hwnd ([IntPtr]::new(42)) -SelfWindowHandles @([IntPtr]::new(42)))
-}
-It 'returns true when the hwnd matches one of several self entries' {
-    $selves = @([IntPtr]::new(1), [IntPtr]::new(2), [IntPtr]::new(3))
-    ShouldBeTrue  (Test-IsSelfWindowHandle -Hwnd ([IntPtr]::new(2)) -SelfWindowHandles $selves)
-}
-It 'returns false when no self entry matches' {
-    $selves = @([IntPtr]::new(1), [IntPtr]::new(2), [IntPtr]::new(3))
-    ShouldBeFalse (Test-IsSelfWindowHandle -Hwnd ([IntPtr]::new(99)) -SelfWindowHandles $selves)
-}
-It 'ignores null / zero entries in the self set' {
-    $selves = @($null, [IntPtr]::Zero, [IntPtr]::new(7))
-    ShouldBeTrue  (Test-IsSelfWindowHandle -Hwnd ([IntPtr]::new(7)) -SelfWindowHandles $selves)
-    ShouldBeFalse (Test-IsSelfWindowHandle -Hwnd ([IntPtr]::Zero) -SelfWindowHandles $selves)
+It 'matches only a non-zero handle that is in the self set' {
+    $several = @([IntPtr]::new(1), [IntPtr]::new(2), [IntPtr]::new(3))
+    $withBlanks = @($null, [IntPtr]::Zero, [IntPtr]::new(7))
+    ForEachCase @(
+        @{ Name = 'IntPtr zero'; Hwnd = [IntPtr]::Zero; Self = @([IntPtr]::new(5)); Expected = $false }
+        @{ Name = 'untyped zero'; Hwnd = 0; Self = @(5); Expected = $false }
+        @{ Name = 'untyped zero entry is ignored'; Hwnd = 7; Self = @(0, 7); Expected = $true }
+        @{ Name = 'untyped zero against a zero entry'; Hwnd = 0; Self = @(0); Expected = $false }
+        @{ Name = 'null handle'; Hwnd = $null; Self = @([IntPtr]::new(5)); Expected = $false }
+        @{ Name = 'null self set'; Hwnd = [IntPtr]::new(42); Self = $null; Expected = $false }
+        @{ Name = 'empty self set'; Hwnd = [IntPtr]::new(42); Self = @(); Expected = $false }
+        @{ Name = 'single matching entry'; Hwnd = [IntPtr]::new(42); Self = @([IntPtr]::new(42)); Expected = $true }
+        @{ Name = 'one of several'; Hwnd = [IntPtr]::new(2); Self = $several; Expected = $true }
+        @{ Name = 'none of several'; Hwnd = [IntPtr]::new(99); Self = $several; Expected = $false }
+        @{ Name = 'null and zero entries are ignored'; Hwnd = [IntPtr]::new(7); Self = $withBlanks; Expected = $true }
+        @{ Name = 'zero against null and zero entries'; Hwnd = [IntPtr]::Zero; Self = $withBlanks; Expected = $false }
+    ) {
+        param($c)
+        ShouldBe ([bool](Test-IsSelfWindowHandle -Hwnd $c.Hwnd -SelfWindowHandles $c.Self)) $c.Expected
+    }
 }
 
 Describe 'Resolve-WindowCaptureTarget (capture-exclusion regression)'
-It 'returns null when no foreground window (zero hwnd)' {
-    $r = Resolve-WindowCaptureTarget -ForegroundHwnd ([IntPtr]::Zero) -SelfWindowHandles @([IntPtr]::new(5))
-    ShouldBeTrue ($null -eq $r)
-}
-It 'returns null when an untyped numeric zero is the foreground hwnd' {
-    $r = Resolve-WindowCaptureTarget -ForegroundHwnd 0 -SelfWindowHandles @(5)
-    ShouldBeTrue ($null -eq $r)
-}
-It 'returns null when foreground is a SnipIT window' {
-    $self = [IntPtr]::new(111)
-    $r = Resolve-WindowCaptureTarget -ForegroundHwnd $self -SelfWindowHandles @($self)
-    ShouldBeTrue ($null -eq $r)
-}
-It 'returns null when foreground matches any entry in the self set' {
-    $selves = @([IntPtr]::new(10), [IntPtr]::new(20), [IntPtr]::new(30))
-    $r = Resolve-WindowCaptureTarget -ForegroundHwnd ([IntPtr]::new(20)) -SelfWindowHandles $selves
-    ShouldBeTrue ($null -eq $r)
-}
-It 'returns the hwnd when foreground is a non-SnipIT window' {
-    $target = [IntPtr]::new(777)
-    $r = Resolve-WindowCaptureTarget -ForegroundHwnd $target -SelfWindowHandles @([IntPtr]::new(111))
-    ShouldBe $r $target
-}
-It 'returns the hwnd when self set is empty' {
-    $target = [IntPtr]::new(777)
-    $r = Resolve-WindowCaptureTarget -ForegroundHwnd $target -SelfWindowHandles @()
-    ShouldBe $r $target
-}
-It 'returns the hwnd when self set is null (nothing registered yet)' {
-    $target = [IntPtr]::new(777)
-    $r = Resolve-WindowCaptureTarget -ForegroundHwnd $target -SelfWindowHandles $null
-    ShouldBe $r $target
-}
-It 'falls back to the last external window when the foreground is SnipIT' {
-    # Widget "Window" / tray "Active window": the click made SnipIT foreground.
-    $self = [IntPtr]::new(111)
-    $last = [IntPtr]::new(4242)
-    $r = Resolve-WindowCaptureTarget -ForegroundHwnd $self -SelfWindowHandles @($self) -FallbackHwnd $last
-    ShouldBe $r $last
-}
-It 'falls back when the foreground is an unregistered window of the SnipIT process' {
-    $notifyIconWindow = [IntPtr]::new(222)
-    $last = [IntPtr]::new(4242)
-    $r = Resolve-WindowCaptureTarget -ForegroundHwnd $notifyIconWindow -SelfWindowHandles @() `
-        -FallbackHwnd $last -ForegroundIsSelf
-    ShouldBe $r $last
-}
-It 'falls back when there is no foreground window at all' {
-    $last = [IntPtr]::new(4242)
-    ShouldBe (Resolve-WindowCaptureTarget -ForegroundHwnd ([IntPtr]::Zero) -FallbackHwnd $last) $last
-}
-It 'prefers a real external foreground over the fallback' {
-    $target = [IntPtr]::new(777)
-    $r = Resolve-WindowCaptureTarget -ForegroundHwnd $target -SelfWindowHandles @([IntPtr]::new(111)) `
-        -FallbackHwnd ([IntPtr]::new(4242))
-    ShouldBe $r $target
-}
-It 'never falls back to a SnipIT window or a zero handle' {
-    $self = [IntPtr]::new(111)
-    ShouldBeTrue ($null -eq (Resolve-WindowCaptureTarget -ForegroundHwnd $self `
-        -SelfWindowHandles @($self) -FallbackHwnd $self))
-    ShouldBeTrue ($null -eq (Resolve-WindowCaptureTarget -ForegroundHwnd $self `
-        -SelfWindowHandles @($self) -FallbackHwnd ([IntPtr]::Zero)))
-}
-
-Describe 'Invoke-CaptureLoop (capture-ownership regression)'
-# Counters live in a hashtable because scriptblocks invoked via `&` get a fresh
-# scope, so a plain `$var++` inside the scriptblock would leak nothing back out.
-It 'runs zero iterations when the factory returns null immediately' {
-    $state = @{ factory = 0; preview = 0 }
-    $iters = Invoke-CaptureLoop `
-        -CaptureFactory { $state.factory++; $null }.GetNewClosure() `
-        -PreviewHandler { $state.preview++; $false }.GetNewClosure()
-    ShouldBe $iters 0
-    ShouldBe $state.factory 1
-    ShouldBe $state.preview 0
-}
-It 'runs exactly one iteration when preview returns $false' {
-    $state = @{ factory = 0; preview = 0 }
-    $iters = Invoke-CaptureLoop `
-        -CaptureFactory { $state.factory++; [pscustomobject]@{ Id = $state.factory } }.GetNewClosure() `
-        -PreviewHandler { $state.preview++; $false }.GetNewClosure()
-    ShouldBe $iters 1
-    ShouldBe $state.factory 1
-    ShouldBe $state.preview 1
-}
-It 'calls the capture factory once per iteration (no bitmap reuse across New-snip)' {
-    # The preview window disposes the capture it receives, so every loop
-    # iteration must produce a fresh capture. This asserts the capture-ownership invariant.
-    $state = @{ factory = 0; preview = 0 }
-    $iters = Invoke-CaptureLoop `
-        -CaptureFactory { $state.factory++; [pscustomobject]@{ Id = $state.factory } }.GetNewClosure() `
-        -PreviewHandler { $state.preview++; $state.preview -lt 3 }.GetNewClosure()
-    ShouldBe $iters 3
-    ShouldBe $state.factory 3
-    ShouldBe $state.preview 3
-}
-It 'never hands the same capture instance to the preview twice' {
-    $state = @{
-        factory = 0
-        preview = 0
-        seen    = (New-Object System.Collections.Generic.List[object])
-    }
-    $null = Invoke-CaptureLoop `
-        -CaptureFactory { $state.factory++; [pscustomobject]@{ Id = $state.factory } }.GetNewClosure() `
-        -PreviewHandler {
-            param($cap)
-            foreach ($prev in $state.seen) {
-                if ([object]::ReferenceEquals($prev, $cap)) {
-                    throw "Preview received a reused capture instance (Id=$($cap.Id)) on iteration $($state.preview)"
-                }
-            }
-            $state.seen.Add($cap) | Out-Null
-            $state.preview++
-            $state.preview -lt 4
-        }.GetNewClosure()
-    ShouldBe $state.seen.Count 4
-}
-It 'exits immediately when factory returns null mid-loop' {
-    $state = @{ factory = 0; preview = 0 }
-    $iters = Invoke-CaptureLoop `
-        -CaptureFactory {
-            $state.factory++
-            if ($state.factory -eq 2) { return $null }
-            [pscustomobject]@{ Id = $state.factory }
-        }.GetNewClosure() `
-        -PreviewHandler { $state.preview++; $true }.GetNewClosure()   # always request another snip
-    ShouldBe $iters 1
-    ShouldBe $state.factory 2
-    ShouldBe $state.preview 1
-}
-It 'honours MaxIterations safeguard against a preview that always requests more' {
-    $state = @{ factory = 0; preview = 0 }
-    $iters = Invoke-CaptureLoop -MaxIterations 5 `
-        -CaptureFactory { $state.factory++; [pscustomobject]@{ Id = $state.factory } }.GetNewClosure() `
-        -PreviewHandler { $state.preview++; $true }.GetNewClosure()
-    ShouldBe $iters 5
-    ShouldBe $state.factory 5
-    ShouldBe $state.preview 5
-}
-It 'passes the capture from the current iteration into the preview handler' {
-    $state = @{
-        factory  = 0
-        received = (New-Object System.Collections.Generic.List[int])
-    }
-    $null = Invoke-CaptureLoop `
-        -CaptureFactory { $state.factory++; [pscustomobject]@{ Id = $state.factory } }.GetNewClosure() `
-        -PreviewHandler {
-            param($cap)
-            $state.received.Add($cap.Id) | Out-Null
-            $state.received.Count -lt 3
-        }.GetNewClosure()
-    ShouldBe $state.received.Count 3
-    ShouldBe $state.received[0] 1
-    ShouldBe $state.received[1] 2
-    ShouldBe $state.received[2] 3
-}
-
-Describe 'Capture entry points serialize through the coordinator'
-# Structural guard: Task 3 replaces the nested Invoke-CaptureLoop call sites
-# with one coordinator.  Keep the old pure loop tests above as the capture-ownership
-# regression proof, but require every compatibility entry point to submit a
-# request instead of opening a capture or Preview surface itself.
-$script:SnipITSource  = Get-Content -Raw (Join-Path $PSScriptRoot 'SnipIT.ps1')
-$script:SnipITTokens = $null
-$script:SnipITParseErrors = $null
-$script:SnipITAst = [System.Management.Automation.Language.Parser]::ParseInput(
-    $script:SnipITSource,
-    [ref]$script:SnipITTokens,
-    [ref]$script:SnipITParseErrors)
-function Get-FunctionBody {
-    param([string]$Name)
-    $pattern = "(?ms)^function\s+$([regex]::Escape($Name))\s*\{(.*?)^\}"
-    $m = [regex]::Match($script:SnipITSource, $pattern)
-    if (-not $m.Success) { throw "Function '$Name' not found in SnipIT.ps1" }
-    return $m.Groups[1].Value
-}
-function Get-SnipFunctionAst {
-    param([string]$Name)
-    $matches = @($script:SnipITAst.FindAll({
-        param($node)
-        $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
-            $node.Name -eq $Name
-    }.GetNewClosure(), $true))
-    if ($matches.Count -ne 1) {
-        throw "Expected one function AST for '$Name', found $($matches.Count)"
-    }
-    $matches[0]
-}
-function Get-SnipCommandAsts {
-    param(
-        [string]$FunctionName,
-        [string]$CommandName
-    )
-    $scope = if ([string]::IsNullOrWhiteSpace($FunctionName)) {
-        $script:SnipITAst
-    } else {
-        (Get-SnipFunctionAst -Name $FunctionName).Body
-    }
-    @($scope.FindAll({
-        param($node)
-        $node -is [System.Management.Automation.Language.CommandAst] -and
-            $node.GetCommandName() -eq $CommandName
-    }.GetNewClosure(), $true))
-}
-function Get-SnipCommandParameterValue {
-    param(
-        [System.Management.Automation.Language.CommandAst]$Command,
-        [string]$Name
-    )
-    $elements = $Command.CommandElements
-    for ($index = 0; $index -lt $elements.Count; $index++) {
-        $element = $elements[$index]
-        if ($element -isnot [System.Management.Automation.Language.CommandParameterAst] -or
-            $element.ParameterName -ne $Name) {
-            continue
-        }
-        $valueAst = $element.Argument
-        if ($null -eq $valueAst -and $index + 1 -lt $elements.Count -and
-            $elements[$index + 1] -isnot [System.Management.Automation.Language.CommandParameterAst]) {
-            $valueAst = $elements[$index + 1]
-        }
-        if ($valueAst -is [System.Management.Automation.Language.StringConstantExpressionAst]) {
-            return $valueAst.Value
-        }
-        if ($null -ne $valueAst) { return $valueAst.Extent.Text }
-        return $null
-    }
-    return $null
-}
-function Test-SnipCommandParameter {
-    param(
-        [System.Management.Automation.Language.CommandAst]$Command,
-        [string]$Name
-    )
-    foreach ($element in $Command.CommandElements) {
-        if ($element -is [System.Management.Automation.Language.CommandParameterAst] -and
-            $element.ParameterName -eq $Name) {
-            return $true
-        }
-    }
-    $false
-}
-function Get-SnipContainingFunctionName {
-    param([System.Management.Automation.Language.Ast]$Ast)
-    $current = $Ast.Parent
-    while ($null -ne $current) {
-        if ($current -is [System.Management.Automation.Language.FunctionDefinitionAst]) {
-            return $current.Name
-        }
-        $current = $current.Parent
-    }
-    return $null
-}
-foreach ($fn in 'Invoke-SmartCapture', 'Invoke-FullScreenCapture', 'Invoke-WindowCapture') {
-    It "$fn submits through Request-SnipCapture" {
-        $body = Get-FunctionBody -Name $fn
-        ShouldBeTrue ($body -match '\bRequest-SnipCapture\b')
-    }
-    It "$fn cannot invoke capture or Preview surfaces directly" {
-        $body = Get-FunctionBody -Name $fn
-        ShouldBeFalse ($body -match '\b(?:Invoke-CaptureLoop|Show-SmartOverlay|Show-PreviewWindow|New-ScreenBitmap|Invoke-PendingCapture)\b')
+It 'captures an external foreground and never a SnipIT window or a zero handle' {
+    # The fallback is the last external window: the widget "Window" / tray
+    # "Active window" click itself made SnipIT the foreground.
+    $self = [IntPtr]::new(111); $target = [IntPtr]::new(777); $last = [IntPtr]::new(4242)
+    ForEachCase @(
+        @{ Name = 'zero foreground'; Foreground = [IntPtr]::Zero; Self = @([IntPtr]::new(5)); Expected = $null }
+        @{ Name = 'untyped zero foreground'; Foreground = 0; Self = @(5); Expected = $null }
+        @{ Name = 'SnipIT foreground'; Foreground = $self; Self = @($self); Expected = $null }
+        @{ Name = 'foreground in a larger self set'; Foreground = [IntPtr]::new(20)
+           Self = @([IntPtr]::new(10), [IntPtr]::new(20), [IntPtr]::new(30)); Expected = $null }
+        @{ Name = 'external foreground'; Foreground = $target; Self = @($self); Expected = $target }
+        @{ Name = 'empty self set'; Foreground = $target; Self = @(); Expected = $target }
+        @{ Name = 'nothing registered yet'; Foreground = $target; Self = $null; Expected = $target }
+        @{ Name = 'falls back from SnipIT'; Foreground = $self; Self = @($self); Fallback = $last; Expected = $last }
+        @{ Name = 'falls back from an unregistered SnipIT window'; Foreground = [IntPtr]::new(222); Self = @()
+           Fallback = $last; ForegroundIsSelf = $true; Expected = $last }
+        @{ Name = 'falls back from no foreground'; Foreground = [IntPtr]::Zero; Fallback = $last; Expected = $last }
+        @{ Name = 'external foreground beats the fallback'; Foreground = $target; Self = @($self); Fallback = $last; Expected = $target }
+        @{ Name = 'never falls back to SnipIT'; Foreground = $self; Self = @($self); Fallback = $self; Expected = $null }
+        @{ Name = 'never falls back to zero'; Foreground = $self; Self = @($self); Fallback = [IntPtr]::Zero; Expected = $null }
+    ) {
+        param($c)
+        $arguments = @{ ForegroundHwnd = $c.Foreground }
+        if ($c.ContainsKey('Self')) { $arguments.SelfWindowHandles = $c.Self }
+        if ($c.ContainsKey('Fallback')) { $arguments.FallbackHwnd = $c.Fallback }
+        if ($c.ForegroundIsSelf) { $arguments.ForegroundIsSelf = $true }
+        $r = Resolve-WindowCaptureTarget @arguments
+        if ($null -eq $c.Expected) { ShouldBeTrue ($null -eq $r) } else { ShouldBe $r $c.Expected }
     }
 }
 
@@ -1151,101 +650,45 @@ function ShouldThrowType {
 }
 
 Describe 'Approved theme and settings contracts'
-It 'owns no styles: the theme layer is ThemeMode plus value passes' {
-    # The UI runs on the stock WPF Fluent dictionaries and edits their values in
-    # place. Any reintroduced style / template / resource-map factory is a
-    # regression. Asserted against the source text because the theme layer is
-    # not loaded in CoreOnly.
-    foreach ($retired in 'Get-SnipThemeTokens','Get-SnipFluentPalette',
-            'New-SnipThemeResources','Add-SnipThemeResources') {
-        ShouldBeFalse ($script:SnipITSource -match "function\s+$retired\b")
-        ShouldBe (Get-Command $retired -ErrorAction SilentlyContinue) $null
+It 'rejects malformed contrast colors' {
+    ShouldThrowType -Body {
+        Get-SnipContrastRatio -Foreground '#FFF' -Background '#000000' | Out-Null
+    } -ExceptionType ([ArgumentException])
+}
+
+Describe 'Root wiring a portable load cannot run'
+# The hotkey callback, the tray/widget submit adapter, Preview's New closure,
+# the WinForms colour opt-in and the windows' XAML only execute in a real
+# launch, so their source text is the one place a test can see them.
+$script:SnipITFlatSource = (Get-Content -Raw -LiteralPath $scriptUnderTest) -replace '\s*`\r?\n\s*', ' '
+It 'sends the hotkey, the utility surfaces and Preview New through the coordinator' {
+    foreach ($call in
+        'Request-SnipCapture -Coordinator $script:CaptureCoordinator -Mode Smart -Source Hotkey',
+        'Request-SnipCapture -Coordinator $utilityState.Coordinator -Mode $Mode -Delay $Delay -Source $Source -MonitorId $MonitorId',
+        'Request-SnipCapture -Coordinator $coordinatorForPreview -Mode Smart -Source PreviewNew') {
+        if (-not $script:SnipITFlatSource.Contains($call)) { throw "SnipIT.ps1 no longer makes: $call" }
     }
-    ShouldBeFalse ($script:SnipITSource -match "ThemeResources = @'")
-    $body = Get-FunctionBody 'Initialize-SnipWindowTheme'
-    ShouldBeTrue ($body -match 'ThemeMode')
-    ShouldBeFalse ($body -match 'ResourceMap')
-    # The theme layer publishes the Darkroom tokens, grounds the window on one
-    # of them, rewrites Fluent's own keys onto them in place (surfaces, then
-    # accents) and paints the caption bar to match. The Windows app theme is
-    # never read.
-    ShouldBeTrue ($body -match 'Register-SnipDarkroomResources')
-    ShouldBeTrue ($body -match 'Set-SnipDarkroomSurfaces')
-    ShouldBeTrue ($body -match 'Set-SnipAccentColors')
-    ShouldBeTrue ($body -match 'Set-SnipWindowChrome')
-    ShouldBeTrue ($body -match '\$script:SnipDarkroomTokens\[\$Surface\]')
-    ShouldBeTrue ($body -match "ValidateSet\('Chrome', 'Panel'\)")
-    ShouldBeFalse ($body -match 'Get-SnipSystemThemeMode')
-    ShouldBeFalse ($script:SnipITSource -match 'function\s+Get-SnipSystemThemeMode\b')
-    ShouldBeFalse ($script:SnipITSource -match 'SNIPIT_THEME_MODE')
-    ShouldBeFalse ($script:SnipITSource -match 'AppsUseLightTheme')
-    # The retired graphite ground and neutral pass are gone.
-    ShouldBeFalse ($script:SnipITSource -match 'SnipGroundLevel|Set-SnipNeutralSurfaces|Get-SnipNeutralColor')
-    # High Contrast keeps the palette Windows built, ground included.
-    ShouldBeTrue ($body -match 'if \(\$HighContrast\)')
-    ShouldBeTrue ($body -match 'SetResourceReference')
-    # No colour literal lives here: every colour comes from the Darkroom
-    # tokens.
-    $code = (($body -split "`n") | Where-Object { $_ -notmatch '^\s*#' }) -join "`n"
-    ShouldBeFalse ($code -match '#[0-9A-Fa-f]{6}')
 }
-It 'declares the fixed accent exactly once, as a base to derive from' {
-    # One token in the whole script's accent story. The six tints are computed
-    # from it, so a change of accent is a change of one literal. (The Cyan
-    # annotation swatch shares the value but is the user's colour, not ours.)
-    $declarations = [regex]::Matches($script:SnipITSource, "(?m)^\s*Accent = '#4FD1E8'")
-    ShouldBe $declarations.Count 1
-    ShouldBeTrue ($script:SnipITSource -match
-        '\$script:SnipAccentBaseHex = \$script:SnipDarkroomTokens\.Accent')
-    ShouldBe $script:SnipAccentBaseHex '#4FD1E8'
+It 'carries exactly one well-formed Last updated stamp in its header' {
+    $stamps = @([regex]::Matches($script:SnipITFlatSource, '(?m)^\s*Last updated: (\d{4}-\d{2}-\d{2} \d{2}:\d{2}) UTC\s*$'))
+    ShouldBe @([regex]::Matches($script:SnipITFlatSource, 'Last updated:')).Count 1
+    ShouldBe $stamps.Count 1
+    $parsed = [datetime]::MinValue
+    ShouldBeTrue ([datetime]::TryParseExact($stamps[0].Groups[1].Value, 'yyyy-MM-dd HH:mm',
+        [cultureinfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref]$parsed))
 }
-It 'reaches the WinForms colour mode through reflection' {
-    # The opt-in has to be reachable on a runtime where the API does not exist
-    # at all.
-    $body = Get-FunctionBody 'Enable-SnipWinFormsColorMode'
-    ShouldBeTrue ($body -match "'System\.Windows\.Forms\.SystemColorMode' -as \[type\]")
-    ShouldBeTrue ($body -match "GetMethod\('SetColorMode'")
-    # The tray menu paints from the Darkroom colour table, but High Contrast
-    # still gets the stock renderer and the system colours.
-    $menuBody = Get-FunctionBody 'New-SnipTrayMenu'
-    ShouldBeTrue ($menuBody -match 'Test-SnipHighContrast')
-    ShouldBeTrue ($menuBody -match 'New-SnipTrayRenderer')
-    ShouldBeTrue ($menuBody -match
-        '\[System\.Windows\.Forms\.ToolStripProfessionalRenderer\]::new\(\)')
-    # The opt-in must precede the first WinForms object or WinForms has already
-    # latched its palette.
-    $optIn = $script:SnipITSource.IndexOf('[void](Enable-SnipWinFormsColorMode)')
-    $firstForm = $script:SnipITSource.IndexOf('New-Object System.Windows.Forms.Form')
+It 'opts WinForms into its colour mode before the first form exists' {
+    # WinForms latches its palette when the first control is created.
+    $optIn = $script:SnipITFlatSource.IndexOf('[void](Enable-SnipWinFormsColorMode)', [StringComparison]::Ordinal)
+    $firstForm = $script:SnipITFlatSource.IndexOf('New-Object System.Windows.Forms.Form', [StringComparison]::Ordinal)
     ShouldBeTrue ($optIn -gt 0)
     ShouldBeTrue ($optIn -lt $firstForm)
-}
-It 'no longer carries the dead Mica helper' {
-    # Set-MicaBackdrop had no callers and asked DWM for the very backdrop the
-    # caption pass now turns off.
-    ShouldBeFalse ($script:SnipITSource -match 'Set-MicaBackdrop')
-    ShouldBeFalse ($script:SnipITSource -match 'DWMSBT_MAINWINDOW')
-    ShouldBeTrue ($script:SnipITSource -match 'DWMSBT_NONE')
-}
-It 'keeps the accent out of the surface pass' {
-    # The surface pass paints surfaces, never signals: Copy & close, checked
-    # toggles, the slider thumb, the checkbox check and hyperlinks are
-    # Set-SnipAccentColors' business.
-    ShouldBeTrue ((Get-FunctionBody 'Set-SnipDarkroomSurfaces') -match "\-like '\*Accent\*'")
-    ShouldBeTrue ((Get-FunctionBody 'Get-SnipDarkroomSurfaceColor') -match "\-like '\*Accent\*'")
-    foreach ($key in 'AccentFillColorDefaultBrush', 'TextOnAccentFillColorPrimary',
-            'AccentButtonBackground') {
-        ShouldBe (Get-SnipDarkroomSurfaceColor $key '#FFFFFFFF') $null
-        ShouldBe (Get-SnipDarkroomSurfaceColor $key '#0FFFFFFF') $null
-    }
-    foreach ($rule in $script:SnipDarkroomKeyRules) {
-        ShouldBeFalse ($rule.Pattern -match 'Accent')
-    }
 }
 It 'names Snip* theme keys only for tokens that exist, and only one function publishes them' {
     # Surfaces may reference Snip<Token>Brush / Snip<Token>Color keys, but each
     # one has to be a real token, and Register-SnipDarkroomResources is the only
     # writer: no stray Resources['Snip...'] assignment anywhere else.
-    $referenced = [regex]::Matches($script:SnipITSource,
+    $referenced = [regex]::Matches($script:SnipITFlatSource,
         "(?:(?:Dynamic|Static)Resource\s+|['""])(Snip(?<token>[A-Za-z0-9]+?)(?:Brush|Color))\b")
     ShouldBeTrue ($referenced.Count -gt 0)
     foreach ($match in $referenced) {
@@ -1254,13 +697,8 @@ It 'names Snip* theme keys only for tokens that exist, and only one function pub
             throw "SnipIT.ps1 references '$($match.Groups[1].Value)', which is not a Darkroom token"
         }
     }
-    ShouldBeFalse ($script:SnipITSource -match "Resources\['Snip")
-    ShouldBeTrue ($script:SnipITSource -match 'function Register-SnipDarkroomResources')
-}
-It 'rejects malformed contrast colors' {
-    ShouldThrowType -Body {
-        Get-SnipContrastRatio -Foreground '#FFF' -Background '#000000' | Out-Null
-    } -ExceptionType ([ArgumentException])
+    ShouldBeFalse ($script:SnipITFlatSource -match "Resources\['Snip")
+    ShouldBeTrue ($script:SnipITFlatSource -match 'function Register-SnipDarkroomResources')
 }
 
 Describe 'Get-SnipDarkroomPalette'
@@ -1352,93 +790,128 @@ It 'rejects a token that does not exist' {
         -ExceptionType ([ArgumentException])
 }
 
-Describe 'Get-SnipDarkroomSurfaceColor'
+Describe 'Darkroom Fluent tables'
+# The table entry a Fluent key has -- the group (token) name for a brush or
+# colour key, the stop list for a gradient -- or $null when Fluent keeps it.
+$script:FluentEntryOf = {
+    param([string]$Key)
+    foreach ($table in $script:SnipFluentBrushTokens, $script:SnipFluentColorTokens) {
+        foreach ($group in $table.GetEnumerator()) {
+            if ((-split $group.Value) -contains $Key) { return $group.Key }
+        }
+    }
+    if ($script:SnipFluentGradientTokens.Contains($Key)) { return $script:SnipFluentGradientTokens[$Key] }
+    $null
+}
+It 'lists every Fluent key once, in one table' {
+    $seen = @{}
+    foreach ($table in $script:SnipFluentBrushTokens, $script:SnipFluentColorTokens) {
+        foreach ($group in $table.GetEnumerator()) {
+            foreach ($key in -split $group.Value) {
+                if ($key -notmatch '^[A-Za-z][A-Za-z0-9]+$') { throw "malformed key '$key'" }
+                if ($seen.ContainsKey($key)) { throw "'$key' is listed twice" }
+                $seen[$key] = $group.Key
+            }
+        }
+    }
+    foreach ($key in $script:SnipFluentGradientTokens.Keys) {
+        if ($seen.ContainsKey($key)) { throw "'$key' is listed twice" }
+    }
+    ShouldBeTrue ($seen.Count -gt 400)
+    # A Color key is one of Fluent's palette entries, never a brush.
+    foreach ($group in $script:SnipFluentColorTokens.GetEnumerator()) {
+        foreach ($key in -split $group.Value) {
+            ShouldBeTrue ($key -match 'Color' -and $key -notmatch 'Brush$')
+        }
+    }
+}
+It 'names only Darkroom tokens and accent rungs, with an optional alpha' {
+    $isToken = {
+        param([string]$Spec)
+        if ($Spec -notmatch '^(?<token>[A-Za-z0-9]+)(@[0-9A-F]{2})?$') { return $false }
+        $script:SnipDarkroomTokens.Contains($Matches.token) -or
+            $Matches.token -match '^Accent(Dark|Light)[123]$'
+    }
+    foreach ($table in $script:SnipFluentBrushTokens, $script:SnipFluentColorTokens) {
+        foreach ($name in $table.Keys) {
+            if (-not (& $isToken $name)) { throw "group '$name' is not a token" }
+        }
+    }
+    foreach ($entry in $script:SnipFluentGradientTokens.GetEnumerator()) {
+        foreach ($stop in -split $entry.Value) {
+            if ($stop -ne '-' -and -not (& $isToken $stop)) { throw "$($entry.Key) stop '$stop'" }
+        }
+    }
+}
 It 'grounds every window key on the chrome, light mode included' {
     foreach ($key in 'ApplicationBackgroundBrush', 'ApplicationBackgroundColor',
-            'ApplicationBackgroundColorDark', 'WindowBackground') {
-        ShouldBe (Get-SnipDarkroomSurfaceColor $key '#FF202020') '#FF1E1F23'
+            'ApplicationBackgroundColorDark', 'ApplicationBackgroundColorLight', 'WindowBackground') {
+        ShouldBe (& $script:FluentEntryOf $key) 'Chrome'
     }
-    ShouldBe (Get-SnipDarkroomSurfaceColor 'ApplicationBackgroundColorLight' '#FFFAFAFA') '#FF1E1F23'
 }
 It 'lands Fluent''s opaque surfaces on mat, chrome and panel' {
-    ShouldBe (Get-SnipDarkroomSurfaceColor 'SolidBackgroundFillColorBaseAlt' '#FF0A0A0A') '#FF16171A'
-    ShouldBe (Get-SnipDarkroomSurfaceColor 'SolidBackgroundFillColorBaseBrush' '#FF202020') '#FF1E1F23'
-    ShouldBe (Get-SnipDarkroomSurfaceColor 'SolidBackgroundFillColorSecondary' '#FF1C1C1C') '#FF1E1F23'
+    ShouldBe (& $script:FluentEntryOf 'SolidBackgroundFillColorBaseAlt') 'Mat'
+    ShouldBe (& $script:FluentEntryOf 'SolidBackgroundFillColorBaseBrush') 'Chrome'
+    ShouldBe (& $script:FluentEntryOf 'SolidBackgroundFillColorSecondary') 'Chrome'
     foreach ($key in 'FlyoutBackground', 'ContextMenuBackground', 'ToolTipBackground',
             'ComboBoxDropDownBackground', 'SolidBackgroundFillColorTertiary') {
-        ShouldBe (Get-SnipDarkroomSurfaceColor $key '#FF2C2C2C') '#FF25262B'
+        ShouldBe (& $script:FluentEntryOf $key) 'Panel'
     }
 }
 It 'resolves translucent control washes to opaque raised and hover greys' {
-    ShouldBe (Get-SnipDarkroomSurfaceColor 'ControlFillColorDefault' '#0FFFFFFF') '#FF303137'
-    ShouldBe (Get-SnipDarkroomSurfaceColor 'ButtonBackground' '#0FFFFFFF') '#FF303137'
-    ShouldBe (Get-SnipDarkroomSurfaceColor 'ButtonBackgroundPointerOver' '#15FFFFFF') '#FF3A3B42'
-    ShouldBe (Get-SnipDarkroomSurfaceColor 'ButtonBackgroundPressed' '#08FFFFFF') '#FF25262B'
-    ShouldBe (Get-SnipDarkroomSurfaceColor 'CardBackgroundFillColorDefault' '#0DFFFFFF') '#FF25262B'
+    ShouldBe (& $script:FluentEntryOf 'ControlFillColorDefault') 'Raised'
+    ShouldBe (& $script:FluentEntryOf 'ButtonBackground') 'Raised'
+    ShouldBe (& $script:FluentEntryOf 'ButtonBackgroundPointerOver') 'Hover'
+    ShouldBe (& $script:FluentEntryOf 'ButtonBackgroundPressed') 'Panel'
+    ShouldBe (& $script:FluentEntryOf 'CardBackgroundFillColorDefault') 'Panel'
     # The focused text box drops back to the chrome, the darkest field.
-    ShouldBe (Get-SnipDarkroomSurfaceColor 'TextControlBackgroundFocused' '#B31E1E1E') '#FF1E1F23'
+    ShouldBe (& $script:FluentEntryOf 'TextControlBackgroundFocused') 'Chrome'
 }
 It 'puts every border on Line, and strong strokes on the tertiary ink' {
-    foreach ($case in @(
-            @('DividerStrokeColorDefault', '#15FFFFFF'),
-            @('ControlStrokeColorDefault', '#12FFFFFF'),
-            @('CardStrokeColorDefault', '#19000000'),
-            @('SurfaceStrokeColorDefault', '#66757575'),
-            @('ButtonBorderBrushPressed', '#12FFFFFF'),
-            @('CardStrokeColorDefaultSolid', '#FF1C1C1C'))) {
-        ShouldBe (Get-SnipDarkroomSurfaceColor $case[0] $case[1]) '#FF4A4C55'
+    foreach ($key in 'DividerStrokeColorDefault', 'ControlStrokeColorDefault',
+            'CardStrokeColorDefault', 'SurfaceStrokeColorDefault', 'ButtonBorderBrushPressed',
+            'CardStrokeColorDefaultSolid') {
+        ShouldBe (& $script:FluentEntryOf $key) 'Line'
     }
-    ShouldBe (Get-SnipDarkroomSurfaceColor 'ControlStrongStrokeColorDefault' '#8BFFFFFF') '#FF9799A2'
+    ShouldBe (& $script:FluentEntryOf 'ControlStrongStrokeColorDefault') 'Ink3'
+    ShouldBe (& $script:FluentEntryOf 'ControlElevationBorderBrush') 'Line Line'
 }
 It 'maps the text ladder onto Ink, Ink2, Ink3 and Disabled' {
-    ShouldBe (Get-SnipDarkroomSurfaceColor 'TextFillColorPrimary' '#FFFFFFFF') '#FFECECEE'
-    ShouldBe (Get-SnipDarkroomSurfaceColor 'TextFillColorSecondaryBrush' '#C5FFFFFF') '#FFA6A7AE'
-    ShouldBe (Get-SnipDarkroomSurfaceColor 'TextFillColorTertiary' '#87FFFFFF') '#FF9799A2'
-    ShouldBe (Get-SnipDarkroomSurfaceColor 'TextFillColorDisabled' '#5DFFFFFF') '#FF62646C'
-    ShouldBe (Get-SnipDarkroomSurfaceColor 'ButtonForeground' '#FFFFFFFF') '#FFECECEE'
+    ShouldBe (& $script:FluentEntryOf 'TextFillColorPrimary') 'Ink'
+    ShouldBe (& $script:FluentEntryOf 'TextFillColorSecondaryBrush') 'Ink2'
+    ShouldBe (& $script:FluentEntryOf 'TextFillColorTertiary') 'Ink3'
+    ShouldBe (& $script:FluentEntryOf 'TextFillColorDisabled') 'Disabled'
+    ShouldBe (& $script:FluentEntryOf 'ButtonForeground') 'Ink'
 }
-It 'paints focus, selection and checked toggles in the app''s cyan' {
-    ShouldBe (Get-SnipDarkroomSurfaceColor 'FocusStrokeColorOuter' '#FFFFFFFF') '#FF4FD1E8'
-    ShouldBe (Get-SnipDarkroomSurfaceColor 'FocusStrokeColorInnerBrush' '#B3000000') '#FF16171A'
-    ShouldBe (Get-SnipDarkroomSurfaceColor 'ToggleButtonBackgroundChecked' '#FFDB9EE5') '#FF25383F'
-    ShouldBe (Get-SnipDarkroomSurfaceColor 'ToggleButtonBackgroundCheckedPointerOver' '#FFDB9EE5') '#FF25383F'
-    ShouldBe (Get-SnipDarkroomSurfaceColor 'ToggleButtonForegroundChecked' '#FF000000') '#FF4FD1E8'
-    ShouldBe (Get-SnipDarkroomSurfaceColor 'ToggleSwitchKnobFillOn' '#FF000000') '#FF0B2A30'
-    ShouldBe (Get-SnipDarkroomSurfaceColor 'CheckBoxCheckGlyphForeground' '#FF000000') '#FF0B2A30'
-    # Disabled checked is not a signal; it takes the generic ladder.
-    ShouldBe (Get-SnipDarkroomSurfaceColor 'ToggleButtonBackgroundCheckedDisabled' '#28FFFFFF') '#FF4A4C55'
+It 'paints the accent, focus, selection and checked toggles in the app''s cyan' {
+    foreach ($key in 'AccentFillColorDefaultBrush', 'AccentButtonBackground',
+            'FocusStrokeColorOuter', 'TextControlSelectionHighlightColor',
+            'ToggleButtonForegroundChecked', 'SliderThumbBackground') {
+        ShouldBe (& $script:FluentEntryOf $key) 'Accent'
+    }
+    # Fluent Dark fills with the Windows accent's Light2 tint, so that is the
+    # rung that lands on the cyan base.
+    ShouldBe (& $script:FluentEntryOf 'SystemAccentColorLight2') 'Accent'
+    ShouldBe (& $script:FluentEntryOf 'TextControlBorderBrushFocused') 'Accent -'
+    ShouldBe (& $script:FluentEntryOf 'FocusStrokeColorInnerBrush') 'Mat'
+    foreach ($key in 'ToggleButtonBackgroundChecked', 'ToggleButtonBackgroundCheckedPointerOver') {
+        ShouldBe (& $script:FluentEntryOf $key) 'AccentDim'
+    }
+    foreach ($key in 'ToggleSwitchKnobFillOn', 'CheckBoxCheckGlyphForeground',
+            'TextOnAccentFillColorPrimaryBrush', 'AccentButtonForeground') {
+        ShouldBe (& $script:FluentEntryOf $key) 'OnAccent'
+    }
+    # Ink on an accent keeps Fluent's alpha; disabled checked is not a signal.
+    ShouldBe (& $script:FluentEntryOf 'AccentButtonForegroundPressed') 'OnAccent@80'
+    ShouldBe (& $script:FluentEntryOf 'ToggleButtonBackgroundCheckedDisabled') 'Line'
 }
 It 'leaves hues, transparency, smoke and ink-for-light-surfaces alone' {
-    ShouldBe (Get-SnipDarkroomSurfaceColor 'SystemFillColorCaution' '#FFFCE100') $null
-    ShouldBe (Get-SnipDarkroomSurfaceColor 'SystemFillColorCautionBackground' '#FF433519') $null
-    ShouldBe (Get-SnipDarkroomSurfaceColor 'ControlFillColorTransparent' '#00FFFFFF') $null
-    ShouldBe (Get-SnipDarkroomSurfaceColor 'SmokeFillColorDefault' '#4D000000') $null
-    ShouldBe (Get-SnipDarkroomSurfaceColor 'TextFillColorInverse' '#E4000000') $null
-    ShouldBe (Get-SnipDarkroomSurfaceColor 'CalendarViewTodayForeground' '#FF000000') $null
-}
-It 'returns only opaque Darkroom values, and nothing on a second pass' {
-    $tokens = @((Get-SnipDarkroomPalette).psobject.Properties |
-        ForEach-Object { (Get-SnipColorChannels -Color $_.Value).Rgb })
-    foreach ($case in @(
-            @('ApplicationBackgroundBrush', '#FF202020'), @('ControlFillColorDefault', '#0FFFFFFF'),
-            @('ButtonBackgroundPointerOver', '#15FFFFFF'), @('DividerStrokeColorDefault', '#15FFFFFF'),
-            @('TextFillColorSecondary', '#C5FFFFFF'), @('FlyoutBackground', '#FF2C2C2C'),
-            @('FocusStrokeColorOuter', '#FFFFFFFF'), @('ToggleButtonBackgroundChecked', '#FFDB9EE5'),
-            @('ScrollBarThumbFill', '#8BFFFFFF'), @('SliderOuterThumbBackground', '#FF454545'))) {
-        $first = Get-SnipDarkroomSurfaceColor $case[0] $case[1]
-        $channels = Get-SnipColorChannels -Color $first
-        ShouldBe $channels.A 255
-        ShouldBeTrue ($tokens -contains $channels.Rgb)
-        ShouldBe (Get-SnipDarkroomSurfaceColor $case[0] $first) $null
+    foreach ($key in 'SystemFillColorCaution', 'SystemFillColorCautionBackground',
+            'SystemFillColorCritical', 'SystemFillColorCriticalBrush', 'SystemFillColorSuccess',
+            'ControlFillColorTransparent', 'SmokeFillColorDefault', 'TextFillColorInverse',
+            'CalendarViewTodayForeground') {
+        ShouldBe (& $script:FluentEntryOf $key) $null
     }
-}
-It 'accepts any object exposing A/R/G/B bytes' {
-    $wash = [pscustomobject]@{ A = 15; R = 255; G = 255; B = 255 }
-    ShouldBe (Get-SnipDarkroomSurfaceColor 'ControlFillColorDefault' $wash) '#FF303137'
-}
-It 'rejects a malformed colour' {
-    ShouldThrowType -Body { Get-SnipDarkroomSurfaceColor 'x' '#FFF' | Out-Null } `
-        -ExceptionType ([ArgumentException])
 }
 
 Describe 'Get-SnipMarkSwatches'
@@ -1465,19 +938,6 @@ It 'resolves the legacy colour names only when asked' {
     ShouldBe $all.Blue '#4FD1E8'
     foreach ($alias in $script:SnipMarkSwatchAliases.GetEnumerator()) {
         ShouldBeTrue $script:SnipMarkSwatches.Contains($alias.Value)
-    }
-}
-
-Describe 'Darkroom leftovers'
-It 'carries no amber, graphite or old-accent literal' {
-    # The graphite ground (#3C3C3C) and amber accent (#FFB020) are retired; so
-    # are their RGB spellings and the old annotation yellow.
-    foreach ($pattern in 'FFB020', '#3C3C3C', 'FromArgb\(255, 60, 60, 60\)',
-            '255, ?176, ?32', '0xFF, 0xB0, 0x20', '0x3C, 0x3C, 0x3C', 'FFDE00',
-            '(?i)\bamber\b', '(?i)\bgraphite\b') {
-        if ($script:SnipITSource -match $pattern) {
-            throw "SnipIT.ps1 still carries '$($Matches[0])'"
-        }
     }
 }
 
@@ -1553,7 +1013,7 @@ It 'agrees with the mixer it is built from' {
     }
 }
 It 'climbs monotonically from Dark3 to Light3' {
-    # The ladder is what the shift in Get-SnipAccentMap slides along, so the
+    # Fluent's accent variants land on these rungs in order, so the
     # rungs have to stay in order and distinct: no channel may fall, and the
     # luma has to rise at every rung. A channel already at 255 cannot climb
     # further toward white, so the per-channel test is non-decreasing only.
@@ -1591,109 +1051,6 @@ It 'derives from whatever base it is handed' {
     ShouldBe $blue.Dark1.Hex (Get-SnipAccentTint -Color '#0078D4' -Toward Black -Amount 0.2).Hex
 }
 
-Describe 'Get-SnipAccentMap and Get-SnipAccentReplacement'
-# A stand-in for the Fluent dictionaries: the Windows accent family on one side,
-# a synthetic set of resource entries on the other. Values are the purple accent
-# this machine's Windows shipped when the swap was written, so the assertions
-# read as 'purple in, cyan out'.
-$script:PurpleFamily = [ordered]@{
-    Dark3 = '#FF400E59'; Dark2 = '#FF692782'; Dark1 = '#FF8E3AA7'
-    Base = '#FFA94DC1'
-    Light1 = '#FFB763CB'; Light2 = '#FFDB9EE5'; Light3 = '#FFF0C0F4'
-}
-It 'maps a synthetic dictionary: accent and Light2 go cyan, grey is untouched' {
-    $map = Get-SnipAccentMap -Source $script:PurpleFamily
-    $dictionary = [ordered]@{
-        AccentFillColorDefaultBrush = '#FFA94DC1'
-        AccentTextFillColorTertiaryBrush = '#FFDB9EE5'
-        ControlFillColorDefaultBrush = '#FF2D2D2D'
-    }
-    $swapped = [ordered]@{}
-    foreach ($entry in $dictionary.GetEnumerator()) {
-        $swapped[$entry.Key] = Get-SnipAccentReplacement $entry.Key $entry.Value -Map $map
-    }
-    ShouldBe $swapped['AccentFillColorDefaultBrush'] '#FF4FD1E8'
-    ShouldBe $swapped['AccentTextFillColorTertiaryBrush'] '#FF95E3F1'
-    # An unrelated grey is not a family member, so it has no replacement and the
-    # caller leaves the entry exactly as Fluent wrote it.
-    ShouldBe $swapped['ControlFillColorDefaultBrush'] $null
-}
-It 'keeps every family member distinct after the swap' {
-    $map = Get-SnipAccentMap -Source $script:PurpleFamily
-    $seen = @{}
-    foreach ($entry in $script:PurpleFamily.GetEnumerator()) {
-        $swapped = Get-SnipAccentReplacement 'AccentFillColorDefaultBrush' $entry.Value -Map $map
-        ShouldBeFalse $seen.ContainsKey($swapped)
-        $seen[$swapped] = $entry.Key
-    }
-    ShouldBe $seen.Count 7
-}
-It 'shifts the whole ladder so the anchor lands on the accent base' {
-    # Light mode Fluent fills with Dark1 and Dark mode with Light2, so that the
-    # ink Windows chose reads against it. Anchoring on the variant in use is what
-    # keeps the accent button on the base whichever dictionary Fluent built.
-    $light = Get-SnipAccentMap -Source $script:PurpleFamily -Anchor 'Dark1'
-    ShouldBe (Get-SnipAccentReplacement 'x' '#FF8E3AA7' -Map $light) '#FF4FD1E8'
-    ShouldBe $light.Shift 1
-    $dark = Get-SnipAccentMap -Source $script:PurpleFamily -Anchor 'Light2'
-    ShouldBe (Get-SnipAccentReplacement 'x' '#FFDB9EE5' -Map $dark) '#FF4FD1E8'
-    ShouldBe $dark.Shift -2
-}
-It 'clamps at the ends of the ladder rather than running off it' {
-    $dark = Get-SnipAccentMap -Source $script:PurpleFamily -Anchor 'Light2'
-    # Dark3 shifted two rungs down has nowhere to go, so it stays on Dark3.
-    ShouldBe (Get-SnipAccentReplacement 'x' '#FF400E59' -Map $dark) '#FF20545D'
-    $light = Get-SnipAccentMap -Source $script:PurpleFamily -Anchor 'Dark1'
-    ShouldBe (Get-SnipAccentReplacement 'x' '#FFF0C0F4' -Map $light) '#FFB9EDF6'
-}
-It 'falls back to no shift when the anchor is not a family member' {
-    $map = Get-SnipAccentMap -Source $script:PurpleFamily -Anchor 'NotAVariant'
-    ShouldBe $map.Anchor 'Base'
-    ShouldBe $map.Shift 0
-}
-It 'preserves alpha so a tinted accent wash stays a wash' {
-    $map = Get-SnipAccentMap -Source $script:PurpleFamily
-    ShouldBe (Get-SnipAccentReplacement 'x' '#33A94DC1' -Map $map) '#334FD1E8'
-    ShouldBe (Get-SnipAccentReplacement 'x' '#00DB9EE5' -Map $map) '#0095E3F1'
-}
-It 'forces the ink on an accent to the on-accent teal by key name, not by value' {
-    # These keys hold the black or white Windows picked to read against its own
-    # accent, so there is no family colour to recognise -- only the name.
-    $map = Get-SnipAccentMap -Source $script:PurpleFamily
-    ShouldBe (Get-SnipAccentReplacement 'TextOnAccentFillColorPrimaryBrush' '#FFFFFFFF' `
-        -Map $map) '#FF0B2A30'
-    ShouldBe (Get-SnipAccentReplacement 'AccentButtonForegroundPressed' '#80FFFFFF' `
-        -Map $map) '#800B2A30'
-    # Already the on-accent ink: nothing to do, so nothing is written.
-    ShouldBe (Get-SnipAccentReplacement 'TextOnAccentFillColorPrimaryBrush' '#FF0B2A30' `
-        -Map $map) $null
-    # A fill key of the same family is not ink and keeps taking the family map.
-    ShouldBe (Get-SnipAccentReplacement 'AccentFillColorDefaultBrush' '#FFA94DC1' `
-        -Map $map) '#FF4FD1E8'
-}
-It 'is idempotent: cyan in, nothing out' {
-    # Set-SnipAccentColors runs twice per window -- once at theme time and once
-    # after Show() rebuilds the dictionaries -- so a second pass over an already
-    # cyan dictionary must find nothing to change.
-    $map = Get-SnipAccentMap -Source $script:PurpleFamily
-    foreach ($cyan in '#FF4FD1E8','#FF72DAED','#FF95E3F1','#FFB9EDF6',
-            '#FF3FA7BA','#FF2F7D8B','#FF20545D') {
-        ShouldBe (Get-SnipAccentReplacement 'AccentFillColorDefaultBrush' $cyan -Map $map) $null
-    }
-}
-It 'ignores a family the host could not read' {
-    # Get-SnipSystemAccentFamily yields an empty family on a host with no accent
-    # to report; the map is then empty and every colour survives.
-    $map = Get-SnipAccentMap -Source ([ordered]@{})
-    ShouldBe $map.Colors.Count 0
-    ShouldBe (Get-SnipAccentReplacement 'AccentFillColorDefaultBrush' '#FFA94DC1' `
-        -Map $map) $null
-}
-It 'accepts a partial family and maps only what it was given' {
-    $map = Get-SnipAccentMap -Source ([ordered]@{ Base = '#FFA94DC1' })
-    ShouldBe (Get-SnipAccentReplacement 'x' '#FFA94DC1' -Map $map) '#FF4FD1E8'
-    ShouldBe (Get-SnipAccentReplacement 'x' '#FFDB9EE5' -Map $map) $null
-}
 Describe 'Approved theme and settings contracts (continued)'
 It 'defaults to one Smart capture binding on Q' {
     $pictures = Join-Path ([IO.Path]::GetTempPath()) 'Pictures'
@@ -1706,70 +1063,6 @@ It 'defaults to one Smart capture binding on Q' {
     ShouldBe $settings.SaveFormat 'Png'
     ShouldBe $settings.LaunchAtSignIn $true
     ShouldBe $settings.WidgetVisible $false
-}
-
-Describe 'Preview dispatcher crash handler (unset-variable regression)'
-# The handler that writes %LOCALAPPDATA%\SnipIT\last-error.txt interpolates
-# $logFile from outside the try that computes it. If that try throws, an unset
-# $logFile makes the handler fail under Set-StrictMode and the crash report is
-# lost. Pin the seed assignment so it can never drift back inside the try.
-It 'seeds every variable it reports with before the try that computes it' {
-    $registrarAst = Get-SnipFunctionAst -Name 'Register-SnipDispatcherCrashHandler'
-    $invocations = @($registrarAst.FindAll({
-        param($node)
-        $node -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -and
-            "$($node.Member.Value)" -eq 'add_UnhandledException'
-    }, $true))
-    ShouldBe $invocations.Count 1
-    $handlers = @($registrarAst.FindAll({
-        param($node)
-        $node -is [System.Management.Automation.Language.ScriptBlockExpressionAst] -and
-            $node.Extent.Text -match 'last-error\.txt'
-    }, $true))
-    ShouldBe $handlers.Count 1
-    $handler = $handlers[0].ScriptBlock
-    ShouldBeTrue ($handler.Extent.Text -match 'last-error\.txt')
-
-    $tryStatements = @($handler.FindAll({
-        param($node) $node -is [System.Management.Automation.Language.TryStatementAst]
-    }, $true))
-    ShouldBeTrue ($tryStatements.Count -ge 1)
-
-    $mentions = @($handler.FindAll({
-        param($node)
-        $node -is [System.Management.Automation.Language.VariableExpressionAst] -and
-            $node.VariablePath.UserPath -eq 'logFile'
-    }, $true) | Sort-Object { $_.Extent.StartOffset })
-    # Assigned once unconditionally, once inside the try, and read in the report.
-    ShouldBeTrue ($mentions.Count -ge 3)
-
-    $first = $mentions[0]
-    $insideTry = @($tryStatements | Where-Object {
-        $_.Extent.StartOffset -le $first.Extent.StartOffset -and
-            $_.Extent.EndOffset -ge $first.Extent.EndOffset
-    })
-    ShouldBe $insideTry.Count 0
-
-    $seeds = @($handler.FindAll({
-        param($node)
-        $node -is [System.Management.Automation.Language.AssignmentStatementAst] -and
-            $node.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and
-            $node.Left.VariablePath.UserPath -eq 'logFile'
-    }, $true) | Where-Object { $_.Extent.StartOffset -le $first.Extent.StartOffset })
-    ShouldBe @($seeds).Count 1
-}
-
-It 'is registered once per session, not once per editor window' {
-    # Every editor used to add its own handler and never remove it: N editors
-    # meant N logs and N dialogs per fault.
-    $all = @($script:SnipITAst.FindAll({
-        param($node)
-        $node -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -and
-            "$($node.Member.Value)" -eq 'add_UnhandledException'
-    }, $true))
-    ShouldBe $all.Count 1
-    $previewAst = Get-SnipFunctionAst -Name 'Show-PreviewWindow'
-    ShouldBeTrue ($previewAst.Extent.Text -match 'Register-SnipDispatcherCrashHandler')
 }
 
 Describe 'Get-SnipDispatcherCrashDisposition'
@@ -1874,31 +1167,21 @@ It 'reports instead of throwing when nothing can be opened' {
 }
 
 Describe 'Test-SnipSettingsUnchanged (startup write-skip decision)'
-It 'reports unchanged for byte-identical content' {
-    $json = '{"Version":1,"SaveFormat":"Png"}'
-    ShouldBeTrue (Test-SnipSettingsUnchanged -Existing $json -Candidate $json)
-}
-It 'ignores the trailing terminator Set-Content appends' {
-    $candidate = "{`r`n  `"Version`": 1`r`n}"
-    ShouldBeTrue (Test-SnipSettingsUnchanged -Existing ($candidate + "`r`n") -Candidate $candidate)
-    ShouldBeTrue (Test-SnipSettingsUnchanged -Existing ($candidate + "`n") -Candidate $candidate)
-}
-It 'reports changed when any value differs' {
-    ShouldBeFalse (Test-SnipSettingsUnchanged `
-        -Existing '{"SaveFormat":"Png"}' -Candidate '{"SaveFormat":"Bmp"}')
-}
-It 'is ordinal, so casing counts as a change' {
-    ShouldBeFalse (Test-SnipSettingsUnchanged `
-        -Existing '{"SaveFormat":"Png"}' -Candidate '{"saveformat":"Png"}')
-}
-It 'treats a missing file as changed so the first write always lands' {
-    ShouldBeFalse (Test-SnipSettingsUnchanged -Existing $null -Candidate '{"Version":1}')
-}
-It 'treats an empty file as changed' {
-    ShouldBeFalse (Test-SnipSettingsUnchanged -Existing '' -Candidate '{"Version":1}')
-}
-It 'does not claim equality when there is nothing to compare against' {
-    ShouldBeFalse (Test-SnipSettingsUnchanged -Existing '{"Version":1}' -Candidate $null)
+It 'skips the write only for ordinally equal content, terminator aside' {
+    $crlf = "{`r`n  `"Version`": 1`r`n}"
+    ForEachCase @(
+        @{ Name = 'byte-identical'; Existing = '{"Version":1,"SaveFormat":"Png"}'; Candidate = '{"Version":1,"SaveFormat":"Png"}'; Expected = $true }
+        @{ Name = 'CRLF terminator Set-Content appends'; Existing = "$crlf`r`n"; Candidate = $crlf; Expected = $true }
+        @{ Name = 'LF terminator'; Existing = "$crlf`n"; Candidate = $crlf; Expected = $true }
+        @{ Name = 'a value differs'; Existing = '{"SaveFormat":"Png"}'; Candidate = '{"SaveFormat":"Bmp"}'; Expected = $false }
+        @{ Name = 'casing differs'; Existing = '{"SaveFormat":"Png"}'; Candidate = '{"saveformat":"Png"}'; Expected = $false }
+        @{ Name = 'missing file, so the first write lands'; Existing = $null; Candidate = '{"Version":1}'; Expected = $false }
+        @{ Name = 'empty file'; Existing = ''; Candidate = '{"Version":1}'; Expected = $false }
+        @{ Name = 'nothing to compare against'; Existing = '{"Version":1}'; Candidate = $null; Expected = $false }
+    ) {
+        param($c)
+        ShouldBe ([bool](Test-SnipSettingsUnchanged -Existing $c.Existing -Candidate $c.Candidate)) $c.Expected
+    }
 }
 
 Describe 'Smart capture hotkey contract'
@@ -2055,182 +1338,101 @@ It 'returns only rectangle properties and never mutates the crop it was given' {
     ShouldBe $crop.Height 300
 }
 
-Describe 'Crop-local rectangle contract'
-It 'clips a rectangle across the crop top-left and translates it locally' {
-    $rect = [pscustomobject]@{ X = 90; Y = 90; Width = 40; Height = 40 }
-    $crop = [pscustomobject]@{ X = 100; Y = 100; Width = 100; Height = 100 }
-    $result = ConvertTo-SnipCropLocalRect -Rectangle $rect -Crop $crop
-    ShouldBe $result.X 0
-    ShouldBe $result.Y 0
-    ShouldBe $result.Width 30
-    ShouldBe $result.Height 30
-}
-It 'translates a fully contained rectangle without clipping' {
-    $result = ConvertTo-SnipCropLocalRect `
-        -Rectangle ([pscustomobject]@{ X = 125; Y = 130; Width = 20; Height = 10 }) `
-        -Crop ([pscustomobject]@{ X = 100; Y = 100; Width = 100; Height = 100 })
-    ShouldBe $result.X 25
-    ShouldBe $result.Y 30
-    ShouldBe $result.Width 20
-    ShouldBe $result.Height 10
-}
-It 'clips a rectangle across the crop bottom-right' {
-    $result = ConvertTo-SnipCropLocalRect `
-        -Rectangle ([pscustomobject]@{ X = 180; Y = 190; Width = 30; Height = 20 }) `
-        -Crop ([pscustomobject]@{ X = 100; Y = 100; Width = 100; Height = 100 })
-    ShouldBe $result.X 80
-    ShouldBe $result.Y 90
-    ShouldBe $result.Width 20
-    ShouldBe $result.Height 10
-}
-It 'returns null for separated or merely touching half-open bounds' {
-    $crop = [pscustomobject]@{ X = 100; Y = 100; Width = 100; Height = 100 }
-    ShouldBeTrue ($null -eq (ConvertTo-SnipCropLocalRect `
-        -Rectangle ([pscustomobject]@{ X = 0; Y = 0; Width = 10; Height = 10 }) -Crop $crop))
-    ShouldBeTrue ($null -eq (ConvertTo-SnipCropLocalRect `
-        -Rectangle ([pscustomobject]@{ X = 200; Y = 100; Width = 10; Height = 10 }) -Crop $crop))
-}
-It 'returns null for non-positive rectangle or crop dimensions' {
-    ShouldBeTrue ($null -eq (ConvertTo-SnipCropLocalRect `
-        -Rectangle ([pscustomobject]@{ X = 100; Y = 100; Width = 0; Height = 10 }) `
-        -Crop ([pscustomobject]@{ X = 100; Y = 100; Width = 100; Height = 100 })))
-    ShouldBeTrue ($null -eq (ConvertTo-SnipCropLocalRect `
-        -Rectangle ([pscustomobject]@{ X = 100; Y = 100; Width = 10; Height = 10 }) `
-        -Crop ([pscustomobject]@{ X = 100; Y = 100; Width = -1; Height = 100 })))
-}
-It 'returns only local rectangle properties and never mutates its inputs' {
-    $rect = [pscustomobject]@{ X = 90; Y = 90; Width = 40; Height = 40 }
-    $crop = [pscustomobject]@{ X = 100; Y = 100; Width = 100; Height = 100 }
-    $result = ConvertTo-SnipCropLocalRect -Rectangle $rect -Crop $crop
-    ShouldBe (@($result.PSObject.Properties.Name) -join ',') 'X,Y,Width,Height'
-    ShouldBe $rect.X 90
-    ShouldBe $rect.Y 90
-    ShouldBe $rect.Width 40
-    ShouldBe $rect.Height 40
-    ShouldBe $crop.X 100
-    ShouldBe $crop.Y 100
-    ShouldBe $crop.Width 100
-    ShouldBe $crop.Height 100
-}
-
 Describe 'Preview key routing contract'
-$baseEditorState = @{
-    PopupOpen = $false; EditingText = $false; EditingProperty = $false
-    Draft = $null; SelectionId = $null; ActiveTool = 'Select'
-}
-It 'gives Ctrl+Shift+C ownership before focused controls' {
-    $state = $baseEditorState.Clone()
-    $state.EditingText = $true
-    ShouldBe (Resolve-PreviewKeyCommand -FocusedRole TextEditor -EditorState $state -Key C -Modifiers @('cTrL', 'sHiFt')) 'CopyKeepOpen'
-}
-It 'routes Alt+F4 and Alt+Space before focused controls' {
-    $state = $baseEditorState.Clone()
-    $state.PopupOpen = $true
-    ShouldBe (Resolve-PreviewKeyCommand -FocusedRole Popup -EditorState $state -Key F4 -Modifiers Alt) 'ClosePreview'
-    $state.PopupOpen = $false
-    $state.EditingText = $true
-    ShouldBe (Resolve-PreviewKeyCommand -FocusedRole TextEditor -EditorState $state -Key Space -Modifiers Alt) 'ShowSystemMenu'
-}
-It 'gives open popups navigation and one-level Escape ownership' {
-    $state = $baseEditorState.Clone()
-    $state.PopupOpen = $true
-    ShouldBe (Resolve-PreviewKeyCommand -FocusedRole Canvas -EditorState $state -Key Escape -Modifiers @()) 'ClosePopup'
-    foreach ($keyName in 'Up', 'Down', 'Home', 'End', 'Enter') {
-        ShouldBe (Resolve-PreviewKeyCommand -FocusedRole Canvas -EditorState $state -Key $keyName -Modifiers @()) 'PopupNavigation'
+function Resolve-TestKey {
+    param([string]$Role, [string]$Key, [string]$Modifiers, [hashtable]$State)
+    $editor = @{
+        PopupOpen = $false; EditingText = $false; EditingProperty = $false
+        Draft = $null; SelectionId = $null; ActiveTool = 'Select'
     }
-    ShouldBeTrue ($null -eq (Resolve-PreviewKeyCommand -FocusedRole Canvas -EditorState $state -Key A -Modifiers @()))
+    foreach ($name in $State.Keys) { $editor[$name] = $State[$name] }
+    $mods = [string[]]@(if ($Modifiers) { $Modifiers -split ',' })
+    Resolve-PreviewKeyCommand -FocusedRole $Role -EditorState $editor -Key $Key -Modifiers $mods
 }
-It 'treats Popup focus as an open popup' {
-    ShouldBe (Resolve-PreviewKeyCommand -FocusedRole Popup -EditorState $baseEditorState -Key Escape -Modifiers @()) 'ClosePopup'
-}
-It 'gives text editors ownership before image commands' {
-    $state = $baseEditorState.Clone()
-    $state.EditingText = $true
-    $state.ActiveTool = 'Text'
-    ShouldBe (Resolve-PreviewKeyCommand -FocusedRole TextEditor -EditorState $state -Key C -Modifiers Ctrl) 'TextCopy'
-    ShouldBe (Resolve-PreviewKeyCommand -FocusedRole TextEditor -EditorState $state -Key Enter -Modifiers Ctrl) 'CommitText'
-    ShouldBe (Resolve-PreviewKeyCommand -FocusedRole TextEditor -EditorState $state -Key Escape -Modifiers @()) 'CancelTextEdit'
-    ShouldBe (Resolve-PreviewKeyCommand -FocusedRole TextEditor -EditorState $state -Key A -Modifiers @()) 'TextInput'
-}
-It 'uses EditingText state even when focus role is not TextEditor' {
-    $state = $baseEditorState.Clone()
-    $state.EditingText = $true
-    ShouldBe (Resolve-PreviewKeyCommand -FocusedRole Canvas -EditorState $state -Key A -Modifiers @()) 'TextInput'
-}
-It 'gives editable properties ownership before image commands' {
-    $state = $baseEditorState.Clone()
-    $state.EditingProperty = $true
-    ShouldBe (Resolve-PreviewKeyCommand -FocusedRole PropertyEditor -EditorState $state -Key Escape -Modifiers @()) 'CancelPropertyEdit'
-    ShouldBe (Resolve-PreviewKeyCommand -FocusedRole PropertyEditor -EditorState $state -Key C -Modifiers Ctrl) 'PropertyInput'
-}
-It 'preserves focused button activation' {
-    ShouldBe (Resolve-PreviewKeyCommand -FocusedRole Button -EditorState $baseEditorState -Key Space -Modifiers @()) 'ActivateFocusedButton'
-    ShouldBe (Resolve-PreviewKeyCommand -FocusedRole Button -EditorState $baseEditorState -Key Enter -Modifiers @()) 'ActivateFocusedButton'
-}
-It 'cancels a draft before selection and window Escape behavior' {
-    $state = $baseEditorState.Clone()
-    $state.Draft = [pscustomobject]@{ Kind = 'Rectangle' }
-    $state.SelectionId = 'selection-1'
-    ShouldBe (Resolve-PreviewKeyCommand -FocusedRole Canvas -EditorState $state -Key Escape -Modifiers @()) 'CancelDraft'
-}
-It 'routes selected annotation Escape and Delete' {
-    $state = $baseEditorState.Clone()
-    $state.SelectionId = 'selection-1'
-    ShouldBe (Resolve-PreviewKeyCommand -FocusedRole Canvas -EditorState $state -Key Escape -Modifiers @()) 'ClearSelection'
-    ShouldBe (Resolve-PreviewKeyCommand -FocusedRole Canvas -EditorState $state -Key Delete -Modifiers @()) 'DeleteSelection'
-}
-foreach ($direction in 'Left', 'Right', 'Up', 'Down') {
-    It "moves a selected annotation $direction by one or ten" {
-        $state = $baseEditorState.Clone()
-        $state.SelectionId = 'selection-1'
-        ShouldBe (Resolve-PreviewKeyCommand -FocusedRole Canvas -EditorState $state -Key $direction -Modifiers @()) "MoveSelection${direction}1"
-        ShouldBe (Resolve-PreviewKeyCommand -FocusedRole Canvas -EditorState $state -Key $direction -Modifiers SHIFT) "MoveSelection${direction}10"
+It 'routes every key by focus and editor state, owners before image commands' {
+    $none = @{}
+    $popup = @{ PopupOpen = $true }
+    $typing = @{ EditingText = $true }
+    $textTool = @{ EditingText = $true; ActiveTool = 'Text' }
+    $property = @{ EditingProperty = $true }
+    $selected = @{ SelectionId = 'selection-1' }
+    $selectedPen = @{ SelectionId = 'selection-1'; ActiveTool = 'Pen' }
+    $crop = [pscustomobject]@{ Kind = 'Crop' }
+    ForEachCase @(
+        # role, key, modifiers, state, expected command
+        # Platform commands outrank focused controls.
+        ,@('TextEditor', 'C', 'cTrL,sHiFt', $typing, 'CopyKeepOpen')
+        ,@('Popup', 'F4', 'Alt', $popup, 'ClosePreview')
+        ,@('TextEditor', 'Space', 'Alt', $typing, 'ShowSystemMenu')
+        # An open popup (or Popup focus) owns navigation and one level of Escape.
+        ,@('Canvas', 'Escape', '', $popup, 'ClosePopup')
+        foreach ($key in 'Up', 'Down', 'Home', 'End', 'Enter') { ,@('Canvas', $key, '', $popup, 'PopupNavigation') }
+        ,@('Canvas', 'A', '', $popup, $null)
+        ,@('Popup', 'Escape', '', $none, 'ClosePopup')
+        # Text and property editors own their keys, whatever has focus.
+        ,@('TextEditor', 'C', 'Ctrl', $textTool, 'TextCopy')
+        ,@('TextEditor', 'Enter', 'Ctrl', $textTool, 'CommitText')
+        ,@('TextEditor', 'Escape', '', $textTool, 'CancelTextEdit')
+        ,@('TextEditor', 'A', '', $textTool, 'TextInput')
+        ,@('Canvas', 'A', '', $typing, 'TextInput')
+        ,@('TextEditor', 'Z', 'Ctrl', $typing, 'TextInput')
+        ,@('PropertyEditor', 'Escape', '', $property, 'CancelPropertyEdit')
+        ,@('PropertyEditor', 'C', 'Ctrl', $property, 'PropertyInput')
+        # Focused buttons activate on unmodified Space or Enter only.
+        ,@('Button', 'Space', '', $none, 'ActivateFocusedButton')
+        ,@('Button', 'Enter', '', $none, 'ActivateFocusedButton')
+        ,@('Button', 'Enter', 'Ctrl', $none, 'CopyAndClose')
+        ,@('Button', 'Space', 'Shift', $none, $null)
+        ,@('Button', 'Enter', 'Alt', $none, $null)
+        ,@('Button', 'Space', 'Ctrl', $none, $null)
+        # Escape: popup, editor, draft, selection, tool, then the window.
+        ,@('Canvas', 'Escape', '', @{ Draft = [pscustomobject]@{ Kind = 'Rectangle' }; SelectionId = 'selection-1' }, 'CancelDraft')
+        ,@('Popup', 'Escape', '', @{ PopupOpen = $true; SelectionId = 'selection-1'; ActiveTool = 'Pen' }, 'ClosePopup')
+        ,@('TextEditor', 'Escape', '', @{ EditingText = $true; SelectionId = 'selection-1'; ActiveTool = 'Pen' }, 'CancelTextEdit')
+        ,@('PropertyEditor', 'Escape', '', @{ EditingProperty = $true; SelectionId = 'selection-1'; ActiveTool = 'Pen' }, 'CancelPropertyEdit')
+        ,@('Window', 'Escape', '', @{ Draft = $crop; SelectionId = 'selection-1'; ActiveTool = 'Pen' }, 'CancelDraft')
+        foreach ($state in $selected, $selectedPen) {
+            foreach ($role in 'Canvas', 'Button', 'Chrome', 'Window') { ,@($role, 'Escape', '', $state, 'ClearSelection') }
+        }
+        ,@('Canvas', 'Escape', '', @{ ActiveTool = 'Pen' }, 'ActivateSelect')
+        ,@('Canvas', 'Escape', '', $none, 'ClosePreview')
+        # Selection movement and Delete belong to the canvas alone.
+        ,@('Canvas', 'Delete', '', $selected, 'DeleteSelection')
+        foreach ($direction in 'Left', 'Right', 'Up', 'Down') {
+            ,@('Canvas', $direction, '', $selected, "MoveSelection${direction}1")
+            ,@('Canvas', $direction, 'SHIFT', $selected, "MoveSelection${direction}10")
+        }
+        foreach ($role in 'Button', 'Chrome', 'Window') {
+            foreach ($key in 'Left', 'Right', 'Up', 'Down', 'Delete') { ,@($role, $key, '', $selected, $null) }
+        }
+        # Image commands, history and zoom on the canvas.
+        ,@('Canvas', 'C', 'Ctrl', $none, 'CopyKeepOpen')
+        ,@('Canvas', 'Enter', 'Ctrl', $none, 'CopyAndClose')
+        ,@('Canvas', 'S', 'Ctrl', $none, 'Save')
+        ,@('Canvas', 'N', 'Ctrl', $none, 'NewSmartCapture')
+        ,@('Canvas', 'Z', 'Ctrl', $none, 'Undo')
+        ,@('Canvas', 'Z', 'Ctrl,Shift', $none, 'Redo')
+        ,@('Canvas', 'Z', 'Ctrl', @{ Draft = $crop }, $null)
+        foreach ($key in 'Plus', 'OemPlus', 'Add') { ,@('Canvas', $key, 'Ctrl', $none, 'ZoomIn') }
+        foreach ($key in 'Minus', 'OemMinus', 'Subtract') { ,@('Canvas', $key, 'Ctrl', $none, 'ZoomOut') }
+        foreach ($key in 'D0', 'NumPad0') { ,@('Canvas', $key, 'Ctrl', $none, 'ZoomFit') }
+        ,@('Canvas', 'Space', '', $none, 'TemporaryPan')
+        ,@('Canvas', 'F9', '', $none, $null)
+        # One unmodified letter picks a tool; a modifier or a text field keeps it.
+        foreach ($pair in @(
+            @('V', 'ActivateSelect'), @('H', 'ActivateHighlight'), @('R', 'ActivateRectangle'),
+            @('E', 'ActivateEllipse'), @('A', 'ActivateArrow'), @('L', 'ActivateLine'),
+            @('T', 'ActivateText'), @('P', 'ActivatePen'), @('N', 'ActivateSteps'),
+            @('B', 'ActivateBlur'), @('X', 'ActivatePixelate'), @('C', 'ActivateCrop'))) {
+            foreach ($role in 'Canvas', 'Window', 'Button') { ,@($role, $pair[0], '', $none, $pair[1]) }
+        }
+        ,@('Canvas', 'R', 'Alt', $none, $null)
+        ,@('TextEditor', 'R', '', $typing, 'TextInput')
+        ,@('PropertyEditor', 'R', '', $property, 'PropertyInput')
+    ) {
+        param($c)
+        ShouldBe (Resolve-TestKey -Role $c[0] -Key $c[1] -Modifiers $c[2] -State $c[3]) $c[4]
     }
-}
-It 'deactivates a drawing tool on Escape before closing Preview' {
-    $state = $baseEditorState.Clone()
-    $state.ActiveTool = 'Pen'
-    ShouldBe (Resolve-PreviewKeyCommand -FocusedRole Canvas -EditorState $state -Key Escape -Modifiers @()) 'ActivateSelect'
-}
-It 'routes canvas image completion commands' {
-    ShouldBe (Resolve-PreviewKeyCommand -FocusedRole Canvas -EditorState $baseEditorState -Key C -Modifiers Ctrl) 'CopyKeepOpen'
-    ShouldBe (Resolve-PreviewKeyCommand -FocusedRole Canvas -EditorState $baseEditorState -Key Enter -Modifiers Ctrl) 'CopyAndClose'
-    ShouldBe (Resolve-PreviewKeyCommand -FocusedRole Canvas -EditorState $baseEditorState -Key S -Modifiers Ctrl) 'Save'
-    ShouldBe (Resolve-PreviewKeyCommand -FocusedRole Canvas -EditorState $baseEditorState -Key N -Modifiers Ctrl) 'NewSmartCapture'
-}
-It 'routes every zoom-key spelling' {
-    foreach ($keyName in 'Plus', 'OemPlus', 'Add') {
-        ShouldBe (Resolve-PreviewKeyCommand -FocusedRole Canvas -EditorState $baseEditorState -Key $keyName -Modifiers Ctrl) 'ZoomIn'
-    }
-    foreach ($keyName in 'Minus', 'OemMinus', 'Subtract') {
-        ShouldBe (Resolve-PreviewKeyCommand -FocusedRole Canvas -EditorState $baseEditorState -Key $keyName -Modifiers Ctrl) 'ZoomOut'
-    }
-    foreach ($keyName in 'D0', 'NumPad0') {
-        ShouldBe (Resolve-PreviewKeyCommand -FocusedRole Canvas -EditorState $baseEditorState -Key $keyName -Modifiers Ctrl) 'ZoomFit'
-    }
-}
-It 'routes canvas Space, final Escape, and unmatched keys' {
-    ShouldBe (Resolve-PreviewKeyCommand -FocusedRole Canvas -EditorState $baseEditorState -Key Space -Modifiers @()) 'TemporaryPan'
-    ShouldBe (Resolve-PreviewKeyCommand -FocusedRole Canvas -EditorState $baseEditorState -Key Escape -Modifiers @()) 'ClosePreview'
-    ShouldBeTrue ($null -eq (Resolve-PreviewKeyCommand -FocusedRole Canvas -EditorState $baseEditorState -Key F9 -Modifiers @()))
-}
-It 'activates a tool from one unmodified letter' {
-    foreach ($pair in @(
-        @('V','ActivateSelect'), @('H','ActivateHighlight'), @('R','ActivateRectangle'),
-        @('E','ActivateEllipse'), @('A','ActivateArrow'), @('L','ActivateLine'),
-        @('T','ActivateText'), @('P','ActivatePen'), @('N','ActivateSteps'),
-        @('B','ActivateBlur'), @('X','ActivatePixelate'), @('C','ActivateCrop'))) {
-        $keyName, $expected = $pair
-        ShouldBe (Resolve-PreviewKeyCommand -FocusedRole Canvas -EditorState $baseEditorState -Key $keyName -Modifiers @()) $expected
-        ShouldBe (Resolve-PreviewKeyCommand -FocusedRole Window -EditorState $baseEditorState -Key $keyName -Modifiers @()) $expected
-        ShouldBe (Resolve-PreviewKeyCommand -FocusedRole Button -EditorState $baseEditorState -Key $keyName -Modifiers @()) $expected
-    }
-    # A modifier makes it a different key, and a text field keeps its letters.
-    ShouldBeTrue ($null -eq (Resolve-PreviewKeyCommand -FocusedRole Canvas -EditorState $baseEditorState -Key R -Modifiers Alt))
-    $typing = $baseEditorState.Clone(); $typing.EditingText = $true
-    ShouldBe (Resolve-PreviewKeyCommand -FocusedRole TextEditor -EditorState $typing -Key R -Modifiers @()) 'TextInput'
-    $editing = $baseEditorState.Clone(); $editing.EditingProperty = $true
-    ShouldBe (Resolve-PreviewKeyCommand -FocusedRole PropertyEditor -EditorState $editing -Key R -Modifiers @()) 'PropertyInput'
 }
 
 function Assert-SnipCoordinatorDecision {
@@ -2978,80 +2180,6 @@ It 'ignores Failed and UserCancelled completions that arrive after shutdown' {
     }
 }
 
-It 'has no legacy recursive pending-capture state or direct delayed surface calls' {
-    ShouldBeFalse ($script:SnipITSource -match '\$script:PendingCaptureType')
-    ShouldBeFalse ($script:SnipITSource -match '\bInvoke-PendingCapture\b')
-    $delayBody = Get-FunctionBody -Name Start-DelayedCapture
-    ShouldBeTrue ($delayBody -match '\bRequest-SnipCapture\b')
-    ShouldBeFalse ($delayBody -match '\b(?:Invoke-SmartCapture|Invoke-FullScreenCapture|Invoke-WindowCapture)\b')
-}
-
-It 'routes function-owned capture ingress through exact Request-SnipCapture ASTs' {
-    ShouldBe $script:SnipITParseErrors.Count 0
-
-    $widgetCalls = @(Get-SnipCommandAsts -FunctionName Show-FloatingWidget `
-        -CommandName Request-SnipCapture)
-    ShouldBe $widgetCalls.Count 0
-    $widgetBody = Get-FunctionBody -Name Show-FloatingWidget
-    ShouldBeFalse ($widgetBody -match '\b(?:Invoke-SmartCapture|Invoke-FullScreenCapture|Invoke-WindowCapture)\b')
-    $widgetServiceCalls = [regex]::Matches(
-        $widgetBody, "&\s*\`$submitRequest\s+'(Smart|Full|Window)'")
-    ShouldBe $widgetServiceCalls.Count 3
-    ShouldBe (($widgetServiceCalls | ForEach-Object {
-        $_.Groups[1].Value
-    } | Sort-Object) -join ',') 'Full,Smart,Window'
-
-    $trayMenuCalls = @(Get-SnipCommandAsts -FunctionName New-SnipTrayMenu `
-        -CommandName Request-SnipCapture)
-    ShouldBe $trayMenuCalls.Count 0
-    $trayMenuBody = Get-FunctionBody -Name New-SnipTrayMenu
-    ShouldBeFalse ($trayMenuBody -match '\b(?:Invoke-SmartCapture|Invoke-FullScreenCapture|Invoke-WindowCapture)\b')
-
-    $delayCalls = @(Get-SnipCommandAsts -FunctionName Start-DelayedCapture `
-        -CommandName Request-SnipCapture)
-    ShouldBe $delayCalls.Count 1
-    ShouldBe (Get-SnipCommandParameterValue -Command $delayCalls[0] -Name Source) 'TrayDelay'
-    ShouldBeTrue (Test-SnipCommandParameter -Command $delayCalls[0] -Name Delay)
-
-    $previewCalls = @(Get-SnipCommandAsts -FunctionName New-SnipRuntimeCaptureServices `
-        -CommandName Request-SnipCapture)
-    $previewNewCalls = @($previewCalls | Where-Object {
-        (Get-SnipCommandParameterValue -Command $_ -Name Source) -eq 'PreviewNew'
-    })
-    ShouldBe $previewNewCalls.Count 1
-    ShouldBe (Get-SnipCommandParameterValue -Command $previewNewCalls[0] -Name Mode) 'Smart'
-
-    $requestCalls = @(Get-SnipCommandAsts -FunctionName Request-SnipCapture `
-        -CommandName Request-SnipCapture)
-    $delayElapsedCalls = @($requestCalls | Where-Object {
-        Test-SnipCommandParameter -Command $_ -Name DelayElapsed
-    })
-    ShouldBe $delayElapsedCalls.Count 1
-}
-
-It 'routes root hotkey and tray callbacks through exact Request-SnipCapture ASTs' {
-    $rootCalls = @(Get-SnipCommandAsts -CommandName Request-SnipCapture | Where-Object {
-        $null -eq (Get-SnipContainingFunctionName -Ast $_)
-    })
-    $hotkeyCalls = @($rootCalls | Where-Object {
-        (Get-SnipCommandParameterValue -Command $_ -Name Source) -eq 'Hotkey'
-    })
-    ShouldBe $hotkeyCalls.Count 1
-    ShouldBe (Get-SnipCommandParameterValue -Command $hotkeyCalls[0] -Name Mode) 'Smart'
-
-    $trayCalls = @($rootCalls | Where-Object {
-        (Get-SnipCommandParameterValue -Command $_ -Name Source) -eq 'Tray'
-    })
-    ShouldBe $trayCalls.Count 0
-
-    $serviceAdapterCalls = @($rootCalls | Where-Object {
-        (Get-SnipCommandParameterValue -Command $_ -Name Source) -eq '$Source'
-    })
-    ShouldBe $serviceAdapterCalls.Count 1
-    ShouldBe (Get-SnipCommandParameterValue -Command $serviceAdapterCalls[0] -Name Mode) '$Mode'
-    ShouldBeTrue (Test-SnipCommandParameter -Command $serviceAdapterCalls[0] -Name Delay)
-}
-
 $script:MixedDpiMonitorDescriptors = @(
     [pscustomobject][ordered]@{
         Id = 'left-125'; X = -1600; Y = 0; Width = 1600; Height = 900
@@ -3124,81 +2252,6 @@ It 'rejects zero-area and non-positive-DPI monitor descriptors' {
     }
 }
 
-It 'maps a cross-monitor physical selection without a seam' {
-    $layouts = @(Get-SnipMonitorLayouts -MonitorDescriptors $script:MixedDpiMonitorDescriptors)
-    $rect = Get-DragRectangle -AnchorX -500 -AnchorY 100 -CurrentX 500 -CurrentY 600
-    $parts = @(Get-SnipOverlayIntersections -Rectangle $rect -MonitorLayouts $layouts)
-
-    ShouldBe $parts.Count 2
-    ShouldBe (($parts | Measure-Object PhysicalWidth -Sum).Sum) 1000
-    ShouldBe $parts[0].MonitorId 'left-125'
-    ShouldBe $parts[0].PhysicalX -500
-    ShouldBe $parts[0].PhysicalWidth 500
-    ShouldBe $parts[0].DipX 880
-    ShouldBe $parts[0].DipWidth 400
-    ShouldBe $parts[1].MonitorId 'primary-100'
-    ShouldBe $parts[1].PhysicalX 0
-    ShouldBe $parts[1].PhysicalWidth 500
-    ShouldBe $parts[1].DipX 0
-    ShouldBe $parts[1].DipWidth 500
-}
-
-It 'uses half-open bounds at the mixed-DPI monitor seam' {
-    $layouts = @(Get-SnipMonitorLayouts -MonitorDescriptors $script:MixedDpiMonitorDescriptors)
-    $left = @(Get-SnipOverlayIntersections `
-        -Rectangle ([pscustomobject]@{ X=-1; Y=10; Width=1; Height=20 }) `
-        -MonitorLayouts $layouts)
-    $right = @(Get-SnipOverlayIntersections `
-        -Rectangle ([pscustomobject]@{ X=0; Y=10; Width=1; Height=20 }) `
-        -MonitorLayouts $layouts)
-    $both = @(Get-SnipOverlayIntersections `
-        -Rectangle ([pscustomobject]@{ X=-1; Y=10; Width=2; Height=20 }) `
-        -MonitorLayouts $layouts)
-
-    ShouldBe $left.Count 1
-    ShouldBe $left[0].MonitorId 'left-125'
-    ShouldBe $right.Count 1
-    ShouldBe $right[0].MonitorId 'primary-100'
-    ShouldBe $both.Count 2
-    ShouldBe (($both | Measure-Object PhysicalWidth -Sum).Sum) 2
-}
-
-It 'returns intersections in monitor-layout order' {
-    $layouts = @(Get-SnipMonitorLayouts -MonitorDescriptors @(
-        $script:MixedDpiMonitorDescriptors[1],
-        $script:MixedDpiMonitorDescriptors[0]
-    ))
-    $parts = @(Get-SnipOverlayIntersections `
-        -Rectangle ([pscustomobject]@{ X=-10; Y=10; Width=20; Height=20 }) `
-        -MonitorLayouts $layouts)
-    ShouldBe (($parts | ForEach-Object MonitorId) -join ',') 'primary-100,left-125'
-}
-
-It 'returns no intersections for zero-area selection geometry' {
-    $layouts = @(Get-SnipMonitorLayouts -MonitorDescriptors $script:MixedDpiMonitorDescriptors)
-    foreach ($rectangle in @(
-        [pscustomobject]@{ X=0; Y=0; Width=0; Height=10 },
-        [pscustomobject]@{ X=0; Y=0; Width=10; Height=0 }
-    )) {
-        ShouldBe @(Get-SnipOverlayIntersections -Rectangle $rectangle `
-            -MonitorLayouts $layouts).Count 0
-    }
-}
-
-It 'rejects malformed selection geometry' {
-    $layouts = @(Get-SnipMonitorLayouts -MonitorDescriptors $script:MixedDpiMonitorDescriptors)
-    $threw = $false
-    try {
-        Get-SnipOverlayIntersections `
-            -Rectangle ([pscustomobject]@{ X=0; Y=0; Width=10 }) `
-            -MonitorLayouts $layouts | Out-Null
-    } catch {
-        $threw = $true
-        ShouldBeTrue ($_.Exception.Message -match 'Height')
-    }
-    ShouldBeTrue $threw
-}
-
 It 'normalizes fractional physical bounds once with away-from-zero rounding' {
     $layouts = @(Get-SnipMonitorLayouts -MonitorDescriptors @(
         [pscustomobject]@{
@@ -3221,12 +2274,6 @@ It 'normalizes fractional physical bounds once with away-from-zero rounding' {
     ShouldBe $layouts[1].PhysicalX 0
     ShouldBe $layouts[1].PhysicalWidth 1920
     ShouldBe $layouts[1].DpiX 96.0
-
-    $parts = @(Get-SnipOverlayIntersections `
-        -Rectangle ([pscustomobject]@{ X=-1; Y=10; Width=2; Height=20 }) `
-        -MonitorLayouts $layouts)
-    ShouldBe $parts.Count 2
-    ShouldBe (($parts | Measure-Object PhysicalWidth -Sum).Sum) 2
 }
 
 It 'rejects a positive fractional monitor size that normalizes to zero pixels' {
@@ -3377,7 +2424,7 @@ It 'rejects unsupported mutable reference properties rather than aliasing them' 
     ShouldBeTrue $threw
     ShouldBe $builder.ToString() 'source'
 }
-It 'canonical copies and editor snapshots isolate supported scalar-key nested maps' {
+It 'canonical copies isolate supported scalar-key nested maps' {
     $nested = [Collections.Specialized.OrderedDictionary]::new()
     $nested.Add('Labels', [Collections.ArrayList]@(
         'one', [pscustomobject]@{ Value=2; Enabled=$true }
@@ -3390,17 +2437,15 @@ It 'canonical copies and editor snapshots isolate supported scalar-key nested ma
     }) -Z 0
 
     $copy = Copy-SnipAnnotation -Annotation $annotation
-    $snapshot = New-SnipEditorSnapshot -Annotations @($annotation)
     $annotationSeven = ($annotation.Properties.Nested.GetEnumerator() |
         Where-Object { $_.Key -eq [int]7 } | Select-Object -First 1).Value
-    $snapshotSeven = ($snapshot.Annotations[0].Properties.Nested.GetEnumerator() |
+    $copySeven = ($copy.Properties.Nested.GetEnumerator() |
         Where-Object { $_.Key -eq [int]7 } | Select-Object -First 1).Value
     ShouldBeFalse ([object]::ReferenceEquals($annotation.Properties.Nested, $copy.Properties.Nested))
-    ShouldBeFalse ([object]::ReferenceEquals($annotation.Properties.Nested, $snapshot.Annotations[0].Properties.Nested))
     ShouldBeFalse ([object]::ReferenceEquals($annotation.Properties.Nested['Labels'], $copy.Properties.Nested['Labels']))
-    ShouldBeFalse ([object]::ReferenceEquals($annotationSeven, $snapshotSeven))
+    ShouldBeFalse ([object]::ReferenceEquals($annotationSeven, $copySeven))
     $copy.Properties.Nested['Labels'][1].Value = 20
-    $snapshotSeven.Values[0] = 30
+    $copySeven.Values[0] = 30
     ShouldBe $annotation.Properties.Nested['Labels'][1].Value 2
     ShouldBe $annotationSeven.Values[0] 3
     ShouldBe $annotation.Properties.FontSize 14
@@ -3462,88 +2507,50 @@ It 'canonical copies reject a value type that carries a disposable reference wit
         $stream.Dispose()
     }
 }
-It 'editor snapshots reject a value type that carries a reference without aliasing source state' {
-    $builder = [Text.StringBuilder]::new('snapshot-source')
-    $pair = [Collections.Generic.KeyValuePair[string,Text.StringBuilder]]::new('Builder', $builder)
-    $source = [pscustomobject][ordered]@{
-        Id=[guid]::NewGuid().ToString();Kind='Rectangle'
-        Geometry=[pscustomobject]@{Type='Bounds';X=1;Y=2;Width=3;Height=4}
-        Color='red';StrokeWidth=1;Opacity=1
-        Properties=[ordered]@{ Pair=$pair; Metadata='source' };Z=0
-    }
-    $threw = $false
-    try {
-        New-SnipEditorSnapshot -Annotations @($source) | Out-Null
-    } catch {
-        $threw = $_.Exception -is [ArgumentException]
-    }
-    ShouldBe $builder.ToString() 'snapshot-source'
-    ShouldBeTrue ([object]::ReferenceEquals($source.Properties.Pair.Value, $builder))
-    ShouldBe $source.Properties.Metadata 'source'
-    ShouldBeTrue $threw
+It 'editor snapshots share canonical records and own their list' {
+    $source = New-SnipAnnotation -Kind Rectangle -Geometry ([pscustomobject]@{
+        Type='Bounds';X=1;Y=2;Width=3;Height=4 }) -Color red -StrokeWidth 1 -Opacity 1 `
+        -Properties ([ordered]@{ Metadata='source' }) -Z 0
+    $live = [Collections.ArrayList]@($source)
+    $snapshot = New-SnipEditorSnapshot -Annotations $live
+    ShouldBeTrue ([object]::ReferenceEquals($snapshot.Annotations[0], $source))
+    ShouldBeFalse ([object]::ReferenceEquals($snapshot.Annotations, $live))
+    $live.Clear()
+    ShouldBe $snapshot.Annotations.Count 1
 }
-It 'normalizes point geometry with a linear collection builder' {
-    $command = Get-Command ConvertTo-SnipAnnotationGeometry -CommandType Function
-    $plusEquals = @($command.ScriptBlock.Ast.FindAll({
-        param($node)
-        $node -is [Management.Automation.Language.AssignmentStatementAst] -and
-            $node.Operator -eq [Management.Automation.Language.TokenKind]::PlusEquals
-    }, $true))
-    ShouldBe $plusEquals.Count 0
-}
-It 'Copy-AnnotationList normalizes legacy records and retains ArrayList caller shape' {
-    $legacyId = [guid]::NewGuid().ToString()
-    $legacy = [pscustomobject]@{
-        Id=$legacyId; Type='arrow'; Color='red'; X=2; Y=3; W=10; H=-2
-        Text=$null; FontSize=0
+It 'editor snapshots copy dictionary records into canonical ones and keep the ArrayList shape' {
+    # A dictionary is not shared (Test-SnipSharedAnnotation); it is copied
+    # into a canonical record that keeps its Id, with the canonical defaults.
+    $dictionary = @{
+        Id='dictionary-rect'; Kind='Rectangle'; Color='red'
+        Geometry=[pscustomobject]@{ Type='Bounds'; X=1; Y=2; Width=10; Height=12 }
     }
     $canonical = New-SnipAnnotation -Kind Text -Geometry ([pscustomobject]@{
         Type='TextBounds'; X=20; Y=30; Width=40; Height=10
     }) -Color='green' -StrokeWidth 1 -Opacity 1 -Properties ([ordered]@{
         Text='hello'; FontSize=14
     }) -Z 5
-    $copy = Copy-AnnotationList -Annotations @($legacy, $canonical)
+    $copy = (New-SnipEditorSnapshot -Annotations @($dictionary, $canonical)).Annotations
 
     ShouldBeTrue ($copy -is [Collections.ArrayList])
     ShouldBe $copy.Count 2
-    ShouldBe $copy[0].Id $legacyId
-    ShouldBe $copy[0].Kind 'Arrow'
-    ShouldBe $copy[0].Geometry.Type 'Line'
-    ShouldBe $copy[0].Geometry.Start.X 2
-    ShouldBe $copy[0].Geometry.End.X 12
-    ShouldBe $copy[0].Geometry.End.Y 1
+    ShouldBeFalse ($copy[0] -is [Collections.IDictionary])
+    ShouldBe $copy[0].Id 'dictionary-rect'
+    ShouldBe $copy[0].Kind 'Rectangle'
+    ShouldBe $copy[0].Geometry.Type 'Bounds'
+    ShouldBe $copy[0].Geometry.Height 12
+    ShouldBe $copy[0].StrokeWidth 1
+    ShouldBe $copy[0].Opacity 1
+    ShouldBeFalse ($null -eq $copy[0].Properties)
+    ShouldBe $copy[0].Z 0
     ShouldBe $copy[1].Id $canonical.Id
-    ShouldBeFalse ([object]::ReferenceEquals($canonical.Properties, $copy[1].Properties))
-}
-It 'normalizes no-ID legacy records once with stable IDs and canonical defaults' {
-    $legacy = @(
-        [pscustomobject]@{Type='rect';Color='red';X=1;Y=2;W=10;H=12;Text=$null;FontSize=0}
-        [pscustomobject]@{Type='arrow';Color='green';X=20;Y=22;W=5;H=6;Text=$null;FontSize=0}
-    )
-    $normalized = Copy-AnnotationList -Annotations $legacy
-    $firstId = [guid]::Empty
-    $secondId = [guid]::Empty
-    ShouldBeTrue ([guid]::TryParse([string]$normalized[0].Id, [ref]$firstId))
-    ShouldBeTrue ([guid]::TryParse([string]$normalized[1].Id, [ref]$secondId))
-    ShouldBeFalse ($normalized[0].Id -eq $normalized[1].Id)
-    ShouldBe $normalized[0].Kind 'Rectangle'
-    ShouldBe $normalized[0].Geometry.Type 'Bounds'
-    ShouldBe $normalized[1].Kind 'Arrow'
-    ShouldBe $normalized[1].Geometry.Type 'Line'
-    foreach ($annotation in $normalized) {
-        ShouldBe $annotation.StrokeWidth 1
-        ShouldBe $annotation.Opacity 1
-        ShouldBeFalse ($null -eq $annotation.Properties)
-        ShouldBe $annotation.Z 0
-    }
+    ShouldBeTrue ([object]::ReferenceEquals($canonical, $copy[1]))
 
-    $again = Copy-AnnotationList -Annotations $normalized
-    ShouldBe $again[0].Id $normalized[0].Id
-    ShouldBe $again[1].Id $normalized[1].Id
-    ShouldBe (Select-SnipAnnotation -Annotations $again -ImageX 5 -ImageY 5 -Tolerance 0) $again[0].Id
-    ShouldBe (Find-SnipAnnotation -Annotations $again -ImageX 22 -ImageY 24 -Tolerance 1).Id $again[1].Id
+    $again = (New-SnipEditorSnapshot -Annotations $copy).Annotations
+    ShouldBeTrue ([object]::ReferenceEquals($copy[0], $again[0]))
+    ShouldBe (Select-SnipAnnotation -Annotations $again -ImageX 5 -ImageY 5 -Tolerance 0) 'dictionary-rect'
 }
-It 'editor snapshots preserve IDs and isolate annotations and crop records' {
+It 'editor snapshots preserve IDs, share records and isolate the crop record' {
     $annotation = New-SnipAnnotation -Kind Pen -Geometry ([pscustomobject]@{
         Type='Points'; Points=@([pscustomobject]@{X=3;Y=4},[pscustomobject]@{X=20;Y=10})
     }) -Color red -StrokeWidth 2 -Opacity 1 -Properties ([ordered]@{
@@ -3556,15 +2563,9 @@ It 'editor snapshots preserve IDs and isolate annotations and crop records' {
     ShouldBe $snapshot.Version 1
     ShouldBeTrue ($snapshot.Annotations -is [Collections.ArrayList])
     ShouldBe $snapshot.Annotations[0].Id $annotation.Id
-    ShouldBeFalse ([object]::ReferenceEquals($snapshot.Annotations[0], $annotation))
-    ShouldBeFalse ([object]::ReferenceEquals($snapshot.Annotations[0].Geometry.Points, $annotation.Geometry.Points))
-    ShouldBeFalse ([object]::ReferenceEquals($snapshot.Annotations[0].Properties.Metadata, $annotation.Properties.Metadata))
+    ShouldBeTrue ([object]::ReferenceEquals($snapshot.Annotations[0], $annotation))
     ShouldBeFalse ([object]::ReferenceEquals($snapshot.CropRectangle, $crop))
-    $snapshot.Annotations[0].Geometry.Points[0].X = 99
-    $snapshot.Annotations[0].Properties.Metadata.Tags[0] = 'changed'
     $snapshot.CropRectangle.X = 88
-    ShouldBe $annotation.Geometry.Points[0].X 3
-    ShouldBe $annotation.Properties.Metadata.Tags[0] 'one'
     ShouldBe $crop.X 5
 }
 
@@ -3638,21 +2639,29 @@ It 'Find-SnipAnnotation uses half-open bounds and segment tolerance' {
     ShouldBe (Find-SnipAnnotation -Annotations @($line) -ImageX 35 -ImageY 12 -Tolerance 1) $null
     ShouldBe (Find-SnipAnnotation -Annotations @($line) -ImageX 35 -ImageY 12 -Tolerance 2).Id $line.Id
 }
-It 'Find-SnipAnnotation accepts current legacy highlight rect arrow and text records' {
-    $legacy = @(
-        [pscustomobject]@{Id='legacy-highlight';Type='highlight';Color='yellow';X=0;Y=0;W=10;H=10;Text=$null;FontSize=0;Z=0}
-        [pscustomobject]@{Id='legacy-rect';Type='rect';Color='red';X=20;Y=0;W=10;H=10;Text=$null;FontSize=0;Z=0}
-        [pscustomobject]@{Id='legacy-arrow';Type='arrow';Color='green';X=40;Y=0;W=10;H=10;Text=$null;FontSize=0;Z=0}
-        [pscustomobject]@{Id='legacy-text';Type='text';Color='white';X=60;Y=0;W=20;H=10;Text='hello';FontSize=14;Z=0}
+It 'Find-SnipAnnotation hits highlight rect arrow and text records' {
+    $records = @(
+        New-SnipAnnotation -Id 'hit-highlight' -Kind Highlight -Geometry ([pscustomobject]@{
+            Type='Bounds'; X=0; Y=0; Width=10; Height=10 }) -Color yellow -StrokeWidth 1 `
+            -Opacity 1 -Properties ([ordered]@{}) -Z 0
+        New-SnipAnnotation -Id 'hit-rect' -Kind Rectangle -Geometry ([pscustomobject]@{
+            Type='Bounds'; X=20; Y=0; Width=10; Height=10 }) -Color red -StrokeWidth 1 `
+            -Opacity 1 -Properties ([ordered]@{}) -Z 0
+        New-SnipAnnotation -Id 'hit-arrow' -Kind Arrow -Geometry ([pscustomobject]@{
+            Type='Line'; Start=[pscustomobject]@{X=40;Y=0}; End=[pscustomobject]@{X=50;Y=10} }) `
+            -Color green -StrokeWidth 1 -Opacity 1 -Properties ([ordered]@{}) -Z 0
+        New-SnipAnnotation -Id 'hit-text' -Kind Text -Geometry ([pscustomobject]@{
+            Type='TextBounds'; X=60; Y=0; Width=20; Height=10 }) -Color white -StrokeWidth 1 `
+            -Opacity 1 -Properties ([ordered]@{ Text='hello'; FontSize=14 }) -Z 0
     )
-    $probes = @(
-        @{X=5;Y=5;Id='legacy-highlight';Kind='Highlight'}
-        @{X=25;Y=5;Id='legacy-rect';Kind='Rectangle'}
-        @{X=45;Y=5;Id='legacy-arrow';Kind='Arrow'}
-        @{X=65;Y=5;Id='legacy-text';Kind='Text'}
-    )
-    foreach ($probe in $probes) {
-        $hit = Find-SnipAnnotation -Annotations $legacy -ImageX $probe.X -ImageY $probe.Y -Tolerance 1
+    ForEachCase @(
+        @{X=5;Y=5;Id='hit-highlight';Kind='Highlight'}
+        @{X=25;Y=5;Id='hit-rect';Kind='Rectangle'}
+        @{X=45;Y=5;Id='hit-arrow';Kind='Arrow'}
+        @{X=65;Y=5;Id='hit-text';Kind='Text'}
+    ) {
+        param($probe)
+        $hit = Find-SnipAnnotation -Annotations $records -ImageX $probe.X -ImageY $probe.Y -Tolerance 1
         ShouldBe $hit.Id $probe.Id
         ShouldBe $hit.Kind $probe.Kind
     }
@@ -4187,87 +3196,6 @@ It 'crop math rejects malformed sources and degenerate candidates without mutati
     ShouldBeTrue $shapeThrew
 }
 
-Describe 'Task 7 canvas-only selection key precedence'
-It 'does not route selection movement or Delete outside canvas focus' {
-    $state = @{
-        PopupOpen=$false; EditingText=$false; EditingProperty=$false
-        Draft=$null; SelectionId='selection-1'; ActiveTool='Select'
-    }
-    foreach ($role in 'Button','Chrome','Window') {
-        foreach ($keyName in 'Left','Right','Up','Down','Delete') {
-            ShouldBe (Resolve-PreviewKeyCommand -FocusedRole $role -EditorState $state `
-                -Key $keyName -Modifiers @()) $null
-        }
-    }
-}
-It 'clears selection on Escape across non-editor focus roles before tool or window handling' {
-    foreach ($activeTool in 'Select','Pen') {
-        $state = @{
-            PopupOpen=$false; EditingText=$false; EditingProperty=$false
-            Draft=$null; SelectionId='selection-1'; ActiveTool=$activeTool
-        }
-        foreach ($role in 'Canvas','Button','Chrome','Window') {
-            ShouldBe (Resolve-PreviewKeyCommand -FocusedRole $role -EditorState $state `
-                -Key Escape -Modifiers @()) 'ClearSelection'
-        }
-    }
-}
-It 'keeps popup editor and draft Escape ownership ahead of selection clearing' {
-    $state = @{
-        PopupOpen=$true; EditingText=$false; EditingProperty=$false
-        Draft=$null; SelectionId='selection-1'; ActiveTool='Pen'
-    }
-    ShouldBe (Resolve-PreviewKeyCommand -FocusedRole Popup -EditorState $state `
-        -Key Escape -Modifiers @()) 'ClosePopup'
-    $state.PopupOpen = $false
-    $state.EditingText = $true
-    ShouldBe (Resolve-PreviewKeyCommand -FocusedRole TextEditor -EditorState $state `
-        -Key Escape -Modifiers @()) 'CancelTextEdit'
-    $state.EditingText = $false
-    $state.EditingProperty = $true
-    ShouldBe (Resolve-PreviewKeyCommand -FocusedRole PropertyEditor -EditorState $state `
-        -Key Escape -Modifiers @()) 'CancelPropertyEdit'
-    $state.EditingProperty = $false
-    $state.Draft = [pscustomobject]@{ Kind='Crop' }
-    ShouldBe (Resolve-PreviewKeyCommand -FocusedRole Window -EditorState $state `
-        -Key Escape -Modifiers @()) 'CancelDraft'
-}
-It 'activates focused buttons only for unmodified Space or Enter' {
-    $state = @{
-        PopupOpen=$false; EditingText=$false; EditingProperty=$false
-        Draft=$null; SelectionId=$null; ActiveTool='Select'
-    }
-    ShouldBe (Resolve-PreviewKeyCommand -FocusedRole Button -EditorState $state `
-        -Key Space -Modifiers @()) 'ActivateFocusedButton'
-    ShouldBe (Resolve-PreviewKeyCommand -FocusedRole Button -EditorState $state `
-        -Key Enter -Modifiers @()) 'ActivateFocusedButton'
-    ShouldBe (Resolve-PreviewKeyCommand -FocusedRole Button -EditorState $state `
-        -Key Enter -Modifiers Ctrl) 'CopyAndClose'
-    ShouldBe (Resolve-PreviewKeyCommand -FocusedRole Button -EditorState $state `
-        -Key Space -Modifiers Shift) $null
-    ShouldBe (Resolve-PreviewKeyCommand -FocusedRole Button -EditorState $state `
-        -Key Enter -Modifiers Alt) $null
-    ShouldBe (Resolve-PreviewKeyCommand -FocusedRole Button -EditorState $state `
-        -Key Space -Modifiers Ctrl) $null
-}
-It 'routes Undo and Redo only after editor and draft ownership' {
-    $state = @{
-        PopupOpen=$false; EditingText=$false; EditingProperty=$false
-        Draft=$null; SelectionId=$null; ActiveTool='Select'
-    }
-    ShouldBe (Resolve-PreviewKeyCommand -FocusedRole Canvas -EditorState $state `
-        -Key Z -Modifiers Ctrl) 'Undo'
-    ShouldBe (Resolve-PreviewKeyCommand -FocusedRole Canvas -EditorState $state `
-        -Key Z -Modifiers @('Ctrl','Shift')) 'Redo'
-    $state.EditingText = $true
-    ShouldBe (Resolve-PreviewKeyCommand -FocusedRole TextEditor -EditorState $state `
-        -Key Z -Modifiers Ctrl) 'TextInput'
-    $state.EditingText = $false
-    $state.Draft = [pscustomobject]@{ Kind='Crop' }
-    ShouldBe (Resolve-PreviewKeyCommand -FocusedRole Canvas -EditorState $state `
-        -Key Z -Modifiers Ctrl) $null
-}
-
 Describe 'Get-SnipArrowGeometry'
 It 'sizes the head from the stroke width with a 10 pixel floor' {
     $thin = Get-SnipArrowGeometry -StartX 0 -StartY 0 -EndX 200 -EndY 0 -StrokeWidth 1
@@ -4330,48 +3258,6 @@ It 'keeps every annotation swatch at 4.5:1 or better with its ink' {
         if ($ratio -lt 4.5) { throw "$($entry.Key) badge ink is only $ratio`:1" }
     }
 }
-It 'is the one ink choice both the canvas and the exported bitmap use' {
-    # The badge on the canvas, the badge on export, and the text label plate
-    # (Get-SnipTextStyle), which both of those draw from as well.
-    $uses = [regex]::Matches($script:SnipITSource, 'Get-SnipStepBadgeInk -Red')
-    ShouldBe $uses.Count 3
-    ShouldBeFalse ($script:SnipITSource -match
-        'numberText\.Foreground=\[System\.Windows\.Media\.Brushes\]::White')
-}
-
-Describe 'Get-SnipTextStyle'
-It 'reads a record written before weight and plate existed as Semibold with no plate' {
-    $style = Get-SnipTextStyle -Properties ([ordered]@{ Text='hello'; FontSize=18 }) -Color 'Coral'
-    ShouldBe $style.FontSize 18.0
-    ShouldBe $style.Weight 'Semibold'
-    ShouldBeFalse $style.Background
-    ShouldBe $style.Plate $null
-    ShouldBe $style.PaddingX 0.0
-    ShouldBe $style.PaddingY 0.0
-    $empty = Get-SnipTextStyle -Properties $null
-    ShouldBe $empty.FontSize 18.0
-    ShouldBe $empty.Weight 'Semibold'
-}
-It 'keeps the stored size and weight and rejects an unknown weight' {
-    ShouldBe (Get-SnipTextStyle -Properties @{ FontSize=32; FontWeight='Bold' }).Weight 'Bold'
-    ShouldBe (Get-SnipTextStyle -Properties @{ FontSize=32; FontWeight='Regular' }).FontSize 32.0
-    ShouldBe (Get-SnipTextStyle -Properties @{ FontWeight='Heavy' }).Weight 'Semibold'
-}
-It 'puts a plated label on the plate its own colour reads on, at 4.5:1 or better' {
-    foreach ($entry in (Get-SnipMarkSwatches).GetEnumerator()) {
-        $style = Get-SnipTextStyle -Properties @{ FontSize=18; Background=$true } -Color $entry.Key
-        ShouldBeTrue $style.Background
-        ShouldBeTrue ($style.Plate -in @('Black','White'))
-        $plateHex = if ($style.Plate -eq 'Black') { '#000000' } else { '#FFFFFF' }
-        $ratio = Get-SnipContrastRatio -Foreground $entry.Value -Background $plateHex
-        if ($ratio -lt 4.5) { throw "$($entry.Key) on its plate is only $ratio`:1" }
-        ShouldBeTrue ($style.PaddingX -ge 3)
-        ShouldBeTrue ($style.PaddingY -ge 1)
-    }
-    ShouldBe (Get-SnipTextStyle -Properties @{ Background=$true } -Color 'Coral').Plate 'Black'
-    ShouldBe (Get-SnipTextStyle -Properties @{ Background=$true } -Color 'White').Plate 'Black'
-}
-
 Describe 'Theme contrast and naming'
 It 'pins feedback text and the selection highlight to values that read' {
     $palette = Get-SnipDarkroomPalette
@@ -4381,9 +3267,9 @@ It 'pins feedback text and the selection highlight to values that read' {
         ShouldBeTrue ((Get-SnipContrastRatio -Foreground $palette.Error -Background $palette.$surface) -ge 4.5)
         ShouldBeTrue ((Get-SnipContrastRatio -Foreground $palette.Success -Background $palette.$surface) -ge 4.5)
     }
-    ShouldBe (Get-SnipDarkroomSurfaceColor 'SystemFillColorCriticalBrush' '#FFFF99A4') $null
-    ShouldBe (Get-SnipDarkroomSurfaceColor 'SystemFillColorSuccess' '#FF6CCB5F') $null
-    ShouldBe (Get-SnipDarkroomSurfaceColor 'TextControlSelectionHighlightColor' '#FFA94DC1') '#FF4FD1E8'
+    # Fluent's own critical and success fills already read; the selection is cyan.
+    ShouldBeFalse (($script:SnipFluentBrushTokens.Values + $script:SnipFluentColorTokens.Values) -match '\bSystemFillColor(Critical|Success)')
+    ShouldBeTrue ((-split $script:SnipFluentBrushTokens.Accent) -contains 'TextControlSelectionHighlightColor')
     ShouldBeTrue ((Get-SnipContrastRatio -Foreground $palette.OnAccent -Background $palette.Accent) -ge 4.5)
 }
 It 'gives the tray menu the Darkroom panel with readable text and no blue' {
@@ -4403,132 +3289,6 @@ It 'gives the tray menu the Darkroom panel with readable text and no blue' {
         ShouldBeTrue (($channels.B - $channels.R) -le 26)
     }
 }
-It 'uses one name for the shortcut and no leftovers of the old palette' {
-    ShouldBeFalse ($script:SnipITSource -match 'Global capture shortcut')
-    ShouldBeFalse ($script:SnipITSource -match 'Smart shortcut')
-    ShouldBeTrue ($script:SnipITSource -match 'Content="_Smart capture shortcut"')
-    ShouldBeTrue ($script:SnipITSource -match 'Text="Smart capture shortcut"')
-    ShouldBeFalse ($script:SnipITSource -match "ThemeMode\s*=\s*'System'")
-    ShouldBeFalse ($script:SnipITSource -match 'DodgerBlue|E81123|0078D4')
-    ShouldBeFalse ($script:SnipITSource -match 'FromArgb\(20,168,239,215\)')
-}
-
-Describe 'Get-SnipStepBadgeGeometry'
-It 'centres a square badge and holds the 28 px floor at the default width' {
-    $badge = Get-SnipStepBadgeGeometry -CenterX 100 -CenterY 60 -StrokeWidth 3
-    ShouldBe $badge.Diameter 28
-    ShouldBe $badge.Width 28
-    ShouldBe $badge.Height 28
-    ShouldBe $badge.X 86
-    ShouldBe $badge.Y 46
-}
-It 'grows the badge as 3x stroke width plus 18 once past the floor' {
-    $badge = Get-SnipStepBadgeGeometry -CenterX 0 -CenterY 0 -StrokeWidth 10
-    ShouldBe $badge.Diameter 48
-    ShouldBe $badge.X (-24)
-    ShouldBe $badge.Y (-24)
-}
-It 'keeps the digit legible by scaling the font with the badge' {
-    ShouldBe (Get-SnipStepBadgeGeometry -CenterX 0 -CenterY 0 -StrokeWidth 3).FontSize 14
-    ShouldBe (Get-SnipStepBadgeGeometry -CenterX 0 -CenterY 0 -StrokeWidth 10).FontSize 24
-}
-
-Describe 'Get-SnipStepNumbering'
-It 'numbers Step records by creation order and ignores every other kind' {
-    $records = @(
-        [pscustomobject]@{ Id='a'; Kind='Rectangle' }
-        [pscustomobject]@{ Id='b'; Kind='Step' }
-        [pscustomobject]@{ Id='c'; Kind='Arrow' }
-        [pscustomobject]@{ Id='d'; Kind='Step' }
-        [pscustomobject]@{ Id='e'; Kind='Step' })
-    $numbering = @(Get-SnipStepNumbering -Annotations $records)
-    ShouldBe $numbering.Count 3
-    ShouldBe (($numbering | ForEach-Object { "$($_.Id)=$($_.Number)" }) -join ',') 'b=1,d=2,e=3'
-}
-It 'renumbers the survivors when a middle Step is deleted' {
-    $records = @(
-        [pscustomobject]@{ Id='b'; Kind='Step' }
-        [pscustomobject]@{ Id='d'; Kind='Step' }
-        [pscustomobject]@{ Id='e'; Kind='Step' })
-    $remaining = @($records | Where-Object Id -ne 'd')
-    $numbering = @(Get-SnipStepNumbering -Annotations $remaining)
-    ShouldBe (($numbering | ForEach-Object { "$($_.Id)=$($_.Number)" }) -join ',') 'b=1,e=2'
-    # Restoring the record (the undo case) restores its number too.
-    $restored = @(Get-SnipStepNumbering -Annotations $records)
-    ShouldBe (($restored | ForEach-Object { "$($_.Id)=$($_.Number)" }) -join ',') 'b=1,d=2,e=3'
-}
-It 'returns an empty projection for no annotations' {
-    ShouldBe (@(Get-SnipStepNumbering -Annotations $null)).Count 0
-    ShouldBe (@(Get-SnipStepNumbering -Annotations @())).Count 0
-}
-
-Describe 'Add-SnipFreehandPoint'
-It 'seeds an empty path with the first sample' {
-    $path = @(Add-SnipFreehandPoint -Points @() -X 10.4 -Y 20.6)
-    ShouldBe $path.Count 1
-    ShouldBe $path[0].X 10
-    ShouldBe $path[0].Y 21
-}
-It 'drops a sample that lands inside the minimum distance' {
-    $path = @(Add-SnipFreehandPoint -Points @([pscustomobject]@{X=10;Y=10}) `
-        -X 11 -Y 10 -MinimumDistance 2.0)
-    ShouldBe $path.Count 1
-}
-It 'keeps a sample exactly on the minimum distance' {
-    $path = @(Add-SnipFreehandPoint -Points @([pscustomobject]@{X=10;Y=10}) `
-        -X 12 -Y 10 -MinimumDistance 2.0)
-    ShouldBe $path.Count 2
-    ShouldBe $path[1].X 12
-}
-It 'measures against the last point only, so a path can double back' {
-    $path = @([pscustomobject]@{X=0;Y=0}, [pscustomobject]@{X=20;Y=0})
-    $extended = @(Add-SnipFreehandPoint -Points $path -X 1 -Y 0 -MinimumDistance 2.0)
-    ShouldBe $extended.Count 3
-    ShouldBe $extended[2].X 1
-}
-It 'does not mutate the path it was handed' {
-    $path = @([pscustomobject]@{X=0;Y=0})
-    $null = Add-SnipFreehandPoint -Points $path -X 50 -Y 50
-    ShouldBe $path.Count 1
-}
-
-Describe 'Get-SnipObscureMetrics'
-It 'holds a 6 px mosaic floor and scales the block as 3x strength' {
-    ShouldBe (Get-SnipObscureMetrics -Mode Pixelate -StrokeWidth 1).BlockSize 6
-    ShouldBe (Get-SnipObscureMetrics -Mode Pixelate -StrokeWidth 3).BlockSize 9
-    ShouldBe (Get-SnipObscureMetrics -Mode Pixelate -StrokeWidth 12).BlockSize 36
-}
-It 'scales the blur radius as 2x strength with a floor of 2' {
-    ShouldBe (Get-SnipObscureMetrics -Mode Blur -StrokeWidth 0).BlurRadius 2
-    ShouldBe (Get-SnipObscureMetrics -Mode Blur -StrokeWidth 3).BlurRadius 6
-    ShouldBe (Get-SnipObscureMetrics -Mode Blur -StrokeWidth 8).BlurRadius 16
-}
-It 'reports the mode it was asked about' {
-    ShouldBe (Get-SnipObscureMetrics -Mode Pixelate -StrokeWidth 3).Mode 'Pixelate'
-    ShouldBe (Get-SnipObscureMetrics -StrokeWidth 3).Mode 'Blur'
-}
-
-Describe 'Get-SnipBlockAverage'
-It 'averages the channels of the pixels one mosaic block covers' {
-    $average = Get-SnipBlockAverage -Pixels @(
-        [pscustomobject]@{ R=0; G=0; B=0 }
-        [pscustomobject]@{ R=100; G=200; B=40 }
-        [pscustomobject]@{ R=200; G=100; B=80 })
-    ShouldBe $average.R 100
-    ShouldBe $average.G 100
-    ShouldBe $average.B 40
-    ShouldBe $average.Count 3
-}
-It 'rounds away from zero rather than to even' {
-    $average = Get-SnipBlockAverage -Pixels @(
-        [pscustomobject]@{ R=1; G=1; B=1 }
-        [pscustomobject]@{ R=2; G=2; B=2 })
-    ShouldBe $average.R 2
-}
-It 'has no answer for an empty block' {
-    ShouldBe (Get-SnipBlockAverage -Pixels @()) $null
-}
-
 Describe 'Process DPI awareness reporting'
 It 'names each awareness level the enum can report' {
     ShouldBe (Get-SnipDpiAwarenessName -Value 0) 'Unaware'
@@ -4547,6 +3307,64 @@ It 'exposes the awareness it resolved at load as script state' {
     # A -CoreOnly load never issues the request, so the fallback path is what a
     # portable run reports.
     ShouldBeFalse $script:SnipDpiPerMonitorAware
+}
+
+Describe 'Native code sources'
+It 'merges every part into one unit with a single using header' {
+    $merged = Get-SnipNativeSource
+    $lines = $merged -split "`n"
+    $header = @($lines | Select-Object -First ([array]::IndexOf($lines, '')))
+    ShouldBeTrue ($header.Count -gt 0)
+    foreach ($line in $header) { ShouldBeTrue ($line -match '^using [\w.]+;$') }
+    ShouldBe @($header | Select-Object -Unique).Count $header.Count
+    # No directive is left behind in a body, where C# would reject it.
+    ShouldBe @($lines | Select-Object -Skip $header.Count | Where-Object { $_ -match '^\s*using [\w.]+;\s*$' }).Count 0
+    foreach ($type in 'Native', 'SnipForegroundTracker',
+        'SnipPixels', 'SnipTrayColorTable', 'HotkeyWindow', 'SnipCaptureNative',
+        'SnipOverlayGeometry', 'SnipOverlayVisual', 'SnipFrameGate', 'SnipOverlayWindowEntry',
+        'SnipDib', 'SnipOverlayWindow', 'SnipOverlaySession', 'SnipOverlayNative') {
+        ShouldBeTrue ($merged -match "\b(class|struct) $type\b")
+    }
+}
+It 'keeps each body intact and in order' {
+    $merged = Get-SnipNativeSource -Parts @(
+        "using System;`nusing System.Text;`n`npublic static class A { }`n",
+        "using System;`n// comment`nusing System.IO;`npublic static class B { }")
+    # Ordinal order; a leading comment is dropped with the directives around it.
+    ShouldBe $merged ("using System.IO;`nusing System.Text;`nusing System;`n`n" +
+        "public static class A { }`n`npublic static class B { }")
+}
+It 'loads nothing native in a -CoreOnly load' {
+    ShouldBe $script:SnipNativeLoadResult $null
+}
+It 'finds the desktop references outside $PSHOME, as a .NET tool install needs' {
+    # $PSHOME-like folder with only the ref\ assemblies; the desktop ones live in a
+    # sibling folder known only through the platform assembly list.
+    $root = Join-Path ([System.IO.Path]::GetTempPath()) "snip-refs-$([guid]::NewGuid().ToString('N'))"
+    $home1 = Join-Path $root 'pshome'; $desktop = Join-Path $root 'desktop'
+    try {
+        New-Item -ItemType Directory -Path (Join-Path $home1 'ref'), $desktop | Out-Null
+        foreach ($name in 'System.Runtime', 'System.Collections', 'System.Runtime.InteropServices',
+            'System.Threading', 'System.Threading.Tasks.Parallel') {
+            Set-Content -LiteralPath (Join-Path $home1 "ref\$name.dll") -Value 'x'
+        }
+        $platform = foreach ($name in 'System.Windows.Forms', 'System.Windows.Forms.Primitives',
+            'System.ComponentModel.Primitives', 'System.Drawing.Common', 'System.Drawing.Primitives',
+            'System.Private.Windows.GdiPlus', 'System.Private.Windows.Core', 'Microsoft.Win32.SystemEvents') {
+            $file = Join-Path $desktop "$name.dll"; Set-Content -LiteralPath $file -Value 'x'; $file
+        }
+        $paths = @(Get-SnipNativeReferencePath -Root $home1 -PlatformAssembly $platform)
+        ShouldBe $paths.Count 13
+        foreach ($path in $paths) { ShouldBeTrue (Test-Path -LiteralPath $path -PathType Leaf) }
+        ShouldBeTrue ($paths -contains (Join-Path $desktop 'System.Drawing.Primitives.dll'))
+        # GdiPlus is .NET 10 only; without it the other twelve still resolve.
+        $older = @(Get-SnipNativeReferencePath -Root $home1 -PlatformAssembly @($platform -notmatch 'GdiPlus'))
+        ShouldBe $older.Count 12
+        # A name found nowhere is reported by name.
+        $message = try { Get-SnipNativeReferencePath -Root $home1 -PlatformAssembly @($platform[0]); '' } catch { $_.Exception.Message }
+        ShouldBeTrue ($message -match 'System\.Drawing\.Common\.dll')
+        ShouldBeTrue ($message -match 'System\.Private\.Windows\.Core\.dll')
+    } finally { Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
 Describe 'Resolve-SnipMonitorDpi'
@@ -4673,13 +3491,6 @@ It 'keeps duplicate monitor ids apart by index' {
     ShouldBe $layouts[0].Index 0
     ShouldBe $layouts[1].Index 1
     ShouldBe $layouts[0].Id $layouts[1].Id
-    $parts = @(Get-SnipOverlayIntersections -MonitorLayouts $layouts -Rectangle (
-        [pscustomobject]@{ X=1800; Y=100; Width=300; Height=200 }))
-    ShouldBe $parts.Count 2
-    ShouldBe $parts[0].MonitorIndex 0
-    ShouldBe $parts[1].MonitorIndex 1
-    ShouldBe $parts[0].PhysicalWidth 120
-    ShouldBe $parts[1].PhysicalWidth 180
 }
 
 Describe 'Monitor display names and ordering'
@@ -4734,13 +3545,30 @@ It 'builds one row per monitor with the friendly name, size and primary suffix' 
             IsPrimary=$true; DisplayName='DELL U2412M' },
         [pscustomobject]@{ Id='right'; Width=2560; Height=1440
             IsPrimary=$false; DisplayName='Display 2' }))
-    ShouldBe $rows.Count 2
+    ShouldBe $rows.Count 3
     ShouldBe $rows[0].Text 'DELL U2412M - 1920 x 1080 (Primary)'
     ShouldBe $rows[0].MonitorId 'primary'
     ShouldBeTrue $rows[0].Enabled
     ShouldBeFalse $rows[0].IsPlaceholder
     ShouldBe $rows[1].Text 'Display 2 - 2560 x 1440'
     ShouldBe $rows[1].MonitorId 'right'
+}
+It 'adds an All displays row after the monitors only when there are two or more' {
+    $one = @(Get-SnipDisplayMenuModel -Descriptors @(
+        [pscustomobject]@{ Id='primary'; Width=1920; Height=1080; IsPrimary=$true }))
+    ShouldBe $one.Count 1
+    ShouldBeFalse ($one.Text -contains 'All displays')
+    $two = @(Get-SnipDisplayMenuModel -Descriptors @(
+        [pscustomobject]@{ Id='a'; Width=1920; Height=1080; IsPrimary=$true },
+        [pscustomobject]@{ Id='b'; Width=1920; Height=1080; IsPrimary=$false }))
+    ShouldBe $two.Count 3
+    ShouldBe $two[2].Text 'All displays'
+    ShouldBe $two[2].Name 'Display_All'
+    ShouldBe $two[2].MonitorId $script:SnipAllDisplaysId
+    ShouldBeTrue $two[2].Enabled
+    ShouldBeFalse $two[2].IsPlaceholder
+    # The row's request is a valid Display request.
+    ShouldBe (New-SnipCaptureRequest -Mode Display -Source Tray -MonitorId $two[2].MonitorId).MonitorId '*'
 }
 It 'falls back to the monitor ID when no display name survives enumeration' {
     $rows = @(Get-SnipDisplayMenuModel -Descriptors @(
@@ -4772,6 +3600,48 @@ It 'yields one disabled placeholder when enumeration finds nothing' {
     }
 }
 
+Describe 'Select-SnipPointerLayout'
+$pointerTopology = New-SnipDisplayTopology -RequestId pointer -MonitorDescriptors @(
+    [pscustomobject]@{ Id='left'; X=-1920; Y=-200; Width=1920; Height=1080; DpiX=96; DpiY=96; IsPrimary=$false },
+    [pscustomobject]@{ Id='main'; X=0; Y=0; Width=3840; Height=2160; DpiX=192; DpiY=192; IsPrimary=$true })
+It 'selects the monitor holding the pointer, including one at negative coordinates' {
+    ForEachCase @(
+        @(-1,   -200, 'left'), @(-1920, 879, 'left'), @(-960, 400, 'left'),
+        @(0,    0,    'main'), @(3839, 2159, 'main'), @(1000, 1000, 'main')
+    ) {
+        param($c)
+        $layout = Select-SnipPointerLayout -Topology $pointerTopology `
+            -PointerPhysicalPosition ([pscustomobject]@{ X=$c[0]; Y=$c[1] })
+        ShouldBe $layout.Id $c[2]
+    }
+    $left = Select-SnipPointerLayout -Topology $pointerTopology `
+        -PointerPhysicalPosition ([pscustomobject]@{ X=-5; Y=0 })
+    ShouldBe "$($left.PhysicalX),$($left.PhysicalY),$($left.PhysicalWidth),$($left.PhysicalHeight)" `
+        '-1920,-200,1920,1080'
+}
+It 'falls back to the primary monitor when the pointer is unknown' {
+    foreach ($unknown in $null, [pscustomobject]@{ Z=1 }) {
+        ShouldBe (Select-SnipPointerLayout -Topology $pointerTopology `
+            -PointerPhysicalPosition $unknown).Id 'main'
+    }
+}
+It 'falls back to the nearest monitor when the pointer is in no monitor' {
+    # (-100, 1500) is below the left monitor (ends y=880) and left of main.
+    ShouldBe (Select-SnipPointerLayout -Topology $pointerTopology `
+        -PointerPhysicalPosition ([pscustomobject]@{ X=-100; Y=1500 })).Id 'main'
+    ShouldBe (Select-SnipPointerLayout -Topology $pointerTopology `
+        -PointerPhysicalPosition ([pscustomobject]@{ X=-1500; Y=-5000 })).Id 'left'
+    ShouldBe (Select-SnipPointerLayout -Topology $pointerTopology `
+        -PointerPhysicalPosition ([pscustomobject]@{ X=99999; Y=99999 })).Id 'main'
+}
+It 'returns the only monitor whatever the pointer says' {
+    $single = New-SnipDisplayTopology -RequestId single -MonitorDescriptors @(
+        [pscustomobject]@{ Id='only'; X=0; Y=0; Width=1920; Height=1080; DpiX=96; DpiY=96; IsPrimary=$true })
+    foreach ($pointer in $null, [pscustomobject]@{ X=5; Y=5 }, [pscustomobject]@{ X=-9000; Y=9000 }) {
+        ShouldBe (Select-SnipPointerLayout -Topology $single -PointerPhysicalPosition $pointer).Id 'only'
+    }
+}
+
 Describe 'Get-SnipMonitorInstanceKey'
 It 'reduces a device-interface path to the instance path' {
     ShouldBe (Get-SnipMonitorInstanceKey `
@@ -4785,36 +3655,6 @@ It 'reduces a WMI instance name to the same key' {
 It 'returns empty for nothing usable' {
     ShouldBe (Get-SnipMonitorInstanceKey -Value $null) ''
     ShouldBe (Get-SnipMonitorInstanceKey -Value '   ') ''
-}
-
-Describe 'Get-SnipSizeChipPlacement'
-It 'sits just below the drag rectangle and right-aligns to it' {
-    $placement = Get-SnipSizeChipPlacement -RectX 100 -RectY 100 -RectWidth 400 -RectHeight 300 `
-        -ChipWidth 90 -ChipHeight 26 -MonitorWidth 1920 -MonitorHeight 1080
-    ShouldBe $placement.X 410
-    ShouldBe $placement.Y 408
-    ShouldBe $placement.Edge 'Below'
-}
-It 'flips above the rectangle at the bottom edge of the monitor' {
-    $placement = Get-SnipSizeChipPlacement -RectX 100 -RectY 700 -RectWidth 400 -RectHeight 370 `
-        -ChipWidth 90 -ChipHeight 26 -MonitorWidth 1920 -MonitorHeight 1080
-    ShouldBe $placement.Edge 'Above'
-    ShouldBe $placement.Y 666
-}
-It 'tucks inside a selection that fills the monitor' {
-    $placement = Get-SnipSizeChipPlacement -RectX 0 -RectY 0 -RectWidth 1920 -RectHeight 1080 `
-        -ChipWidth 90 -ChipHeight 26 -MonitorWidth 1920 -MonitorHeight 1080
-    ShouldBe $placement.Edge 'Inside'
-    ShouldBe $placement.Y 1046
-    ShouldBe $placement.X 1830
-}
-It 'never lets the chip leave the monitor' {
-    $placement = Get-SnipSizeChipPlacement -RectX -50 -RectY 0 -RectWidth 60 -RectHeight 40 `
-        -ChipWidth 90 -ChipHeight 26 -MonitorWidth 1920 -MonitorHeight 1080
-    ShouldBe $placement.X 0
-    $placement = Get-SnipSizeChipPlacement -RectX 1900 -RectY 0 -RectWidth 200 -RectHeight 40 `
-        -ChipWidth 90 -ChipHeight 26 -MonitorWidth 1920 -MonitorHeight 1080
-    ShouldBe $placement.X 1830
 }
 
 Describe 'Test-SnipOverlayIdleTimeout'
@@ -4840,66 +3680,77 @@ It 'treats a non-positive timeout as watchdog disabled' {
 }
 
 Describe 'Test-SnipRemoteSession'
-It 'honours SNIPIT_REMOTE_SESSION=1 and =0 over the system probe' {
-    ShouldBeTrue (Test-SnipRemoteSession -Override '1' -Probe { $false })
-    ShouldBeTrue (Test-SnipRemoteSession -Override 'true' -Probe { $false })
-    ShouldBeFalse (Test-SnipRemoteSession -Override '0' -Probe { $true })
-    ShouldBeFalse (Test-SnipRemoteSession -Override 'FALSE' -Probe { $true })
+# Every probe answers "local" unless a test says otherwise.
+$script:LocalProbes = @{
+    SessionName = 'Console'
+    Probe = { $false }
+    RenderTier = { 2 }
 }
-It 'asks the system probe when there is no override or it is not recognised' {
-    ShouldBeTrue (Test-SnipRemoteSession -Override '' -Probe { $true })
-    ShouldBeFalse (Test-SnipRemoteSession -Override $null -Probe { $false })
-    ShouldBeTrue (Test-SnipRemoteSession -Override 'maybe' -Probe { $true })
+It 'honours SNIPIT_REMOTE_SESSION=1 and =0 over every probe' {
+    $p = $script:LocalProbes
+    ShouldBeTrue (Test-SnipRemoteSession -Override '1' @p)
+    ShouldBeTrue (Test-SnipRemoteSession -Override 'true' @p)
+    ShouldBeFalse (Test-SnipRemoteSession -Override '0' `
+        -SessionName 'ICA-CGP#1' -Probe { $true } -RenderTier { 0 })
+    ShouldBeFalse (Test-SnipRemoteSession -Override 'FALSE' `
+        -SessionName 'RDP-Tcp#3' -Probe { $true } -RenderTier { 0 })
 }
-It 'treats a probe that throws as a local session' {
-    ShouldBeFalse (Test-SnipRemoteSession -Override '' -Probe { throw 'no forms' })
+It 'never runs a probe when the override answers' {
+    $state = @{ Calls = 0 }
+    $count = { $state.Calls++; $true }.GetNewClosure()
+    ShouldBeFalse (Test-SnipRemoteSession -Override '0' `
+        -SessionName '' -Probe $count -RenderTier $count)
+    ShouldBe $state.Calls 0
 }
-It 'reads the environment override by default' {
-    $saved = $env:SNIPIT_REMOTE_SESSION
-    try {
-        $env:SNIPIT_REMOTE_SESSION = '1'
-        ShouldBeTrue (Test-SnipRemoteSession -Probe { $false })
-        $env:SNIPIT_REMOTE_SESSION = '0'
-        ShouldBeFalse (Test-SnipRemoteSession -Probe { $true })
-    } finally {
-        $env:SNIPIT_REMOTE_SESSION = $saved
+It 'is local when every probe says local' {
+    $p = $script:LocalProbes
+    ShouldBeFalse (Test-SnipRemoteSession -Override '' @p)
+    ShouldBeFalse (Test-SnipRemoteSession -Override 'maybe' @p)
+}
+It 'reads ICA- and RDP- session names when SM_REMOTESESSION says local' {
+    $p = $script:LocalProbes.Clone()
+    foreach ($name in 'ICA-CGP#0', 'ica-tcp#2', 'RDP-Tcp#5') {
+        $p.SessionName = $name
+        ShouldBeTrue (Test-SnipRemoteSession -Override '' @p)
+    }
+    foreach ($name in 'Console', '', $null, 'Services', 'MyICA-1') {
+        $p.SessionName = $name
+        ShouldBeFalse (Test-SnipRemoteSession -Override '' @p)
     }
 }
-
-Describe 'Get-SnipOverlayRedrawDecision'
-$script:RedrawNow = [datetime]::new(2026, 1, 1, 12, 0, 0, [DateTimeKind]::Utc)
-It 'always renders in a local session, even on the same pixel at once' {
-    $p = [pscustomobject]@{ X = 10; Y = 20 }
-    ShouldBe (Get-SnipOverlayRedrawDecision -RemoteSession $false -Point $p -LastPoint $p `
-        -NowUtc $script:RedrawNow -LastRenderUtc $script:RedrawNow) 'Render'
+It 'falls back to SM_REMOTESESSION, then render tier 0' {
+    $p = $script:LocalProbes.Clone()
+    $p.Probe = { $true }
+    ShouldBeTrue (Test-SnipRemoteSession -Override '' @p)
+    $p.Probe = { $false }
+    $p.RenderTier = { 0 }
+    ShouldBeTrue (Test-SnipRemoteSession -Override '' @p)
+    $p.RenderTier = { 1 }
+    ShouldBeFalse (Test-SnipRemoteSession -Override '' @p)
 }
-It 'skips a remote frame when the pointer is on the same physical pixel' {
-    $p = [pscustomobject]@{ X = 10; Y = 20 }
-    $last = [pscustomobject]@{ X = 10; Y = 20 }
-    ShouldBe (Get-SnipOverlayRedrawDecision -RemoteSession $true -Point $p -LastPoint $last `
-        -NowUtc $script:RedrawNow -LastRenderUtc $script:RedrawNow.AddSeconds(-1)) 'Skip'
+It 'skips a probe that throws or returns nothing' {
+    ShouldBeFalse (Test-SnipRemoteSession -Override '' `
+        -SessionName 'Console' -Probe { throw 'no forms' } -RenderTier { })
+    ShouldBeFalse (Test-SnipRemoteSession -Override '' `
+        -SessionName 'Console' -Probe { $false } -RenderTier { throw 'no WPF' })
+    ShouldBeTrue (Test-SnipRemoteSession -Override '' `
+        -SessionName 'Console' -Probe { throw 'no forms' } -RenderTier { 0 })
 }
-It 'defers a remote frame that comes sooner than about 30 Hz allows' {
-    $p = [pscustomobject]@{ X = 11; Y = 20 }
-    $last = [pscustomobject]@{ X = 10; Y = 20 }
-    ShouldBe (Get-SnipOverlayRedrawDecision -RemoteSession $true -Point $p -LastPoint $last `
-        -NowUtc $script:RedrawNow -LastRenderUtc $script:RedrawNow.AddMilliseconds(-10)) 'Defer'
-    ShouldBe (Get-SnipOverlayRedrawDecision -RemoteSession $true -Point $p -LastPoint $last `
-        -NowUtc $script:RedrawNow -LastRenderUtc $script:RedrawNow.AddMilliseconds(-33)) 'Render'
-}
-It 'caps remote redraws at about 30 per second' {
-    ShouldBeTrue ($script:SnipRemoteRedrawInterval.TotalMilliseconds -ge 33)
-    ShouldBeTrue ($script:SnipRemoteRedrawInterval.TotalMilliseconds -le 34)
-}
-It 'renders a remote state change at once, even on the same pixel' {
-    $p = [pscustomobject]@{ X = 10; Y = 20 }
-    ShouldBe (Get-SnipOverlayRedrawDecision -RemoteSession $true -Point $p -LastPoint $p `
-        -StateChanged $true -NowUtc $script:RedrawNow -LastRenderUtc $script:RedrawNow) 'Render'
-}
-It 'renders the first remote frame' {
-    $p = [pscustomobject]@{ X = 10; Y = 20 }
-    ShouldBe (Get-SnipOverlayRedrawDecision -RemoteSession $true -Point $p -LastPoint $null `
-        -NowUtc $script:RedrawNow -LastRenderUtc $script:RedrawNow) 'Render'
+It 'reads the environment override and SESSIONNAME by default' {
+    $savedOverride = $env:SNIPIT_REMOTE_SESSION
+    $savedSession = $env:SESSIONNAME
+    try {
+        $env:SNIPIT_REMOTE_SESSION = '1'
+        ShouldBeTrue (Test-SnipRemoteSession -Probe { $false } -RenderTier { 2 })
+        $env:SNIPIT_REMOTE_SESSION = '0'
+        ShouldBeFalse (Test-SnipRemoteSession -Probe { $true } -RenderTier { 0 })
+        $env:SNIPIT_REMOTE_SESSION = ''
+        $env:SESSIONNAME = 'ICA-CGP#7'
+        ShouldBeTrue (Test-SnipRemoteSession -Probe { $false } -RenderTier { 2 })
+    } finally {
+        $env:SNIPIT_REMOTE_SESSION = $savedOverride
+        $env:SESSIONNAME = $savedSession
+    }
 }
 
 Describe 'Write-SnipOverlaySessionMode'
@@ -4914,30 +3765,6 @@ It 'reports a mode once and again only when it changes' {
     } finally {
         $script:SnipOverlayLoggedMode = $saved
     }
-}
-
-Describe 'Smart overlay readouts'
-It 'labels the size chip with bare whole pixels' {
-    ShouldBe (Get-SnipSizeChipText -Width 572 -Height 224) "572 $([char]0x00D7) 224"
-    ShouldBe (Get-SnipSizeChipText -Width 1 -Height 1) "1 $([char]0x00D7) 1"
-}
-It 'formats a sampled pixel as upper-case #RRGGBB' {
-    ShouldBe (Get-SnipPixelHex -R 0x3B -G 0x42 -B 0x52) '#3B4252'
-    ShouldBe (Get-SnipPixelHex -R 0 -G 0 -B 0) '#000000'
-    ShouldBe (Get-SnipPixelHex -R 255 -G 255 -B 255) '#FFFFFF'
-}
-It 'draws one loupe grid hairline per pixel edge inside the viewport' {
-    $data = Get-SnipLoupeGridData
-    $verticals = [regex]::Matches($data, 'M[0-9.]+,0V120').Count
-    $horizontals = [regex]::Matches($data, 'M0,[0-9.]+H120').Count
-    ShouldBe $verticals ($script:SnipLoupeSourceSize - 1)
-    ShouldBe $horizontals ($script:SnipLoupeSourceSize - 1)
-    ShouldBeTrue ($data.StartsWith('M8.5,0V120'))
-    ShouldBeTrue ($data -match 'M112\.5,0V120')
-}
-It 'keeps the loupe at about 120 px with an 8x whole-pixel zoom' {
-    ShouldBe $script:SnipLoupeViewportSize 120
-    ShouldBe ($script:SnipLoupeViewportSize / $script:SnipLoupeSourceSize) 8
 }
 
 Describe 'Get-SnipPreviewPlacement across monitors'
@@ -5022,6 +3849,497 @@ It 'reports DIP and physical bounds that describe the same rectangle' {
         -CaptureBounds ([pscustomobject]@{ X=100; Y=100; Width=800; Height=600 })
     ShouldBe $placement.InitialPhysicalBounds.X ([int][math]::Round($placement.InitialBounds.X * 1.5))
     ShouldBe $placement.InitialPhysicalBounds.Y ([int][math]::Round($placement.InitialBounds.Y * 1.5))
+}
+
+Describe 'Portable status presentation'
+It 'drops the idle line in a narrow window instead of a stand-in glyph' {
+    $state = New-SnipPresentationState -ViewportWidth 700 -ViewportHeight 700
+    $view = Get-SnipStatusPresentation -State $state -WindowWidth 700
+    ShouldBe $view.Text ''
+    ShouldBe $view.Width 0
+    ShouldBe $view.Trimming 'None'
+    ShouldBeFalse $view.IndicatorVisible
+}
+It 'says Ready in plain words when idle and there is room' {
+    $state = New-SnipPresentationState -ViewportWidth 1200 -ViewportHeight 760
+    $view = Get-SnipStatusPresentation -State $state -WindowWidth 1200
+    ShouldBe $view.Text 'Ready'
+    ShouldBeTrue $view.IndicatorVisible
+}
+It 'projects compact truncation and complete accessible text' {
+    $state = New-SnipPresentationState -ViewportWidth 900 -ViewportHeight 700 `
+        -StatusKind Busy -StatusText 'Copying the edited capture'
+    $view = Get-SnipStatusPresentation -State $state -WindowWidth 900
+    ShouldBe $view.Width 150
+    ShouldBe $view.Trimming 'CharacterEllipsis'
+    ShouldBe $view.ToolTip 'Copying the edited capture'
+    ShouldBe $view.HelpText 'Copying the edited capture'
+}
+
+Describe 'Portable capabilities and commands'
+It 'exposes the full wired tool set as supported and visible' {
+    $capabilities = Get-SnipPreviewCapabilities
+    ShouldBe ($capabilities.SupportedTools -join ',') `
+        'Select,Highlight,RectangleEllipse,ArrowLine,Text,Pen,Steps,BlurPixelate,Crop'
+    ShouldBe ($capabilities.ExposedTools -join ',') `
+        'Select,Highlight,RectangleEllipse,ArrowLine,Text,Pen,Steps,BlurPixelate,Crop'
+}
+It 'enables selection, crop, undo, and redo commands from plain state' {
+    $state = New-SnipPresentationState -SelectionId 'record-1' -HasCrop $true `
+        -CanUndo $true -CanRedo $false
+    $commands = Get-SnipCommandPresentation -State $state
+    ShouldBe (@($commands | Where-Object Name -eq DeleteSelection)[0].Enabled) $true
+    ShouldBe (@($commands | Where-Object Name -eq ApplyCrop)[0].Enabled) $true
+    ShouldBe (@($commands | Where-Object Name -eq Undo)[0].Enabled) $true
+    ShouldBe (@($commands | Where-Object Name -eq Redo)[0].Enabled) $false
+}
+It 'maps a real key decision to a semantic command intent' {
+    $intent = Resolve-SnipPresentationKeyIntent `
+        -FocusedRole Canvas -EditorState @{ PopupOpen=$false; EditingText=$false; EditingProperty=$false; Draft=$null; SelectionId=$null; ActiveTool='Select' } `
+        -Key C -Modifiers @('Ctrl','Shift')
+    ShouldBe $intent.Type 'InvokeCommand'
+    ShouldBe $intent.Command 'CopyKeepOpen'
+}
+It 'canonicalizes platform commands and preserves router-local commands' {
+    $editor = @{ PopupOpen=$false; EditingText=$false; EditingProperty=$false; Draft=$null; SelectionId=$null; ActiveTool='Select' }
+    $newIntent = Resolve-SnipPresentationKeyIntent `
+        -FocusedRole Canvas -EditorState $editor -Key N -Modifiers @('Ctrl')
+    ShouldBe $newIntent.Type 'InvokeCommand'
+    ShouldBe $newIntent.Command 'NewSnip'
+    ShouldBe $newIntent.SourceCommand 'NewSmartCapture'
+    $closeIntent = Resolve-SnipPresentationKeyIntent `
+        -FocusedRole Canvas -EditorState $editor -Key Escape -Modifiers @()
+    ShouldBe $closeIntent.Type 'InvokeCommand'
+    ShouldBe $closeIntent.Command 'Close'
+    ShouldBe $closeIntent.SourceCommand 'ClosePreview'
+    $localEditor = $editor.Clone(); $localEditor.Draft = [pscustomobject]@{ Kind='Rectangle' }
+    $localIntent = Resolve-SnipPresentationKeyIntent `
+        -FocusedRole Canvas -EditorState $localEditor -Key Escape -Modifiers @()
+    ShouldBe $localIntent.Type 'RouteCommand'
+    ShouldBe $localIntent.Command 'CancelDraft'
+    ShouldBe $localIntent.SourceCommand 'CancelDraft'
+}
+It 'emits a copy effect without performing clipboard work' {
+    $result = Invoke-SnipPresentationIntent -State (New-SnipPresentationState) `
+        -Intent ([pscustomobject]@{ Type='InvokeCommand'; Command='CopyAndClose' })
+    ShouldBe $result.Effects[0].Name 'Copy'
+    ShouldBe $result.Effects[0].CloseAfter $true
+}
+
+Describe 'Portable display topology and preview placement'
+$topologyCases = @(
+    [pscustomobject]@{
+        Name = 'normalizes a single 1920x1080 monitor and copies its descriptor'
+        Descriptors = @(
+            [pscustomobject]@{ Id='main'; X=0; Y=0; Width=1920; Height=1080; DpiX=96; DpiY=96; IsPrimary=$true }
+        )
+        Expected = [pscustomobject]@{ X=0; Y=0; Width=1920; Height=1080; WorkX=0; WorkY=0; WorkWidth=1920; WorkHeight=1080 }
+    }
+    [pscustomobject]@{
+        Name = 'preserves a negative monitor origin in the physical union'
+        Descriptors = @(
+            [pscustomobject]@{ Id='left'; X=-1280; Y=0; Width=1280; Height=1024; DpiX=96; DpiY=96 },
+            [pscustomobject]@{ Id='main'; X=0; Y=0; Width=1920; Height=1080; DpiX=96; DpiY=96 }
+        )
+        Expected = [pscustomobject]@{ X=-1280; Y=0; Width=3200; Height=1080; WorkX=$null; WorkY=$null; WorkWidth=$null; WorkHeight=$null }
+    }
+    [pscustomobject]@{
+        Name = 'keeps independent horizontal and vertical DPI scales'
+        Descriptors = @(
+            [pscustomobject]@{ Id='mixed'; X=0; Y=0; Width=1800; Height=1250; DpiX=144; DpiY=120 }
+        )
+        Expected = [pscustomobject]@{ X=0; Y=0; Width=1800; Height=1250; WorkX=$null; WorkY=$null; WorkWidth=$null; WorkHeight=$null }
+    }
+    [pscustomobject]@{
+        Name = 'retains portrait physical dimensions'
+        Descriptors = @(
+            [pscustomobject]@{ Id='portrait'; X=0; Y=0; Width=1080; Height=1920; DpiX=96; DpiY=96 }
+        )
+        Expected = [pscustomobject]@{ X=0; Y=0; Width=1080; Height=1920; WorkX=$null; WorkY=$null; WorkWidth=$null; WorkHeight=$null }
+    }
+    [pscustomobject]@{
+        Name = 'uses a physical union that includes an uncovered monitor gap'
+        Descriptors = @(
+            [pscustomobject]@{ Id='left'; X=0; Y=0; Width=1000; Height=800; DpiX=96; DpiY=96 },
+            [pscustomobject]@{ Id='right'; X=2000; Y=0; Width=1000; Height=800; DpiX=96; DpiY=96 }
+        )
+        Expected = [pscustomobject]@{ X=0; Y=0; Width=3000; Height=800; WorkX=$null; WorkY=$null; WorkWidth=$null; WorkHeight=$null }
+    }
+)
+foreach ($case in $topologyCases) {
+    It $case.Name {
+        $topology = New-SnipDisplayTopology -MonitorDescriptors $case.Descriptors
+        ShouldBe $topology.VirtualPhysicalBounds.X $case.Expected.X
+        ShouldBe $topology.VirtualPhysicalBounds.Y $case.Expected.Y
+        ShouldBe $topology.VirtualPhysicalBounds.Width $case.Expected.Width
+        ShouldBe $topology.VirtualPhysicalBounds.Height $case.Expected.Height
+        ShouldBe ($topology.Descriptors.Id -join ',') ($case.Descriptors.Id -join ',')
+        ShouldBe ($topology.Layouts.Id -join ',') ($case.Descriptors.Id -join ',')
+        if ($null -ne $case.Expected.WorkX) {
+            ShouldBe $topology.Descriptors[0].WorkX $case.Expected.WorkX
+            ShouldBe $topology.Descriptors[0].WorkY $case.Expected.WorkY
+            ShouldBe $topology.Descriptors[0].WorkWidth $case.Expected.WorkWidth
+            ShouldBe $topology.Descriptors[0].WorkHeight $case.Expected.WorkHeight
+        }
+    }
+}
+It 'copies descriptor input instead of mutating caller records' {
+    $descriptor = [pscustomobject]@{ Id='main'; X=0; Y=0; Width=1920; Height=1080; DpiX=96; DpiY=96 }
+    $topology = New-SnipDisplayTopology -MonitorDescriptors @($descriptor)
+    $topology.Descriptors[0].X = 77
+    ShouldBe $descriptor.X 0
+    ShouldBe ($null -eq $descriptor.PSObject.Properties['WorkX']) $true
+}
+It 'records copied immutable topology metadata with a deterministic fingerprint' {
+    $descriptors = @(
+        [pscustomobject]@{ Id='left'; X=-1280; Y=0; Width=1280; Height=1024; WorkX=-1280; WorkY=0; WorkWidth=1280; WorkHeight=984; DpiX=96; DpiY=96; IsPrimary=$false },
+        [pscustomobject]@{ Id='main'; X=0; Y=0; Width=1920; Height=1080; WorkX=0; WorkY=0; WorkWidth=1920; WorkHeight=1040; DpiX=144; DpiY=120; IsPrimary=$true }
+    )
+    $capturedAt = [datetime]'2026-08-31T12:30:45Z'
+    $topology = New-SnipDisplayTopology -MonitorDescriptors $descriptors `
+        -RequestId 'display-request-7' -CapturedAtUtc $capturedAt
+    $sameLayout = New-SnipDisplayTopology -MonitorDescriptors $descriptors `
+        -RequestId 'display-request-8' -CapturedAtUtc ([datetime]'2026-08-31T12:30:46Z')
+    $descriptors[0].WorkHeight = 800
+    ShouldBe $topology.RequestId 'display-request-7'
+    ShouldBe $topology.CapturedAtUtc '2026-08-31T12:30:45.0000000Z'
+    ShouldBe $topology.Descriptors[0].WorkHeight 984
+    ShouldBe $topology.Layouts[0].Descriptor.WorkHeight 984
+    ShouldBe $topology.Fingerprint $sameLayout.Fingerprint
+    ShouldBeTrue (-not [string]::IsNullOrWhiteSpace([string]$topology.Fingerprint))
+}
+It 'changes the topology fingerprint when ordered display geometry changes' {
+    $before = New-SnipDisplayTopology -MonitorDescriptors @(
+        [pscustomobject]@{ Id='main'; X=0; Y=0; Width=1920; Height=1080; DpiX=96; DpiY=96; IsPrimary=$true }
+    )
+    $after = New-SnipDisplayTopology -MonitorDescriptors @(
+        [pscustomobject]@{ Id='main'; X=0; Y=0; Width=1920; Height=1040; DpiX=96; DpiY=96; IsPrimary=$true }
+    )
+    ShouldBeTrue ($before.Fingerprint -ne $after.Fingerprint)
+}
+It 'uses independent DPI scales and clamps mixed-DPI spanning placement' {
+    $topology = New-SnipDisplayTopology -MonitorDescriptors @(
+        [pscustomobject]@{ Id='left'; X=-1280; Y=0; Width=1280; Height=1024; WorkX=-1280; WorkY=0; WorkWidth=1280; WorkHeight=984; DpiX=96; DpiY=96; IsPrimary=$false },
+        [pscustomobject]@{ Id='main'; X=0; Y=0; Width=1920; Height=1080; WorkX=0; WorkY=0; WorkWidth=1920; WorkHeight=1040; DpiX=144; DpiY=120; IsPrimary=$true }
+    )
+    $placement = Get-SnipPreviewPlacement `
+        -CaptureBounds ([pscustomobject]@{ X=-200; Y=100; Width=1200; Height=600 }) `
+        -Topology $topology
+    ShouldBe $placement.CaptureMonitor.Id 'main'
+    ShouldBe $placement.InitialBounds.Width 1180
+    ShouldBe $placement.InitialBounds.Height 760
+    ShouldBeTrue ($placement.InitialPhysicalBounds.X -ge 0)
+    ShouldBeTrue (($placement.InitialPhysicalBounds.X + $placement.InitialPhysicalBounds.Width) -le 1920)
+    ShouldBeTrue ($placement.InitialPhysicalBounds.Y -ge 0)
+    ShouldBeTrue (($placement.InitialPhysicalBounds.Y + $placement.InitialPhysicalBounds.Height) -le 1040)
+}
+It 'centers and clamps a portrait preview within its work area' {
+    $topology = New-SnipDisplayTopology -MonitorDescriptors @(
+        [pscustomobject]@{ Id='portrait'; X=0; Y=0; Width=1080; Height=1920; WorkX=0; WorkY=0; WorkWidth=1080; WorkHeight=1880; DpiX=96; DpiY=96 }
+    )
+    $placement = Get-SnipPreviewPlacement `
+        -CaptureBounds ([pscustomobject]@{ X=900; Y=1600; Width=100; Height=100 }) `
+        -Topology $topology
+    ShouldBe $placement.CaptureMonitor.Id 'portrait'
+    ShouldBe $placement.InitialPhysicalBounds.Width 1080
+    ShouldBe $placement.InitialPhysicalBounds.Height 760
+    ShouldBe $placement.InitialPhysicalBounds.X 0
+    ShouldBe $placement.InitialPhysicalBounds.Y 1120
+}
+It 'chooses the monitor with the largest physical capture intersection' {
+    $topology = New-SnipDisplayTopology -MonitorDescriptors @(
+        [pscustomobject]@{ Id='left'; X=0; Y=0; Width=1000; Height=800; DpiX=96; DpiY=96 },
+        [pscustomobject]@{ Id='right'; X=1000; Y=0; Width=1000; Height=800; DpiX=96; DpiY=96 }
+    )
+    $placement = Get-SnipPreviewPlacement `
+        -CaptureBounds ([pscustomobject]@{ X=800; Y=100; Width=600; Height=400 }) `
+        -Topology $topology
+    ShouldBe $placement.CaptureMonitor.Id 'right'
+}
+It 'uses capture-center containment before primary status for equal physical intersections' {
+    $topology = New-SnipDisplayTopology -MonitorDescriptors @(
+        [pscustomobject]@{ Id='first'; X=0; Y=0; Width=1000; Height=800; DpiX=96; DpiY=96; IsPrimary=$true },
+        [pscustomobject]@{ Id='second'; X=1000; Y=0; Width=1000; Height=800; DpiX=96; DpiY=96; IsPrimary=$false }
+    )
+    $placement = Get-SnipPreviewPlacement `
+        -CaptureBounds ([pscustomobject]@{ X=800; Y=100; Width=400; Height=400 }) `
+        -Topology $topology
+    ShouldBe $placement.CaptureMonitor.Id 'second'
+}
+It 'uses the primary monitor before descriptor order when an equal capture center is in a gap' {
+    $topology = New-SnipDisplayTopology -MonitorDescriptors @(
+        [pscustomobject]@{ Id='first'; X=0; Y=0; Width=800; Height=800; DpiX=96; DpiY=96; IsPrimary=$false },
+        [pscustomobject]@{ Id='second'; X=1600; Y=0; Width=800; Height=800; DpiX=96; DpiY=96; IsPrimary=$true }
+    )
+    $placement = Get-SnipPreviewPlacement `
+        -CaptureBounds ([pscustomobject]@{ X=600; Y=100; Width=1200; Height=200 }) `
+        -Topology $topology
+    ShouldBe $placement.CaptureMonitor.Id 'second'
+}
+It 'uses descriptor order as the final preview placement tie-breaker' {
+    $topology = New-SnipDisplayTopology -MonitorDescriptors @(
+        [pscustomobject]@{ Id='first'; X=0; Y=0; Width=800; Height=800; DpiX=96; DpiY=96; IsPrimary=$false },
+        [pscustomobject]@{ Id='second'; X=1600; Y=0; Width=800; Height=800; DpiX=96; DpiY=96; IsPrimary=$false }
+    )
+    $placement = Get-SnipPreviewPlacement `
+        -CaptureBounds ([pscustomobject]@{ X=600; Y=100; Width=1200; Height=200 }) `
+        -Topology $topology
+    ShouldBe $placement.CaptureMonitor.Id 'first'
+}
+It 'chooses a pointer-containing widget monitor and returns monitor-local DIP work bounds' {
+    $topology = New-SnipDisplayTopology -MonitorDescriptors @(
+        [pscustomobject]@{ Id='upper-left'; X=-1200; Y=-900; Width=1200; Height=900; WorkX=-1200; WorkY=-860; WorkWidth=1200; WorkHeight=860; DpiX=120; DpiY=144; IsPrimary=$false },
+        [pscustomobject]@{ Id='main'; X=0; Y=0; Width=1920; Height=1080; WorkX=0; WorkY=0; WorkWidth=1920; WorkHeight=1040; DpiX=96; DpiY=96; IsPrimary=$true }
+    )
+    $placement = Get-SnipWidgetPlacement -Topology $topology `
+        -PointerPhysicalPosition ([pscustomobject]@{ X=-100; Y=-100 }) `
+        -LastValidMonitorId 'main'
+    ShouldBe $placement.MonitorId 'upper-left'
+    ShouldBe $placement.WorkAreaPhysicalBounds.X -1200
+    ShouldBe $placement.WorkAreaPhysicalBounds.Y -860
+    ShouldBe $placement.MonitorLocalDipWorkArea.X 0
+    ShouldBe $placement.MonitorLocalDipWorkArea.Y (40 / 1.5)
+    ShouldBe $placement.MonitorLocalDipWorkArea.Width 960
+}
+It 'uses the last valid widget monitor only when the pointer is in a topology gap' {
+    $topology = New-SnipDisplayTopology -MonitorDescriptors @(
+        [pscustomobject]@{ Id='left'; X=-1200; Y=0; Width=1200; Height=900; DpiX=96; DpiY=96; IsPrimary=$false },
+        [pscustomobject]@{ Id='primary'; X=400; Y=0; Width=1600; Height=900; DpiX=144; DpiY=144; IsPrimary=$true }
+    )
+    $placement = Get-SnipWidgetPlacement -Topology $topology `
+        -PointerPhysicalPosition ([pscustomobject]@{ X=100; Y=200 }) `
+        -LastValidMonitorId 'left'
+    ShouldBe $placement.MonitorId 'left'
+}
+It 'falls back to primary when the widget pointer is outside topology bounds' {
+    $topology = New-SnipDisplayTopology -MonitorDescriptors @(
+        [pscustomobject]@{ Id='left'; X=-1200; Y=0; Width=1200; Height=900; DpiX=96; DpiY=96; IsPrimary=$false },
+        [pscustomobject]@{ Id='primary'; X=400; Y=0; Width=1600; Height=900; DpiX=144; DpiY=144; IsPrimary=$true }
+    )
+    $placement = Get-SnipWidgetPlacement -Topology $topology `
+        -PointerPhysicalPosition ([pscustomobject]@{ X=2200; Y=200 }) `
+        -LastValidMonitorId 'left'
+    ShouldBe $placement.MonitorId 'primary'
+}
+It 'falls back from an unavailable widget monitor to the primary then descriptor order' {
+    $primaryTopology = New-SnipDisplayTopology -MonitorDescriptors @(
+        [pscustomobject]@{ Id='first'; X=0; Y=0; Width=800; Height=800; DpiX=96; DpiY=96; IsPrimary=$false },
+        [pscustomobject]@{ Id='primary'; X=1600; Y=0; Width=800; Height=800; DpiX=96; DpiY=96; IsPrimary=$true }
+    )
+    $primaryPlacement = Get-SnipWidgetPlacement -Topology $primaryTopology `
+        -PointerPhysicalPosition ([pscustomobject]@{ X=1000; Y=100 }) `
+        -LastValidMonitorId 'removed-monitor'
+    ShouldBe $primaryPlacement.MonitorId 'primary'
+    $singleTopology = New-SnipDisplayTopology -MonitorDescriptors @(
+        [pscustomobject]@{ Id='only'; X=-800; Y=200; Width=800; Height=600; DpiX=96; DpiY=96; IsPrimary=$false }
+    )
+    $singlePlacement = Get-SnipWidgetPlacement -Topology $singleTopology `
+        -PointerPhysicalPosition ([pscustomobject]@{ X=50; Y=50 })
+    ShouldBe $singlePlacement.MonitorId 'only'
+}
+It 'rejects an empty monitor descriptor list with the topology contract message' {
+    $message = try {
+        New-SnipDisplayTopology -MonitorDescriptors @() | Out-Null
+        $null
+    } catch {
+        $_.Exception.Message
+    }
+    ShouldBeTrue ($message.StartsWith('At least one monitor descriptor is required.'))
+}
+
+Describe 'Portable presentation reducers'
+It 'copies nested state inputs instead of mutating caller values' {
+    $captureBounds = [ordered]@{ X=10; Y=20; Size=[ordered]@{ Width=30; Height=40 } }
+    $topology = @([pscustomobject]@{ Id='display-1'; Bounds=[ordered]@{ X=0; Y=0 } })
+    $state = New-SnipPresentationState -CaptureBounds $captureBounds -DisplayTopology $topology
+    $state.CaptureBounds.Size.Width = 99
+    $state.DisplayTopology[0].Bounds.X = 77
+    ShouldBe $captureBounds.Size.Width 30
+    ShouldBe $topology[0].Bounds.X 0
+}
+It 'activates a tool on a copy' {
+    $state = New-SnipPresentationState -ActiveTool Highlight
+    $result = Invoke-SnipPresentationIntent -State $state `
+        -Intent ([pscustomobject]@{ Type='ActivateTool'; Tool='RectangleEllipse' })
+    ShouldBe $state.ActiveTool 'Highlight'
+    ShouldBe $result.State.ActiveTool 'RectangleEllipse'
+    ShouldBe ($result.Effects.Name -join ',') 'CancelDraft,RefreshActiveChrome,RefreshPropertyIsland'
+}
+It 'does not cancel a draft when the active tool is unchanged' {
+    $state = New-SnipPresentationState -ActiveTool Highlight
+    $result = Invoke-SnipPresentationIntent -State $state `
+        -Intent ([pscustomobject]@{ Type='ActivateTool'; Tool='Highlight' })
+    ShouldBeFalse (@($result.Effects.Name) -contains 'CancelDraft')
+}
+It 'resizes the viewport and emits presentation-only effects' {
+    $state = New-SnipPresentationState
+    $result = Invoke-SnipPresentationIntent -State $state `
+        -Intent ([pscustomobject]@{ Type='ResizeViewport'; Width=800; Height=500 })
+    ShouldBe $state.ViewportWidth 1200
+    ShouldBe $result.State.ViewportWidth 800
+    ShouldBe $result.State.ViewportHeight 500
+    ShouldBe ($result.Effects.Name -join ',') 'RefreshStatus'
+}
+It 'sets and clears status on copied state' {
+    $state = New-SnipPresentationState
+    $setResult = Invoke-SnipPresentationIntent -State $state `
+        -Intent ([pscustomobject]@{ Type='SetStatus'; Kind='Busy'; Text='Saving' })
+    ShouldBe $setResult.State.StatusKind 'Busy'
+    ShouldBe $setResult.State.StatusText 'Saving'
+    ShouldBe $setResult.Effects[0].Name 'RefreshStatus'
+    $clearResult = Invoke-SnipPresentationIntent -State $setResult.State `
+        -Intent ([pscustomobject]@{ Type='ClearStatus' })
+    ShouldBe $clearResult.State.StatusKind 'Idle'
+    ShouldBe $clearResult.State.StatusText ''
+    ShouldBe $clearResult.Effects[0].Name 'RefreshStatus'
+}
+It 'synchronizes command state without emitting an effect' {
+    $state = New-SnipPresentationState -SelectionId 'old' -CanUndo $false `
+        -CanRedo $true -HasCrop $false
+    $result = Invoke-SnipPresentationIntent -State $state `
+        -Intent ([pscustomobject]@{ Type='SyncCommandState'; SelectionId='new'; CanUndo=$true; CanRedo=$false; HasCrop=$true })
+    ShouldBe $state.SelectionId 'old'
+    ShouldBe $result.State.SelectionId 'new'
+    ShouldBe $result.State.CanUndo $true
+    ShouldBe $result.State.CanRedo $false
+    ShouldBe $result.State.HasCrop $true
+    ShouldBe @($result.Effects).Count 0
+}
+It 'does not emit a platform effect for a disabled command' {
+    $state = New-SnipPresentationState -CanRedo $false
+    $result = Invoke-SnipPresentationIntent -State $state `
+        -Intent ([pscustomobject]@{ Type='InvokeCommand'; Command='Redo' })
+    ShouldBe @($result.Effects).Count 0
+}
+It 'copies display topology and emits placement policy' {
+    $state = New-SnipPresentationState
+    $topology = @([pscustomobject]@{ Id='display-1'; Bounds=[ordered]@{ X=-100; Y=0 } })
+    $result = Invoke-SnipPresentationIntent -State $state `
+        -Intent ([pscustomobject]@{ Type='UpdateDisplayTopology'; DisplayTopology=$topology })
+    $result.State.DisplayTopology[0].Bounds.X = 25
+    ShouldBe $topology[0].Bounds.X -100
+    ShouldBe $result.Effects[0].Name 'ApplyPlacement'
+}
+It 'copies state on write and shares untouched nested values' {
+    $captureBounds = [ordered]@{ X=10; Y=20 }
+    $topology = @([pscustomobject]@{ Id='display-1'; Bounds=[ordered]@{ X=0; Y=0 } })
+    $state = New-SnipPresentationState -CaptureBounds $captureBounds -DisplayTopology $topology
+    $result = Invoke-SnipPresentationIntent -State $state `
+        -Intent ([pscustomobject]@{ Type='SetStatus'; Kind='Busy'; Text='Saving' })
+    ShouldBeFalse ([object]::ReferenceEquals($result.State, $state))
+    ShouldBe $state.StatusKind 'Idle'
+    ShouldBeTrue ([object]::ReferenceEquals($result.State.CaptureBounds, $state.CaptureBounds))
+    ShouldBeTrue ([object]::ReferenceEquals($result.State.DisplayTopology, $state.DisplayTopology))
+}
+It 'rejects unknown intent types with the contract message' {
+    $message = try {
+        Invoke-SnipPresentationIntent -State (New-SnipPresentationState) `
+            -Intent ([pscustomobject]@{ Type='LaunchMissiles' }) | Out-Null
+        $null
+    } catch {
+        $_.Exception.Message
+    }
+    ShouldBe $message "Unknown presentation intent 'LaunchMissiles'."
+}
+
+# The launch guard at the top of SnipIT.ps1 runs before any function exists, so it is
+# tested as text: the real block is cut out of the script, put in a temp script with
+# Start-Process replaced by a stub and a marker line after it, and run in console-only
+# child processes (never SnipIT.ps1 itself) under each way of starting a script.
+if ($IsWindows) {
+    Describe 'Launch guard (relaunch when script functions would not be global)'
+    $guardSource = Get-Content -LiteralPath $scriptUnderTest -Raw
+    $guardStart = $guardSource.IndexOf('# WPF needs a single-threaded apartment')
+    $guardEnd = $guardSource.IndexOf('#region Native code (C#)')
+    ShouldBeTrue ($guardStart -ge 0 -and $guardEnd -gt $guardStart)
+    $guardText = $guardSource.Substring($guardStart, $guardEnd - $guardStart)
+    $guardDir = Join-Path ([IO.Path]::GetTempPath()) ("snipit-guard-" + [guid]::NewGuid().ToString('N'))
+    $null = New-Item -ItemType Directory -Path $guardDir
+    $guardScript = Join-Path $guardDir 'guard test.ps1'
+    # A PowerShell installed as a .NET tool runs inside dotnet.exe; its pwsh.exe is in $PSHOME.
+    $guardPwsh = [Environment]::ProcessPath
+    if ([IO.Path]::GetFileNameWithoutExtension($guardPwsh) -ne 'pwsh') { $guardPwsh = Join-Path $PSHOME 'pwsh.exe' }
+    # Fails with the child's own output, so a CI failure explains itself.
+    function GuardCheck { param($Condition, $Out, [string]$What)
+        if (-not $Condition) {
+            $shown = "$Out".Trim()
+            if ($shown.Length -gt 1500) { $shown = $shown.Substring(0, 1500) + '...' }
+            throw "$What; child ($guardPwsh) printed: [$shown]"
+        }
+    }
+    try {
+        # Stub: records the call and the loop-guard variable it is made under. The
+        # depth variable stops the loop test if the guard ever failed to stop it.
+        $stub = @'
+param([switch]$CoreOnly)
+function Start-Process {
+    param($FilePath, $WindowStyle, $ArgumentList)
+    "RELAUNCH file=$FilePath var=$env:SNIPIT_RELAUNCHED args=$($ArgumentList -join ' ')"
+    if ($env:SNIPIT_TEST_CHAIN) {
+        $env:SNIPIT_TEST_DEPTH = [int]$env:SNIPIT_TEST_DEPTH + 1
+        if ([int]$env:SNIPIT_TEST_DEPTH -gt 3) { throw 'relaunch loop' }
+        & $FilePath -NoProfile -Command "& '$PSCommandPath'"
+    }
+}
+
+'@
+        Set-Content -LiteralPath $guardScript -Value ($stub + $guardText + "`n'RAN after=[$env:SNIPIT_RELAUNCHED]'`n")
+        $runGuard = {
+            param([string[]]$HostArgs, [hashtable]$Env = @{})
+            $saved = @{}
+            foreach ($name in 'SNIPIT_RELAUNCHED', 'SNIPIT_TEST_MODE', 'SNIPIT_TEST_CHAIN', 'SNIPIT_TEST_DEPTH') {
+                $saved[$name] = [Environment]::GetEnvironmentVariable($name)
+                [Environment]::SetEnvironmentVariable($name, $Env[$name])
+            }
+            try { (& $guardPwsh -NoProfile @HostArgs 2>&1 | Out-String) }
+            finally { foreach ($name in $saved.Keys) { [Environment]::SetEnvironmentVariable($name, $saved[$name]) } }
+        }
+        $q = "'$guardScript'"
+        $forms = @(
+            @{ Name = '-File';                       Args = @('-File', $guardScript);                    Relaunch = $false }
+            @{ Name = 'dot-sourced at global scope'; Args = @('-Command', ". $q");                       Relaunch = $false }
+            @{ Name = '& script (own scope)';        Args = @('-Command', "& $q");                       Relaunch = $true }
+            @{ Name = 'called from a function';      Args = @('-Command', "function Start-Up { & $q }; Start-Up"); Relaunch = $true }
+            @{ Name = 'dot-sourced inside a function'; Args = @('-Command', "function Start-Up { . $q }; Start-Up"); Relaunch = $true }
+            @{ Name = '-File with -Mta (apartment)'; Args = @('-Mta', '-File', $guardScript);            Relaunch = $true }
+            @{ Name = '-File with -CoreOnly and -Mta'; Args = @('-Mta', '-File', $guardScript, '-CoreOnly'); Relaunch = $false }
+            @{ Name = '& script with -CoreOnly';     Args = @('-Command', "& $q -CoreOnly");             Relaunch = $false }
+        )
+        foreach ($form in $forms) {
+            It "relaunch=$($form.Relaunch) for $($form.Name)" {
+                $out = & $runGuard $form.Args
+                if ($form.Relaunch) {
+                    GuardCheck ($out -notmatch 'RAN') $out 'expected a relaunch and no run'
+                    GuardCheck ($out -match 'RELAUNCH file=[^\r\n]*?pwsh\.exe var=1 args=-Sta -NoProfile -WindowStyle Hidden -File "[^"]*guard test\.ps1"') $out 'expected a relaunch with pwsh.exe'
+                } else {
+                    GuardCheck ($out -match 'RAN after=\[\]') $out 'expected the script to run'
+                    GuardCheck ($out -notmatch 'RELAUNCH') $out 'expected no relaunch'
+                }
+            }
+        }
+        It 'does not relaunch from & when SNIPIT_TEST_MODE is set' {
+            $out = & $runGuard @('-Command', "& $q") @{ SNIPIT_TEST_MODE = '1' }
+            GuardCheck ($out -match 'RAN' -and $out -notmatch 'RELAUNCH') $out 'expected a plain run'
+        }
+        It 'does not relaunch from & when the process is already the relaunch' {
+            $out = & $runGuard @('-Command', "& $q") @{ SNIPIT_RELAUNCHED = '1' }
+            GuardCheck ($out -match 'RAN' -and $out -notmatch 'RELAUNCH') $out 'expected a plain run'
+        }
+        It 'clears the loop-guard variable in the parent once the relaunch is started' {
+            $out = & $runGuard @('-Command', "& $q; `"after=[`$env:SNIPIT_RELAUNCHED]`"")
+            GuardCheck ($out -match 'RELAUNCH' -and $out -match 'after=\[\]\s*$') $out 'expected a relaunch and an empty variable after it'
+        }
+        It 'relaunches once, never in a loop, when the restart itself runs with the wrong scope' {
+            # The stub starts the "child" as & again, the very case that triggered the relaunch.
+            $out = & $runGuard @('-Command', "& $q") @{ SNIPIT_TEST_CHAIN = '1' }
+            GuardCheck ([regex]::Matches($out, 'RELAUNCH').Count -eq 1 -and $out -notmatch 'relaunch loop') $out 'expected exactly one relaunch'
+        }
+        It 'does not relaunch when there is no script path on disk' {
+            $text = [scriptblock]::Create($stub + $guardText + "'RAN'")
+            $out = (& $guardPwsh -NoProfile -Command "& { $text }" 2>&1 | Out-String)
+            GuardCheck ($out -match 'RAN' -and $out -notmatch 'RELAUNCH') $out 'expected a plain run'
+        }
+    } finally { Remove-Item -LiteralPath $guardDir -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
 Write-Host ""

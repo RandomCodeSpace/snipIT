@@ -2,26 +2,2314 @@
 <#
     SnipIT — professional snipping tool for Windows 11
     Pure PowerShell 7.5+ on .NET 9. No admin. No external dependencies.
+    Last updated: 2026-12-19 15:42 UTC
 
     Capture modes:
       Smart    Hover-highlight a window or drag a region, with a magnifier loupe
-      Full     The whole virtual desktop across every display
+      Full     The display the pointer is on when the capture fires
       Window   The active (foreground) window
-      Display  A single monitor, picked from the live display list
+      Display  A single monitor picked from the live display list, or All displays
       Delayed  Smart after 3 / 5 / 10 seconds, or Full / Window after 3 seconds
 
     Hotkey:
       Ctrl+Alt+Shift+Q  Smart capture (default binding; rebindable in Settings)
 
-    Tray menu: Smart capture / Full desktop / Active window / Display >
+    Tray menu: Smart capture / Full screen / Active window / Display >
       Delay capture > / Settings / Edge-reveal widget / Open snips folder /
       About SnipIT / Uninstall / Exit
 
     Only one instance runs per Windows session; a second launch reports that and exits.
 
+    The script runs from wherever it is stored and is never copied. The Desktop
+    and Startup shortcuts point at it; %LOCALAPPDATA%\SnipIT holds only data.
+
     Run with -CoreOnly to dot-source cross-platform logic/contracts (used by tests).
 #>
 param([switch]$CoreOnly)
+
+# WPF needs a single-threaded apartment, and the callbacks the script makes with
+# GetNewClosure() find its functions only at global scope, which a launch with -File
+# or a global dot-source gives it but `& .\SnipIT.ps1` does not. Either way the script
+# starts again as `pwsh -Sta -File` before doing anything else, since all of it would
+# be thrown away. SNIPIT_RELAUNCHED lets the new process know it is the restart, so
+# a wrong scope reading can never make it loop.
+if (-not $CoreOnly -and $IsWindows) {
+    $snipRestart = [System.Threading.Thread]::CurrentThread.GetApartmentState() -ne 'STA'
+    if (-not $snipRestart -and $PSCommandPath -and -not $env:SNIPIT_RELAUNCHED -and -not $env:SNIPIT_TEST_MODE) {
+        $snipScopeProbe = 1
+        $snipRestart = -not (Get-Variable -Name snipScopeProbe -Scope Global -ErrorAction Ignore)
+        Remove-Variable -Name snipScopeProbe
+    }
+    if ($snipRestart) {
+        $entryPath = Get-Variable -Name SnipEntryPath -Scope Script -ValueOnly -ErrorAction Ignore
+        if (-not $entryPath) { $entryPath = $PSCommandPath }
+        $env:SNIPIT_RELAUNCHED = '1'
+        try {
+            # Quoted: Start-Process joins the arguments with spaces as they are.
+            # A PowerShell installed as a .NET tool runs inside dotnet.exe, which cannot
+            # take these arguments, so its own pwsh.exe next to pwsh.dll is started instead.
+            $snipHost = [Environment]::ProcessPath
+            if ([IO.Path]::GetFileNameWithoutExtension($snipHost) -ne 'pwsh') { $snipHost = Join-Path $PSHOME 'pwsh.exe' }
+            Start-Process -FilePath $snipHost -WindowStyle Hidden -ArgumentList @(
+                '-Sta', '-NoProfile', '-WindowStyle', 'Hidden', '-File', "`"$entryPath`"")
+        } finally { Remove-Item Env:SNIPIT_RELAUNCHED }
+        return
+    }
+}
+
+#region Native code (C#) =======================================================
+# Every C# type SnipIT uses, compiled in memory by one Add-Type. Each compile
+# pays a fixed cost on top of its source, and the first one in a process also
+# loads the Roslyn compiler, so one merged compile is less than half the price
+# of one per type. Nothing is written to disk.
+# Each part keeps its own using directives; Get-SnipNativeSource hoists them
+# into one header. To add C#, put its here-string in this region and add its
+# variable to $script:SnipNativeSources at the end of the region.
+
+$script:SnipNativeMethodsSource = @'
+using System;
+using System.Runtime.InteropServices;
+using System.Drawing;
+
+// Nothing in [Native] may name a System.Drawing or WinForms type: the DPI
+// region calls it before any UI assembly is loaded.
+public static class Native {
+    // DPI awareness
+    [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr value);
+    [DllImport("user32.dll")] public static extern IntPtr GetThreadDpiAwarenessContext();
+    [DllImport("user32.dll")] public static extern int GetAwarenessFromDpiAwarenessContext(IntPtr value);
+    [DllImport("shcore.dll")] public static extern int GetProcessDpiAwareness(IntPtr process, out int awareness);
+    public static readonly IntPtr DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = new IntPtr(-4);
+
+    [DllImport("kernel32.dll")] public static extern IntPtr GetConsoleWindow();
+
+    // Hotkey
+    [DllImport("user32.dll")] public static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
+    [DllImport("user32.dll")] public static extern bool UnregisterHotKey(IntPtr hWnd, int id);
+
+    // Window discovery
+    [StructLayout(LayoutKind.Sequential)]
+    public struct POINT { public int X; public int Y; }
+    [StructLayout(LayoutKind.Sequential)]
+    public struct RECT { public int Left, Top, Right, Bottom; }
+
+    [DllImport("user32.dll")] public static extern IntPtr MonitorFromPoint(POINT point, uint flags);
+    public const uint MONITOR_DEFAULTTONEAREST = 2;
+
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
+
+    // Visibility + show/hide for SnipIT-owned windows. We hide our chrome
+    // around CopyFromScreen so widget / preview UI doesn't get baked into
+    // captures, then SW_SHOWNA back without stealing focus.
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool SetWindowPos(IntPtr hWnd, IntPtr insertAfter,
+        int x, int y, int width, int height, uint flags);
+    public const int SW_HIDE   = 0;
+    public const int SW_SHOWNA = 8;   // show without activating (don't steal focus)
+    public const uint SWP_NOZORDER = 0x0004;
+    public const uint SWP_NOACTIVATE = 0x0010;
+
+    [DllImport("shcore.dll")]
+    public static extern int GetDpiForMonitor(IntPtr monitor, int dpiType,
+        out uint dpiX, out uint dpiY);
+    public const int MDT_EFFECTIVE_DPI = 0;
+
+    // Monitor identity. EDD_GET_DEVICE_INTERFACE_NAME swaps DeviceID from a
+    // MONITOR\... key to the \\?\DISPLAY#... interface path, which is the form
+    // that lines up with WmiMonitorID's InstanceName.
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    public struct DISPLAY_DEVICE {
+        public int cb;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)]  public string DeviceName;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DeviceString;
+        public int StateFlags;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DeviceID;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DeviceKey;
+    }
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    public static extern bool EnumDisplayDevices(string device, uint deviceIndex,
+        ref DISPLAY_DEVICE displayDevice, uint flags);
+    public const uint EDD_GET_DEVICE_INTERFACE_NAME = 0x00000001;
+
+    // DWM extended frame bounds (no drop shadow)
+    [DllImport("dwmapi.dll")]
+    public static extern int DwmGetWindowAttribute(IntPtr hWnd, int attr, out RECT rect, int size);
+    public const int DWMWA_EXTENDED_FRAME_BOUNDS = 9;
+
+    // Window chrome the app does not draw: the caption bar, its text, the
+    // window border and the system backdrop behind them all. Win11 21H2+.
+    [DllImport("dwmapi.dll")]
+    public static extern int DwmSetWindowAttribute(IntPtr hWnd, int attr, ref int value, int size);
+    [DllImport("dwmapi.dll")]
+    public static extern int DwmGetWindowAttribute(IntPtr hWnd, int attr, out int value, int size);
+    public const int DWMWA_SYSTEMBACKDROP_TYPE = 38;
+    public const int DWMSBT_NONE = 1;           // no backdrop: the caption is opaque
+    public const int DWMWA_USE_IMMERSIVE_DARK_MODE = 20;
+    public const int DWMWA_BORDER_COLOR = 34;
+    public const int DWMWA_CAPTION_COLOR = 35;
+    public const int DWMWA_TEXT_COLOR = 36;
+
+    // Cursor pos in screen pixels
+    [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT p);
+
+    // Shell change notification. Explorer caches the bitmap it drew for a
+    // shortcut and does not re-read the icon source just because that file's
+    // bytes changed under an unchanged path, so a regenerated SnipIT.ico stays
+    // invisible on the Desktop until the shell is told about it.
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    public static extern void SHChangeNotify(int wEventId, uint uFlags, IntPtr dwItem1, IntPtr dwItem2);
+    public const int SHCNE_UPDATEITEM = 0x00002000;
+    public const int SHCNE_ASSOCCHANGED = 0x08000000;
+    public const uint SHCNF_IDLIST = 0x0000;
+    public const uint SHCNF_PATHW = 0x0005;
+}
+'@
+
+# Active-window capture needs the window the user was on *before* SnipIT took
+# the foreground: clicking the widget's Window button activates the widget, and
+# the tray menu activates the shell and then SnipIT's own notify-icon window.
+# An out-of-context foreground WinEvent hook (delivered on this thread's message
+# loop) remembers the last top-level window owned by another process that is
+# not shell chrome. The crash dialog lives here too because it needs
+# MB_TOPMOST, which the managed MessageBox wrappers do not expose: without it
+# the report opens behind the topmost capture overlays.
+$script:SnipForegroundTrackerSource = @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+
+public static class SnipForegroundTracker {
+    private delegate void WinEventProc(IntPtr hook, uint eventType, IntPtr hwnd,
+        int idObject, int idChild, uint eventThread, uint eventTime);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr SetWinEventHook(uint eventMin, uint eventMax,
+        IntPtr module, WinEventProc callback, uint processId, uint threadId, uint flags);
+    [DllImport("user32.dll")] private static extern bool UnhookWinEvent(IntPtr hook);
+    [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] private static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
+    [DllImport("user32.dll")] private static extern bool IsWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hwnd);
+    [DllImport("user32.dll")] private static extern bool IsIconic(IntPtr hwnd);
+    [DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint processId);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetClassName(IntPtr hwnd, StringBuilder name, int capacity);
+
+    private const uint EVENT_SYSTEM_FOREGROUND = 0x0003;
+    private const uint WINEVENT_OUTOFCONTEXT = 0x0000;
+    private const uint WINEVENT_SKIPOWNPROCESS = 0x0002;
+    private const uint GA_ROOT = 2;
+    private static readonly uint SelfProcessId = (uint)Environment.ProcessId;
+    private static readonly string[] ShellClasses = new string[] {
+        "Shell_TrayWnd", "Shell_SecondaryTrayWnd", "NotifyIconOverflowWindow",
+        "TopLevelWindowForOverflowXamlIsland", "XamlExplorerHostIslandWindow",
+        "Windows.UI.Core.CoreWindow", "Progman", "WorkerW"
+    };
+
+    // Rooted for the hook's lifetime so the GC never collects the callback.
+    private static WinEventProc callback;
+    private static IntPtr hook = IntPtr.Zero;
+    private static IntPtr lastExternal = IntPtr.Zero;
+
+    public static bool IsRunning { get { return hook != IntPtr.Zero; } }
+
+    public static bool Start() {
+        if (hook != IntPtr.Zero) { return true; }
+        callback = OnForegroundChanged;
+        hook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND,
+            IntPtr.Zero, callback, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+        Record(GetForegroundWindow());
+        return hook != IntPtr.Zero;
+    }
+
+    public static void Stop() {
+        if (hook != IntPtr.Zero) {
+            UnhookWinEvent(hook);
+            hook = IntPtr.Zero;
+        }
+        callback = null;
+    }
+
+    private static void OnForegroundChanged(IntPtr hookHandle, uint eventType, IntPtr hwnd,
+        int idObject, int idChild, uint eventThread, uint eventTime) {
+        if (idObject != 0) { return; }
+        Record(hwnd);
+    }
+
+    public static bool IsOwnProcessWindow(IntPtr hwnd) {
+        if (hwnd == IntPtr.Zero) { return false; }
+        uint processId;
+        GetWindowThreadProcessId(hwnd, out processId);
+        return processId == SelfProcessId;
+    }
+
+    public static bool IsCandidate(IntPtr hwnd) {
+        if (hwnd == IntPtr.Zero || !IsWindow(hwnd)) { return false; }
+        if (IsOwnProcessWindow(hwnd)) { return false; }
+        StringBuilder name = new StringBuilder(256);
+        GetClassName(hwnd, name, name.Capacity);
+        return Array.IndexOf(ShellClasses, name.ToString()) < 0;
+    }
+
+    public static void Record(IntPtr hwnd) {
+        if (hwnd == IntPtr.Zero) { return; }
+        IntPtr root = GetAncestor(hwnd, GA_ROOT);
+        if (root == IntPtr.Zero) { root = hwnd; }
+        if (IsCandidate(root)) { lastExternal = root; }
+    }
+
+    public static IntPtr GetLastExternalWindow() {
+        IntPtr hwnd = lastExternal;
+        if (hwnd == IntPtr.Zero || !IsWindow(hwnd) || !IsWindowVisible(hwnd) ||
+            IsIconic(hwnd) || IsOwnProcessWindow(hwnd)) {
+            return IntPtr.Zero;
+        }
+        return hwnd;
+    }
+
+    public static void Reset() { lastExternal = IntPtr.Zero; }
+}
+
+public static class SnipTopmostMessage {
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int MessageBoxW(IntPtr owner, string text, string caption, uint type);
+    private const uint MB_OK = 0x0;
+    private const uint MB_ICONERROR = 0x10;
+    private const uint MB_SETFOREGROUND = 0x10000;
+    private const uint MB_TOPMOST = 0x40000;
+
+    public static int ShowError(string text, string caption) {
+        return MessageBoxW(IntPtr.Zero, text, caption,
+            MB_OK | MB_ICONERROR | MB_SETFOREGROUND | MB_TOPMOST);
+    }
+}
+'@
+
+# Blur and Pixelate rewrite every pixel under their region. A PowerShell loop
+# over a 600x400 selection is seconds of dead UI, so the two kernels live in
+# compiled code and operate on the raw BGRA buffer LockBits hands back.
+$script:SnipPixelKernelsSource = @'
+using System;
+
+public static class SnipPixels {
+    // Separable box blur. Two passes over a clamped window give an O(pixels)
+    // approximation of a gaussian that is visually indistinguishable from WPF's
+    // BlurEffect at the radii the editor offers. Each pass keeps running sums
+    // and slides the window one sample at a time instead of re-adding it, and
+    // the vertical pass walks rows, not columns, so it reads memory in order.
+    // The output is byte-for-byte what summing every window afresh produced.
+    public static void BoxBlur(byte[] buffer, int width, int height, int stride, int radius) {
+        if (buffer == null || width <= 0 || height <= 0 || radius <= 0) { return; }
+        byte[] scratch = new byte[buffer.Length];
+        Array.Copy(buffer, scratch, buffer.Length);
+        BlurHorizontal(scratch, buffer, width, height, stride, radius);
+        Array.Copy(buffer, scratch, buffer.Length);
+        BlurVertical(scratch, buffer, width, height, stride, radius);
+    }
+
+    private static void BlurHorizontal(byte[] source, byte[] target,
+        int width, int height, int stride, int radius) {
+        int last = width - 1;
+        for (int y = 0; y < height; y++) {
+            int row = y * stride;
+            // The window for x = 0 is [0, min(radius, last)].
+            int blue = 0, green = 0, red = 0;
+            int seed = radius < last ? radius : last;
+            for (int sample = 0; sample <= seed; sample++) {
+                int offset = row + (sample * 4);
+                blue += source[offset];
+                green += source[offset + 1];
+                red += source[offset + 2];
+            }
+            for (int x = 0; x < width; x++) {
+                int from = x - radius; if (from < 0) { from = 0; }
+                int to = x + radius; if (to > last) { to = last; }
+                int count = to - from + 1;
+                int write = row + (x * 4);
+                target[write] = (byte)(blue / count);
+                target[write + 1] = (byte)(green / count);
+                target[write + 2] = (byte)(red / count);
+                // Slide to x + 1: drop x - radius, take in x + radius + 1.
+                int leaving = x - radius;
+                if (leaving >= 0) {
+                    int offset = row + (leaving * 4);
+                    blue -= source[offset];
+                    green -= source[offset + 1];
+                    red -= source[offset + 2];
+                }
+                int entering = x + radius + 1;
+                if (entering <= last) {
+                    int offset = row + (entering * 4);
+                    blue += source[offset];
+                    green += source[offset + 1];
+                    red += source[offset + 2];
+                }
+            }
+        }
+    }
+
+    private static void BlurVertical(byte[] source, byte[] target,
+        int width, int height, int stride, int radius) {
+        int last = height - 1;
+        // One running sum per column, all advanced together a row at a time.
+        int[] blue = new int[width], green = new int[width], red = new int[width];
+        int seed = radius < last ? radius : last;
+        for (int sample = 0; sample <= seed; sample++) {
+            AddRow(source, sample * stride, width, blue, green, red, 1);
+        }
+        for (int y = 0; y < height; y++) {
+            int from = y - radius; if (from < 0) { from = 0; }
+            int to = y + radius; if (to > last) { to = last; }
+            int count = to - from + 1;
+            int row = y * stride;
+            for (int x = 0; x < width; x++) {
+                int write = row + (x * 4);
+                target[write] = (byte)(blue[x] / count);
+                target[write + 1] = (byte)(green[x] / count);
+                target[write + 2] = (byte)(red[x] / count);
+            }
+            int leaving = y - radius;
+            if (leaving >= 0) { AddRow(source, leaving * stride, width, blue, green, red, -1); }
+            int entering = y + radius + 1;
+            if (entering <= last) { AddRow(source, entering * stride, width, blue, green, red, 1); }
+        }
+    }
+
+    private static void AddRow(byte[] source, int row, int width,
+        int[] blue, int[] green, int[] red, int sign) {
+        for (int x = 0; x < width; x++) {
+            int offset = row + (x * 4);
+            blue[x] += sign * source[offset];
+            green[x] += sign * source[offset + 1];
+            red[x] += sign * source[offset + 2];
+        }
+    }
+
+    // Mosaic: every block takes the mean colour of the source pixels it covers.
+    public static void Pixelate(byte[] buffer, int width, int height, int stride, int block) {
+        if (buffer == null || width <= 0 || height <= 0 || block <= 1) { return; }
+        for (int blockTop = 0; blockTop < height; blockTop += block) {
+            int blockBottom = blockTop + block; if (blockBottom > height) { blockBottom = height; }
+            for (int blockLeft = 0; blockLeft < width; blockLeft += block) {
+                int blockRight = blockLeft + block; if (blockRight > width) { blockRight = width; }
+                int blue = 0, green = 0, red = 0, count = 0;
+                for (int y = blockTop; y < blockBottom; y++) {
+                    int row = y * stride;
+                    for (int x = blockLeft; x < blockRight; x++) {
+                        int offset = row + (x * 4);
+                        blue += buffer[offset];
+                        green += buffer[offset + 1];
+                        red += buffer[offset + 2];
+                        count++;
+                    }
+                }
+                if (count == 0) { continue; }
+                byte averageBlue = (byte)((blue + (count / 2)) / count);
+                byte averageGreen = (byte)((green + (count / 2)) / count);
+                byte averageRed = (byte)((red + (count / 2)) / count);
+                for (int y = blockTop; y < blockBottom; y++) {
+                    int row = y * stride;
+                    for (int x = blockLeft; x < blockRight; x++) {
+                        int offset = row + (x * 4);
+                        buffer[offset] = averageBlue;
+                        buffer[offset + 1] = averageGreen;
+                        buffer[offset + 2] = averageRed;
+                    }
+                }
+            }
+        }
+    }
+}
+'@
+
+# The tray menu's colour table, renderer and line icons. Their base classes are
+# WinForms, which a PowerShell class could only name with the assembly loaded
+# at parse time.
+$script:SnipTrayPaintingSource = @'
+using System;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
+using System.Windows.Forms;
+
+public class SnipTrayColorTable : ProfessionalColorTable
+{
+    private readonly Color surface, hover, hoverBorder, edge, separator, check;
+
+    public SnipTrayColorTable(Color surface, Color hover, Color hoverBorder,
+        Color edge, Color separator, Color check)
+    {
+        this.surface = surface; this.hover = hover; this.hoverBorder = hoverBorder;
+        this.edge = edge; this.separator = separator; this.check = check;
+        UseSystemColors = false;
+    }
+
+    public override Color ToolStripDropDownBackground { get { return surface; } }
+    public override Color MenuBorder { get { return edge; } }
+    public override Color MenuItemBorder { get { return hoverBorder; } }
+    public override Color MenuItemSelected { get { return hover; } }
+    public override Color MenuItemSelectedGradientBegin { get { return hover; } }
+    public override Color MenuItemSelectedGradientEnd { get { return hover; } }
+    public override Color MenuItemPressedGradientBegin { get { return hover; } }
+    public override Color MenuItemPressedGradientMiddle { get { return hover; } }
+    public override Color MenuItemPressedGradientEnd { get { return hover; } }
+    public override Color ImageMarginGradientBegin { get { return surface; } }
+    public override Color ImageMarginGradientMiddle { get { return surface; } }
+    public override Color ImageMarginGradientEnd { get { return surface; } }
+    public override Color SeparatorDark { get { return separator; } }
+    public override Color SeparatorLight { get { return separator; } }
+    public override Color CheckBackground { get { return check; } }
+    public override Color CheckSelectedBackground { get { return check; } }
+    public override Color CheckPressedBackground { get { return check; } }
+    public override Color ToolStripBorder { get { return edge; } }
+}
+
+// The menu's own painting, on top of the stock professional renderer: a
+// rounded hover row, one hairline separator, the shortcut in tertiary ink, no
+// image-margin gutter line. On .NET 9 the stock renderer takes the dark system
+// highlight (a Windows-blue #2E3F56) for the hovered row whatever the colour
+// table says, so the row is drawn here from the table's own two colours.
+public class SnipTrayRenderer : ToolStripProfessionalRenderer
+{
+    private readonly Color iconInk, shortcutInk, accent;
+
+    public SnipTrayRenderer(ProfessionalColorTable table, Color iconInk,
+        Color shortcutInk, Color accent) : base(table)
+    {
+        this.iconInk = iconInk; this.shortcutInk = shortcutInk; this.accent = accent;
+    }
+
+    private static float ScaleOf(Graphics g) { return g.DpiX / 96f; }
+
+    private static GraphicsPath Round(Rectangle r, float radius)
+    {
+        float d = radius * 2f;
+        GraphicsPath path = new GraphicsPath();
+        path.AddArc(r.X, r.Y, d, d, 180, 90);
+        path.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+        path.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+        path.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+        path.CloseFigure();
+        return path;
+    }
+
+    // The surface is the margin: nothing of the classic gutter line.
+    protected override void OnRenderImageMargin(ToolStripRenderEventArgs e) { }
+
+    protected override void OnRenderMenuItemBackground(ToolStripItemRenderEventArgs e)
+    {
+        ToolStripItem item = e.Item;
+        if (!item.IsOnDropDown || !item.Enabled || !(item.Selected || item.Pressed))
+        {
+            base.OnRenderMenuItemBackground(e);
+            return;
+        }
+        float scale = ScaleOf(e.Graphics);
+        int inset = (int)Math.Round(2 * scale);
+        Rectangle row = new Rectangle(inset, 0, item.Width - 2 * inset - 1, item.Height - 1);
+        SmoothingMode previous = e.Graphics.SmoothingMode;
+        e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+        using (GraphicsPath path = Round(row, 5 * scale))
+        using (SolidBrush fill = new SolidBrush(ColorTable.MenuItemSelected))
+        using (Pen border = new Pen(ColorTable.MenuItemBorder))
+        {
+            e.Graphics.FillPath(fill, path);
+            e.Graphics.DrawPath(border, path);
+        }
+        e.Graphics.SmoothingMode = previous;
+    }
+
+    protected override void OnRenderSeparator(ToolStripSeparatorRenderEventArgs e)
+    {
+        if (!e.Item.IsOnDropDown) { base.OnRenderSeparator(e); return; }
+        float scale = ScaleOf(e.Graphics);
+        int inset = (int)Math.Round(8 * scale);
+        int y = e.Item.Height / 2;
+        using (Pen line = new Pen(ColorTable.SeparatorDark))
+            e.Graphics.DrawLine(line, inset, y, e.Item.Width - inset, y);
+    }
+
+    // A ticked item keeps its icon and gains a dim-cyan plate with a cyan edge.
+    protected override void OnRenderItemCheck(ToolStripItemImageRenderEventArgs e)
+    {
+        if (e.Item.Image == null) { base.OnRenderItemCheck(e); return; }
+        Rectangle plate = e.ImageRectangle;
+        plate.Inflate(2, 2);
+        SmoothingMode previous = e.Graphics.SmoothingMode;
+        e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+        using (GraphicsPath path = Round(plate, 4 * ScaleOf(e.Graphics)))
+        using (SolidBrush fill = new SolidBrush(ColorTable.CheckBackground))
+        using (Pen edge = new Pen(accent))
+        {
+            e.Graphics.FillPath(fill, path);
+            e.Graphics.DrawPath(edge, path);
+        }
+        e.Graphics.SmoothingMode = previous;
+    }
+
+    protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e)
+    {
+        ToolStripMenuItem item = e.Item as ToolStripMenuItem;
+        if (item != null && item.IsOnDropDown && item.Enabled &&
+            !string.IsNullOrEmpty(item.ShortcutKeyDisplayString) &&
+            e.Text == item.ShortcutKeyDisplayString)
+        {
+            e.TextColor = shortcutInk;
+        }
+        base.OnRenderItemText(e);
+    }
+
+    protected override void OnRenderArrow(ToolStripArrowRenderEventArgs e)
+    {
+        e.ArrowColor = iconInk;
+        base.OnRenderArrow(e);
+    }
+}
+
+// The menu's line icons: 16-unit grid, 1.5 stroke, round caps and joins, the
+// same drawing style as the editor's rail. Drawn at the menu's scale so they
+// stay crisp, never stretched from a smaller bitmap.
+public static class SnipTrayIcons
+{
+    private static GraphicsPath RoundRect(float x, float y, float w, float h, float r)
+    {
+        float d = r * 2f;
+        GraphicsPath p = new GraphicsPath();
+        p.AddArc(x, y, d, d, 180, 90);
+        p.AddArc(x + w - d, y, d, d, 270, 90);
+        p.AddArc(x + w - d, y + h - d, d, d, 0, 90);
+        p.AddArc(x, y + h - d, d, d, 90, 90);
+        p.CloseFigure();
+        return p;
+    }
+
+    public static Bitmap Draw(string name, int size, Color ink)
+    {
+        Bitmap bitmap = new Bitmap(size, size, PixelFormat.Format32bppArgb);
+        using (Graphics g = Graphics.FromImage(bitmap))
+        using (Pen pen = new Pen(ink, 1.5f))
+        using (SolidBrush dot = new SolidBrush(ink))
+        {
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+            g.ScaleTransform(size / 16f, size / 16f);
+            pen.StartCap = LineCap.Round; pen.EndCap = LineCap.Round;
+            pen.LineJoin = LineJoin.Round;
+            switch (name)
+            {
+                case "smart":
+                    g.DrawLines(pen, new PointF[] { new PointF(2.5f, 6f), new PointF(2.5f, 2.5f), new PointF(6f, 2.5f) });
+                    g.DrawLines(pen, new PointF[] { new PointF(10f, 2.5f), new PointF(13.5f, 2.5f), new PointF(13.5f, 6f) });
+                    g.DrawLines(pen, new PointF[] { new PointF(13.5f, 10f), new PointF(13.5f, 13.5f), new PointF(10f, 13.5f) });
+                    g.DrawLines(pen, new PointF[] { new PointF(6f, 13.5f), new PointF(2.5f, 13.5f), new PointF(2.5f, 10f) });
+                    g.FillEllipse(dot, 6.6f, 6.6f, 2.8f, 2.8f);
+                    break;
+                case "full":
+                case "display":
+                    using (GraphicsPath screen = RoundRect(1.75f, 2.5f, 12.5f, 8.75f, 1.5f)) g.DrawPath(pen, screen);
+                    g.DrawLine(pen, 8f, 11.25f, 8f, 13.5f);
+                    g.DrawLine(pen, 5f, 13.5f, 11f, 13.5f);
+                    if (name == "display") g.DrawLine(pen, 8f, 2.5f, 8f, 11.25f);
+                    break;
+                case "window":
+                    using (GraphicsPath frame = RoundRect(2f, 2.75f, 12f, 10.5f, 1.5f)) g.DrawPath(pen, frame);
+                    g.DrawLine(pen, 2f, 6.25f, 14f, 6.25f);
+                    break;
+                case "delay":
+                    g.DrawEllipse(pen, 2f, 2f, 12f, 12f);
+                    g.DrawLines(pen, new PointF[] { new PointF(8f, 4.75f), new PointF(8f, 8f), new PointF(10.25f, 9.5f) });
+                    break;
+                case "settings":
+                    PointF[] gear = new PointF[32];
+                    for (int i = 0; i < 8; i++)
+                    {
+                        double centre = i * Math.PI / 4.0;
+                        double[] offset = { -0.30, -0.17, 0.17, 0.30 };
+                        float[] radius = { 5.0f, 7.0f, 7.0f, 5.0f };
+                        for (int k = 0; k < 4; k++)
+                            gear[i * 4 + k] = new PointF(
+                                8f + radius[k] * (float)Math.Cos(centre + offset[k]),
+                                8f + radius[k] * (float)Math.Sin(centre + offset[k]));
+                    }
+                    g.DrawPolygon(pen, gear);
+                    g.DrawEllipse(pen, 6.25f, 6.25f, 3.5f, 3.5f);
+                    break;
+                case "widget":
+                    using (GraphicsPath bar = RoundRect(2f, 2.5f, 12f, 4.5f, 1.25f)) g.DrawPath(pen, bar);
+                    g.DrawLines(pen, new PointF[] { new PointF(5.5f, 10f), new PointF(8f, 12.5f), new PointF(10.5f, 10f) });
+                    break;
+                case "folder":
+                    g.DrawPolygon(pen, new PointF[] {
+                        new PointF(2f, 3.5f), new PointF(6f, 3.5f), new PointF(7.5f, 5.25f),
+                        new PointF(14f, 5.25f), new PointF(14f, 12.5f), new PointF(2f, 12.5f) });
+                    break;
+                case "about":
+                    g.DrawEllipse(pen, 2f, 2f, 12f, 12f);
+                    g.DrawLine(pen, 8f, 7.25f, 8f, 11f);
+                    g.FillEllipse(dot, 7.1f, 4.4f, 1.8f, 1.8f);
+                    break;
+                case "uninstall":
+                    g.DrawLine(pen, 2.5f, 4.5f, 13.5f, 4.5f);
+                    g.DrawLines(pen, new PointF[] { new PointF(6f, 4.5f), new PointF(6f, 2.5f), new PointF(10f, 2.5f), new PointF(10f, 4.5f) });
+                    g.DrawLines(pen, new PointF[] { new PointF(4f, 6.5f), new PointF(4.6f, 13.5f), new PointF(11.4f, 13.5f), new PointF(12f, 6.5f) });
+                    break;
+                case "exit":
+                    g.DrawLine(pen, 4f, 4f, 12f, 12f);
+                    g.DrawLine(pen, 12f, 4f, 4f, 12f);
+                    break;
+                default:
+                    bitmap.Dispose();
+                    return null;
+            }
+        }
+        return bitmap;
+    }
+}
+'@
+
+$script:SnipHotkeyWindowSource = @'
+using System;
+using System.Windows.Forms;
+public class HotkeyWindow : NativeWindow {
+    public Action<int> Callback;
+    private Control sync;
+    public HotkeyWindow(Form host) {
+        sync = host;
+        AssignHandle(host.Handle);
+    }
+    protected override void WndProc(ref Message m) {
+        if (m.Msg == 0x0312 && Callback != null && sync != null && sync.IsHandleCreated) {
+            int id = (int)m.WParam;
+            Action<int> cb = Callback;
+            sync.BeginInvoke(new Action(delegate { cb(id); }));
+        }
+        base.WndProc(ref m);
+    }
+}
+'@
+
+# Monitor enumeration for the display-topology cache, the DWM wait the capture
+# path uses, and a display-change counter the widget polls.
+$script:SnipCaptureNativeSource = @'
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using Microsoft.Win32;
+
+public static class SnipCaptureNative {
+    public sealed class Monitor {
+        public string DeviceName;
+        public int X, Y, Width, Height, WorkX, WorkY, WorkWidth, WorkHeight;
+        public uint DpiX, DpiY;
+        public bool IsPrimary;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct RECT { public int Left, Top, Right, Bottom; }
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct MONITORINFOEX {
+        public int cbSize; public RECT rcMonitor; public RECT rcWork; public uint dwFlags;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string szDevice;
+    }
+    delegate bool MonitorEnumProc(IntPtr monitor, IntPtr hdc, IntPtr clip, IntPtr data);
+    [DllImport("user32.dll")]
+    static extern bool EnumDisplayMonitors(IntPtr hdc, IntPtr clip, MonitorEnumProc proc, IntPtr data);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern bool GetMonitorInfo(IntPtr monitor, ref MONITORINFOEX info);
+    [DllImport("shcore.dll")]
+    static extern int GetDpiForMonitor(IntPtr monitor, int dpiType, out uint dpiX, out uint dpiY);
+
+    // What Screen.AllScreens reports (same calls), without its cache, which is
+    // only invalidated when this thread pumps a WM_DISPLAYCHANGE. DPI is the
+    // effective DPI, 96 when the call fails.
+    public static Monitor[] GetMonitors() {
+        var list = new List<Monitor>(4);
+        MonitorEnumProc proc = (handle, hdc, clip, data) => {
+            var info = new MONITORINFOEX();
+            info.cbSize = Marshal.SizeOf(typeof(MONITORINFOEX));
+            if (!GetMonitorInfo(handle, ref info)) { return true; }
+            uint dpiX, dpiY;
+            try {
+                if (GetDpiForMonitor(handle, 0, out dpiX, out dpiY) != 0) { dpiX = 96; dpiY = 96; }
+            } catch (Exception) { dpiX = 96; dpiY = 96; }
+            list.Add(new Monitor {
+                DeviceName = info.szDevice,
+                X = info.rcMonitor.Left, Y = info.rcMonitor.Top,
+                Width = info.rcMonitor.Right - info.rcMonitor.Left,
+                Height = info.rcMonitor.Bottom - info.rcMonitor.Top,
+                WorkX = info.rcWork.Left, WorkY = info.rcWork.Top,
+                WorkWidth = info.rcWork.Right - info.rcWork.Left,
+                WorkHeight = info.rcWork.Bottom - info.rcWork.Top,
+                DpiX = dpiX, DpiY = dpiY,
+                IsPrimary = (info.dwFlags & 1) != 0
+            });
+            return true;
+        };
+        EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, proc, IntPtr.Zero);
+        GC.KeepAlive(proc);
+        return list.ToArray();
+    }
+
+    // Everything a topology is built from, as one comparable string.
+    public static string GetLayoutKey(Monitor[] monitors) {
+        var key = new StringBuilder(96 * monitors.Length);
+        foreach (var m in monitors) {
+            key.Append(m.DeviceName).Append('|').Append(m.X).Append(',').Append(m.Y).Append(',')
+               .Append(m.Width).Append(',').Append(m.Height).Append('|').Append(m.WorkX).Append(',')
+               .Append(m.WorkY).Append(',').Append(m.WorkWidth).Append(',').Append(m.WorkHeight)
+               .Append('|').Append(m.DpiX).Append(',').Append(m.DpiY).Append('|')
+               .Append(m.IsPrimary ? '1' : '0').Append(';');
+        }
+        return key.ToString();
+    }
+
+    // Blocks until DWM presents its next frame: after own windows are hidden,
+    // the composed desktop the grab reads no longer contains them.
+    [DllImport("dwmapi.dll")]
+    public static extern int DwmFlush();
+
+    // Bumped on every display or work-area change, so a poller (the widget)
+    // can tell "nothing changed" from one integer read. Handlers are compiled:
+    // SystemEvents may raise them where no PowerShell runspace exists.
+    static long displayGeneration;
+    static int watching;
+    public static long DisplayGeneration { get { return Interlocked.Read(ref displayGeneration); } }
+    public static void WatchDisplayChanges() {
+        if (Interlocked.Exchange(ref watching, 1) == 1) { return; }
+        SystemEvents.DisplaySettingsChanged += (sender, e) => Interlocked.Increment(ref displayGeneration);
+        SystemEvents.UserPreferenceChanged += (sender, e) => Interlocked.Increment(ref displayGeneration);
+    }
+}
+'@
+
+# The Smart capture overlay's native half: window, input coalescing, hover,
+# dirty-region painting. Compiled with the rest of this region.
+$script:SnipOverlayNativeSource = @'
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
+using System.Drawing.Text;
+using System.Runtime.InteropServices;
+using System.Threading.Tasks;
+
+// The Smart capture overlay, drawn with GDI. One opaque, borderless, topmost
+// window per monitor paints from two copies of the frozen snapshot -- one
+// darkened once per capture, one bright -- and repaints only what a move
+// changed. Everything here works in physical pixels.
+
+// Pure geometry: no window, no GDI. The suite drives these directly.
+public static class SnipOverlayGeometry
+{
+    // The loupe magnifies an odd-sized patch so one pixel sits dead centre,
+    // at a whole-number zoom so every magnified pixel is the same size.
+    public const int LoupeSource = 15;
+    public const int LoupeZoomDip = 8;
+    public const int LoupeBorderDip = 1;
+    public const int LoupeStripDip = 22;
+    public const int LoupeOffset = 24;
+    public const int LoupeFlipX = 14;
+    public const int LoupeFlipY = 10;
+    public const int ChipGapDip = 8;
+
+    // DIPs to whole physical pixels; anything visible keeps at least one pixel.
+    public static int Px(double dip, double scale)
+    {
+        int value = (int)Math.Round(dip * scale, MidpointRounding.AwayFromZero);
+        return (value < 1 && dip > 0) ? 1 : value;
+    }
+
+    public static Rectangle DragRectangle(Point anchor, Point current)
+    {
+        return Rectangle.FromLTRB(Math.Min(anchor.X, current.X), Math.Min(anchor.Y, current.Y),
+            Math.Max(anchor.X, current.X), Math.Max(anchor.Y, current.Y));
+    }
+
+    // Top-left of the magnified patch in snapshot pixels: centred on the
+    // pointer, clamped inside the snapshot.
+    public static Point LoupeSourceOrigin(Point pointer, Rectangle snapshot, int size)
+    {
+        int half = size / 2;
+        int x = Math.Max(0, Math.Min(snapshot.Width - size, pointer.X - snapshot.X - half));
+        int y = Math.Max(0, Math.Min(snapshot.Height - size, pointer.Y - snapshot.Y - half));
+        return new Point(x, y);
+    }
+
+    // The loupe's first choice, monitor-local: below right of the pointer,
+    // flipped to the other side of it on whichever axis would spill.
+    public static Point LoupeDefault(Point local, Size monitor, Size loupe)
+    {
+        int x = local.X + LoupeOffset;
+        int y = local.Y + LoupeOffset;
+        if (x + loupe.Width > monitor.Width) x = local.X - loupe.Width - LoupeFlipX;
+        if (y + loupe.Height > monitor.Height) y = local.Y - loupe.Height - LoupeFlipY;
+        return new Point(x, y);
+    }
+
+    // Places the loupe on its monitor (monitor-local pixels): the first of five
+    // spots around the pointer that overlaps nothing in -avoid, else the one
+    // that overlaps least, always clamped fully on the monitor.
+    public static Rectangle PlaceLoupe(Point local, Size monitor, Size loupe, Rectangle[] avoid, int avoidCount)
+    {
+        Point first = LoupeDefault(local, monitor, loupe);
+        Rectangle best = Rectangle.Empty;
+        long bestOverlap = long.MaxValue;
+        for (int i = 0; i < 5; i++)
+        {
+            int x, y;
+            switch (i)
+            {
+                case 0: x = first.X; y = first.Y; break;
+                case 1: x = local.X - loupe.Width - LoupeFlipX; y = local.Y - loupe.Height - LoupeFlipY; break;
+                case 2: x = local.X + LoupeOffset; y = local.Y - loupe.Height - LoupeFlipY; break;
+                case 3: x = local.X - loupe.Width - LoupeFlipX; y = local.Y + LoupeOffset; break;
+                default: x = local.X + LoupeOffset; y = local.Y + LoupeOffset; break;
+            }
+            x = Math.Max(0, Math.Min(monitor.Width - loupe.Width, x));
+            y = Math.Max(0, Math.Min(monitor.Height - loupe.Height, y));
+            var candidate = new Rectangle(x, y, loupe.Width, loupe.Height);
+            long overlap = 0;
+            for (int j = 0; j < avoidCount; j++)
+            {
+                Rectangle hit = Rectangle.Intersect(candidate, avoid[j]);
+                if (hit.Width > 0 && hit.Height > 0) overlap += (long)hit.Width * hit.Height;
+            }
+            if (overlap < bestOverlap)
+            {
+                bestOverlap = overlap;
+                best = candidate;
+                if (overlap == 0) break;
+            }
+        }
+        return best;
+    }
+
+    // The live size chip against the bottom-right corner of the selection on
+    // its monitor: below it, else above it, else tucked inside its bottom
+    // edge, right-aligned and always fully on the monitor. Edge: 0 below,
+    // 1 above, 2 inside.
+    public static Rectangle PlaceChip(Rectangle part, Size chip, Size monitor, int gap, out int edge)
+    {
+        int bottom = part.Bottom;
+        int below = bottom + gap;
+        int above = part.Y - chip.Height - gap;
+        int y = below;
+        edge = 0;
+        if (below + chip.Height > monitor.Height)
+        {
+            if (above >= 0) { y = above; edge = 1; }
+            else { y = bottom - chip.Height - gap; edge = 2; }
+        }
+        int x = part.Right - chip.Width;
+        int maxX = Math.Max(0, monitor.Width - chip.Width);
+        int maxY = Math.Max(0, monitor.Height - chip.Height);
+        return new Rectangle(Math.Max(0, Math.Min(maxX, x)), Math.Max(0, Math.Min(maxY, y)), chip.Width, chip.Height);
+    }
+
+    public static string ChipText(int width, int height)
+    {
+        return width.ToString(System.Globalization.CultureInfo.InvariantCulture) + " \u00D7 " +
+            height.ToString(System.Globalization.CultureInfo.InvariantCulture);
+    }
+
+    public static string Hex(int r, int g, int b)
+    {
+        return "#" + (r & 0xFF).ToString("X2") + (g & 0xFF).ToString("X2") + (b & 0xFF).ToString("X2");
+    }
+
+    // Appends the parts of a not covered by b (at most four) to buffer.
+    public static int Subtract(Rectangle a, Rectangle b, Rectangle[] buffer, int count)
+    {
+        if (a.Width <= 0 || a.Height <= 0) return count;
+        Rectangle hit = Rectangle.Intersect(a, b);
+        if (hit.Width <= 0 || hit.Height <= 0) { buffer[count++] = a; return count; }
+        if (hit.Top > a.Top) buffer[count++] = Rectangle.FromLTRB(a.Left, a.Top, a.Right, hit.Top);
+        if (hit.Bottom < a.Bottom) buffer[count++] = Rectangle.FromLTRB(a.Left, hit.Bottom, a.Right, a.Bottom);
+        if (hit.Left > a.Left) buffer[count++] = Rectangle.FromLTRB(a.Left, hit.Top, hit.Left, hit.Bottom);
+        if (hit.Right < a.Right) buffer[count++] = Rectangle.FromLTRB(hit.Right, hit.Top, a.Right, hit.Bottom);
+        return count;
+    }
+
+    // Appends the four strips of the band from -outside pixels outside r to
+    // -inside pixels inside it: what a marquee on r paints.
+    public static int Ring(Rectangle r, int outside, int inside, Rectangle[] buffer, int count)
+    {
+        if (r.Width <= 0 || r.Height <= 0) return count;
+        Rectangle o = Rectangle.Inflate(r, outside, outside);
+        int top = Math.Min(o.Bottom, r.Top + inside);
+        int bottom = Math.Max(top, r.Bottom - inside);
+        buffer[count++] = Rectangle.FromLTRB(o.Left, o.Top, o.Right, top);
+        if (bottom < o.Bottom) buffer[count++] = Rectangle.FromLTRB(o.Left, bottom, o.Right, o.Bottom);
+        if (bottom > top)
+        {
+            int left = Math.Min(o.Right, r.Left + inside);
+            int right = Math.Max(left, r.Right - inside);
+            buffer[count++] = Rectangle.FromLTRB(o.Left, top, left, bottom);
+            if (right < o.Right) buffer[count++] = Rectangle.FromLTRB(right, top, o.Right, bottom);
+        }
+        return count;
+    }
+
+    // What one move invalidates on one monitor, monitor-local pixels: the old
+    // and new marquee bands, the cut-out that appeared or vanished, the old
+    // and new guides, chip, loupe and hint wherever each changed.
+    public static int Dirty(SnipOverlayVisual old, SnipOverlayVisual now, int outside, int inside, Rectangle[] buffer)
+    {
+        int count = 0;
+        if (old.Marquee != now.Marquee)
+        {
+            count = Ring(old.Marquee, outside, inside, buffer, count);
+            count = Ring(now.Marquee, outside, inside, buffer, count);
+        }
+        if (old.Cutout != now.Cutout || old.Fill != now.Fill)
+        {
+            count = Subtract(old.Cutout, now.Cutout, buffer, count);
+            count = Subtract(now.Cutout, old.Cutout, buffer, count);
+            if (old.Fill != now.Fill) { if (!old.Marquee.IsEmpty) buffer[count++] = old.Marquee; if (!now.Marquee.IsEmpty) buffer[count++] = now.Marquee; }
+        }
+        if (old.GuideH != now.GuideH) { count = Add(old.GuideH, buffer, count); count = Add(now.GuideH, buffer, count); }
+        if (old.GuideV != now.GuideV) { count = Add(old.GuideV, buffer, count); count = Add(now.GuideV, buffer, count); }
+        if (old.Chip != now.Chip || old.ChipVersion != now.ChipVersion) { count = Add(old.Chip, buffer, count); count = Add(now.Chip, buffer, count); }
+        if (old.Loupe != now.Loupe || old.LoupeVersion != now.LoupeVersion) { count = Add(old.Loupe, buffer, count); count = Add(now.Loupe, buffer, count); }
+        if (old.Hint != now.Hint) { count = Add(old.Hint, buffer, count); count = Add(now.Hint, buffer, count); }
+        return count;
+    }
+
+    static int Add(Rectangle r, Rectangle[] buffer, int count)
+    {
+        if (r.Width > 0 && r.Height > 0) buffer[count++] = r;
+        return count;
+    }
+}
+
+// What one monitor shows, monitor-local pixels. Empty means not shown.
+public struct SnipOverlayVisual
+{
+    public bool Focused;
+    public bool Fill;          // High Contrast: the selection is a solid highlight
+    public Rectangle Marquee;  // the outlined region (hovered window or selection)
+    public Rectangle Cutout;   // undimmed region
+    public Rectangle GuideH, GuideV;
+    public Rectangle Chip, Loupe, Hint;
+    public int ChipVersion, LoupeVersion;
+}
+
+// Coalesces pointer input onto a fixed 30 Hz grid. A frame is due once the
+// next slot has come; each frame moves the slot one interval on, so steady
+// input renders exactly every interval rather than interval-plus-latency, and
+// a pause restarts the grid at the next input.
+public sealed class SnipFrameGate
+{
+    public double IntervalMs = 1000.0 / 30.0;
+    public bool Pending;
+    double nextSlot = double.NegativeInfinity;
+
+    // Milliseconds until the pending frame is due: 0 now, -1 nothing pending.
+    public double Due(double nowMs)
+    {
+        if (!Pending) return -1;
+        return nowMs >= nextSlot ? 0 : nextSlot - nowMs;
+    }
+
+    public double Input(double nowMs)
+    {
+        Pending = true;
+        return Due(nowMs);
+    }
+
+    public void Rendered(double nowMs)
+    {
+        Pending = false;
+        nextSlot = (double.IsNegativeInfinity(nextSlot) || nowMs - nextSlot >= IntervalMs)
+            ? nowMs + IntervalMs : nextSlot + IntervalMs;
+    }
+}
+
+public sealed class SnipOverlayWindowEntry
+{
+    public IntPtr Hwnd;
+    public Rectangle Bounds;
+}
+
+// One 32 bpp top-down DIB section with a memory DC and a GDI+ view of the
+// same memory, so GDI blits and GDI+ text share one buffer with no copy.
+sealed class SnipDib : IDisposable
+{
+    public int Width, Height;
+    public IntPtr Bits, Hbitmap, Dc, Old;
+    public Bitmap View;
+    public Graphics Graphics;
+
+    public SnipDib(int width, int height, bool premultiplied)
+    {
+        Width = Math.Max(1, width);
+        Height = Math.Max(1, height);
+        var info = new SnipOverlayNative.BITMAPINFOHEADER();
+        info.biSize = Marshal.SizeOf(typeof(SnipOverlayNative.BITMAPINFOHEADER));
+        info.biWidth = Width;
+        info.biHeight = -Height;
+        info.biPlanes = 1;
+        info.biBitCount = 32;
+        Hbitmap = SnipOverlayNative.CreateDIBSection(IntPtr.Zero, ref info, 0, out Bits, IntPtr.Zero, 0);
+        if (Hbitmap == IntPtr.Zero) throw SnipOverlayNative.Failure(Marshal.GetLastWin32Error(), "CreateDIBSection failed");
+        Dc = SnipOverlayNative.CreateCompatibleDC(IntPtr.Zero);
+        Old = SnipOverlayNative.SelectObject(Dc, Hbitmap);
+        View = new Bitmap(Width, Height, Width * 4,
+            premultiplied ? PixelFormat.Format32bppPArgb : PixelFormat.Format32bppRgb, Bits);
+    }
+
+    public Graphics Draw()
+    {
+        if (Graphics == null) Graphics = Graphics.FromImage(View);
+        return Graphics;
+    }
+
+    public void Dispose()
+    {
+        if (Graphics != null) { Graphics.Dispose(); Graphics = null; }
+        if (View != null) { View.Dispose(); View = null; }
+        if (Dc != IntPtr.Zero) { SnipOverlayNative.SelectObject(Dc, Old); SnipOverlayNative.DeleteDC(Dc); Dc = IntPtr.Zero; }
+        if (Hbitmap != IntPtr.Zero) { SnipOverlayNative.DeleteObject(Hbitmap); Hbitmap = IntPtr.Zero; }
+    }
+}
+
+// One monitor's overlay window and what it currently shows.
+public sealed class SnipOverlayWindow
+{
+    public int Index;
+    public string Id;
+    public Rectangle Bounds;   // global physical pixels
+    public double Scale;
+    public IntPtr Hwnd;
+    public bool Created, Closed;
+    public SnipOverlayVisual Visual;
+    public Rectangle SelectionPart, HoverPart;  // monitor-local
+    public string ChipText = "";
+    public int ChipEdge = -1;
+    internal SnipDib HintDib;
+    internal int Keyline, Stroke, Guide;
+}
+
+public sealed class SnipOverlaySession : IDisposable
+{
+    public const int FocusedLevel = 154;    // x 0.6: the #66000000 scrim
+    public const int UnfocusedLevel = 128;  // x 0.5: the #80000000 scrim
+    const int GuideAlpha = 140;             // 0.55
+    const int KeylineAlpha = 204;           // #CC000000
+    const int GridAlpha = 56;               // 0.22
+    public const int FrameTimer = 1, LoupeTimer = 2;  // WM_TIMER ids on the first window
+    public const string HintMessage = "Drag a region or click a window", HintKey = "Esc", HintAction = "cancel";
+
+    public readonly Rectangle Virtual;
+    public readonly bool Remote, HighContrast, HasPixels;
+    public readonly SnipOverlayWindow[] Windows;
+    public int LoupePauseMs = 150;
+
+    // Darkroom colours as ARGB: Accent, OnAccent, Chrome, Line, Ink, Ink2,
+    // Ink3, Raised, Mat; High Contrast window and highlight fills.
+    readonly Color accent, onAccent, chrome, line, ink, ink2, ink3, raised, mat, hcWindow, hcHighlight;
+
+    SnipDib bright, dark, chipDib, loupeDib, black1, accent1;
+    IntPtr accentBrush, windowBrush, highlightBrush;
+    IntPtr[] hitHandles = new IntPtr[0];
+    Rectangle[] hitRects = new Rectangle[0];
+    readonly Stopwatch clock = Stopwatch.StartNew();
+    readonly Rectangle[] dirty = new Rectangle[64];
+    readonly Rectangle[] avoid = new Rectangle[4];
+    byte[] regionBuffer = new byte[4096];
+    double loupeScale, chipScale;
+    int chipVersion, loupeVersion;
+    bool loupeHeld, frameTimerArmed;
+    IntPtr timerHwnd;
+    Point lastFramePointer = new Point(int.MinValue, int.MinValue);
+    bool lastFrameDragging;
+    bool darkened;
+
+    // Pointer and selection state, global physical pixels.
+    public Point Pointer;
+    public bool Dragging;
+    public Point Anchor;
+    public Rectangle Selection;
+    public IntPtr HoverHwnd;
+    public Rectangle Hover;
+    public int FocusIndex = -1;
+    public int ChipIndex = -1;
+    public string LoupeCoordinates = "";
+    public string LoupeHex = "";
+    public Color LoupePixel = Color.Empty;
+    public bool Closing;
+    public DateTime LastInputUtc = DateTime.UtcNow;
+    public readonly SnipFrameGate Gate = new SnipFrameGate();
+
+    // Frames rendered, for the suite.
+    public int FrameCount;
+
+    // Seams. PointerSource replaces GetCursorPos; the actions run the
+    // PowerShell side of a click, a cancel and a window close.
+    public Func<Point> PointerSource;
+    public Action<int> MouseDown;
+    public Action MouseUp;
+    public Action Cancel;
+    public Action CloseRequested;
+    public Action<Exception> Faulted;
+    public Exception Fault;
+
+    public SnipOverlaySession(Bitmap snapshot, Rectangle virtualBounds, string[] ids, Rectangle[] bounds,
+        double[] scales, bool remote, bool highContrast, int[] palette)
+    {
+        Virtual = virtualBounds;
+        Remote = remote;
+        HighContrast = highContrast;
+        accent = Color.FromArgb(palette[0]); onAccent = Color.FromArgb(palette[1]);
+        chrome = Color.FromArgb(palette[2]); line = Color.FromArgb(palette[3]);
+        ink = Color.FromArgb(palette[4]); ink2 = Color.FromArgb(palette[5]);
+        ink3 = Color.FromArgb(palette[6]); raised = Color.FromArgb(palette[7]);
+        mat = Color.FromArgb(palette[8]); hcWindow = Color.FromArgb(palette[9]);
+        hcHighlight = Color.FromArgb(palette[10]);
+        Windows = new SnipOverlayWindow[bounds.Length];
+        for (int i = 0; i < bounds.Length; i++)
+        {
+            double scale = scales[i] > 0 ? scales[i] : 1.0;
+            Windows[i] = new SnipOverlayWindow
+            {
+                Index = i, Id = ids[i], Bounds = bounds[i], Scale = scale,
+                Keyline = SnipOverlayGeometry.Px(1, scale),
+                Stroke = SnipOverlayGeometry.Px(2, scale),
+                Guide = SnipOverlayGeometry.Px(1, scale)
+            };
+        }
+        try
+        {
+            bright = new SnipDib(virtualBounds.Width, virtualBounds.Height, false);
+            dark = new SnipDib(virtualBounds.Width, virtualBounds.Height, false);
+            if (snapshot != null) { CopySnapshot(snapshot); HasPixels = true; }
+            black1 = Solid(Color.Black);
+            accent1 = Solid(accent);
+            accentBrush = SnipOverlayNative.CreateSolidBrush(ColorRef(accent));
+            windowBrush = SnipOverlayNative.CreateSolidBrush(ColorRef(hcWindow));
+            highlightBrush = SnipOverlayNative.CreateSolidBrush(ColorRef(hcHighlight));
+        }
+        catch { Dispose(); throw; }
+    }
+
+    static int ColorRef(Color c) { return c.R | (c.G << 8) | (c.B << 16); }
+
+    static SnipDib Solid(Color c)
+    {
+        var dib = new SnipDib(1, 1, false);
+        Marshal.WriteInt32(dib.Bits, c.ToArgb());
+        return dib;
+    }
+
+    public double NowMs { get { return clock.Elapsed.TotalMilliseconds; } }
+
+    // ---- snapshot -----------------------------------------------------------
+
+    unsafe void CopySnapshot(Bitmap snapshot)
+    {
+        int width = Math.Min(snapshot.Width, Virtual.Width);
+        int height = Math.Min(snapshot.Height, Virtual.Height);
+        BitmapData data = snapshot.LockBits(new Rectangle(0, 0, width, height),
+            ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+        try
+        {
+            byte* source = (byte*)data.Scan0;
+            int sourceStride = data.Stride;
+            uint* target = (uint*)bright.Bits;
+            int stride = Virtual.Width;
+            Parallel.For(0, height, y =>
+            {
+                uint* from = (uint*)(source + (long)y * sourceStride);
+                uint* to = target + (long)y * stride;
+                for (int x = 0; x < width; x++) to[x] = from[x] | 0xFF000000u;
+            });
+        }
+        finally { snapshot.UnlockBits(data); }
+    }
+
+    // Writes the dimmed copy of one monitor's part of the snapshot.
+    unsafe void Darken(SnipOverlayWindow window, int level)
+    {
+        if (!HasPixels || HighContrast) return;
+        Rectangle area = Rectangle.Intersect(new Rectangle(window.Bounds.X - Virtual.X,
+            window.Bounds.Y - Virtual.Y, window.Bounds.Width, window.Bounds.Height),
+            new Rectangle(0, 0, Virtual.Width, Virtual.Height));
+        if (area.Width <= 0 || area.Height <= 0) return;
+        uint* source = (uint*)bright.Bits;
+        uint* target = (uint*)dark.Bits;
+        int stride = Virtual.Width;
+        uint factor = (uint)level;
+        SnipOverlayNative.GdiFlush();
+        Parallel.For(area.Top, area.Bottom, y =>
+        {
+            uint* from = source + (long)y * stride;
+            uint* to = target + (long)y * stride;
+            for (int x = area.Left; x < area.Right; x++)
+            {
+                uint p = from[x];
+                to[x] = 0xFF000000u | ((((p & 0x00FF00FFu) * factor) >> 8) & 0x00FF00FFu) |
+                    ((((p & 0x0000FF00u) * factor) >> 8) & 0x0000FF00u);
+            }
+        });
+    }
+
+    public unsafe bool TryGetPixel(Point point, out Color color)
+    {
+        int x = point.X - Virtual.X, y = point.Y - Virtual.Y;
+        if (!HasPixels || x < 0 || y < 0 || x >= Virtual.Width || y >= Virtual.Height)
+        {
+            color = Color.Empty;
+            return false;
+        }
+        uint p = ((uint*)bright.Bits)[(long)y * Virtual.Width + x];
+        color = Color.FromArgb(255, (int)((p >> 16) & 0xFF), (int)((p >> 8) & 0xFF), (int)(p & 0xFF));
+        return true;
+    }
+
+    // A copy of one rectangle of the frozen snapshot (snapshot-local pixels).
+    public unsafe Bitmap Crop(Rectangle area)
+    {
+        area = Rectangle.Intersect(area, new Rectangle(0, 0, Virtual.Width, Virtual.Height));
+        if (area.Width <= 0 || area.Height <= 0) throw new ArgumentException("Crop is outside the snapshot.");
+        var crop = new Bitmap(area.Width, area.Height, PixelFormat.Format32bppArgb);
+        BitmapData data = crop.LockBits(new Rectangle(0, 0, area.Width, area.Height),
+            ImageLockMode.WriteOnly, PixelFormat.Format32bppArgb);
+        try
+        {
+            uint* source = (uint*)bright.Bits;
+            for (int y = 0; y < area.Height; y++)
+            {
+                Buffer.MemoryCopy(source + (long)(area.Y + y) * Virtual.Width + area.X,
+                    (byte*)data.Scan0 + (long)y * data.Stride, data.Stride, area.Width * 4L);
+            }
+        }
+        finally { crop.UnlockBits(data); }
+        return crop;
+    }
+
+    // ---- hit-testing ----------------------------------------------------------
+
+    // The top-level windows under the overlay, front to back, as they stood
+    // when the snapshot was taken: the hover highlight then matches the frozen
+    // picture, and each lookup is a scan of a short array.
+    public void SetWindowSnapshot(SnipOverlayWindowEntry[] entries)
+    {
+        int count = entries == null ? 0 : entries.Length;
+        hitHandles = new IntPtr[count];
+        hitRects = new Rectangle[count];
+        for (int i = 0; i < count; i++) { hitHandles[i] = entries[i].Hwnd; hitRects[i] = entries[i].Bounds; }
+    }
+
+    public int WindowSnapshotCount { get { return hitHandles.Length; } }
+
+    public int HitTest(Point point)
+    {
+        for (int i = 0; i < hitRects.Length; i++)
+            if (hitRects[i].Contains(point)) return i;
+        return -1;
+    }
+
+    // Top-level windows front to back, found the way the WPF overlay's hit
+    // test found them: WindowFromPoint, GetAncestor and a GetWindow walk.
+    public static SnipOverlayWindowEntry[] SnapshotWindows(IntPtr[] exclude)
+    {
+        var excluded = new HashSet<IntPtr>(exclude ?? new IntPtr[0]);
+        var list = new List<SnipOverlayWindowEntry>();
+        IntPtr hwnd = SnipOverlayNative.WindowFromPoint(new SnipOverlayNative.POINT());
+        if (hwnd != IntPtr.Zero) hwnd = SnipOverlayNative.GetAncestor(hwnd, 2);  // GA_ROOT
+        if (hwnd != IntPtr.Zero) hwnd = SnipOverlayNative.GetWindow(hwnd, 0);    // GW_HWNDFIRST
+        for (int guard = 0; hwnd != IntPtr.Zero && guard < 8192; guard++, hwnd = SnipOverlayNative.GetWindow(hwnd, 2))  // GW_HWNDNEXT
+        {
+            if (excluded.Contains(hwnd) || !SnipOverlayNative.IsWindowVisible(hwnd) || SnipOverlayNative.IsIconic(hwnd)) continue;
+            int cloaked = 0;
+            if (SnipOverlayNative.DwmGetWindowAttribute(hwnd, 14, out cloaked, 4) == 0 && cloaked != 0) continue;
+            SnipOverlayNative.RECT r;
+            if (SnipOverlayNative.DwmGetWindowAttribute(hwnd, 9, out r, 16) != 0 && !SnipOverlayNative.GetWindowRect(hwnd, out r)) continue;
+            if (r.Right <= r.Left || r.Bottom <= r.Top) continue;
+            list.Add(new SnipOverlayWindowEntry { Hwnd = hwnd, Bounds = Rectangle.FromLTRB(r.Left, r.Top, r.Right, r.Bottom) });
+        }
+        return list.ToArray();
+    }
+
+    // ---- windows --------------------------------------------------------------
+
+    public void CreateWindows()
+    {
+        SnipOverlayNative.EnsureClass();
+        foreach (var w in Windows)
+        {
+            if (w.Created) continue;
+            w.Hwnd = SnipOverlayNative.CreateWindowEx(0x00000008 | 0x00000080,  // TOPMOST | TOOLWINDOW
+                SnipOverlayNative.ClassName, "Smart capture overlay on " + w.Id,
+                unchecked((int)0x80000000),  // WS_POPUP
+                w.Bounds.X, w.Bounds.Y, w.Bounds.Width, w.Bounds.Height,
+                IntPtr.Zero, IntPtr.Zero, SnipOverlayNative.Instance, IntPtr.Zero);
+            if (w.Hwnd == IntPtr.Zero)
+                throw SnipOverlayNative.Failure(Marshal.GetLastWin32Error(), "CreateWindowEx failed for monitor '" + w.Id + "'.");
+            w.Created = true;
+            SnipOverlayNative.Register(w.Hwnd, this, w);
+            if (timerHwnd == IntPtr.Zero) timerHwnd = w.Hwnd;
+            if (w.HintDib == null) RenderHint(w);
+        }
+    }
+
+    // Shows every window without activating it, then activates one so Esc
+    // reaches the overlay, and paints each one synchronously.
+    public void Show(int activate)
+    {
+        foreach (var w in Windows)
+            if (w.Created && !w.Closed && w.Index != activate) SnipOverlayNative.ShowWindow(w.Hwnd, 8);  // SW_SHOWNA
+        if (activate >= 0 && activate < Windows.Length && Windows[activate].Created)
+        {
+            SnipOverlayNative.ShowWindow(Windows[activate].Hwnd, 5);  // SW_SHOW
+            SnipOverlayNative.SetForegroundWindow(Windows[activate].Hwnd);
+        }
+        foreach (var w in Windows)
+            if (w.Created && !w.Closed) SnipOverlayNative.UpdateWindow(w.Hwnd);
+    }
+
+    public void Close()
+    {
+        Closing = true;
+        if (timerHwnd != IntPtr.Zero)
+        {
+            SnipOverlayNative.KillTimer(timerHwnd, (IntPtr)FrameTimer);
+            SnipOverlayNative.KillTimer(timerHwnd, (IntPtr)LoupeTimer);
+        }
+        ReleasePointer();
+        foreach (var w in Windows)
+            if (w.Created && !w.Closed) SnipOverlayNative.DestroyWindow(w.Hwnd);
+    }
+
+    internal void Destroyed(SnipOverlayWindow w)
+    {
+        w.Closed = true;
+        SnipOverlayNative.Unregister(w.Hwnd);
+        // A window destroyed by anyone but Close still ends the whole set.
+        if (!Closing && CloseRequested != null) CloseRequested();
+    }
+
+    public void Dispose()
+    {
+        if (!Closing) Close();
+        foreach (var w in Windows) if (w.HintDib != null) { w.HintDib.Dispose(); w.HintDib = null; }
+        foreach (var d in new[] { bright, dark, chipDib, loupeDib, black1, accent1 }) if (d != null) d.Dispose();
+        bright = dark = chipDib = loupeDib = black1 = accent1 = null;
+        foreach (var b in new[] { accentBrush, windowBrush, highlightBrush }) if (b != IntPtr.Zero) SnipOverlayNative.DeleteObject(b);
+        accentBrush = windowBrush = highlightBrush = IntPtr.Zero;
+        foreach (var f in fonts.Values) f.Dispose();
+        fonts.Clear();
+        foreach (var b in brushes.Values) b.Dispose();
+        brushes.Clear();
+        if (measure != null) { measure.Dispose(); measureBitmap.Dispose(); measure = null; }
+        typographic.Dispose();
+    }
+
+    // ---- input ----------------------------------------------------------------
+
+    public Point ReadPointer()
+    {
+        if (PointerSource != null) return PointerSource();
+        SnipOverlayNative.POINT p;
+        if (!SnipOverlayNative.GetCursorPos(out p)) throw SnipOverlayNative.Failure(Marshal.GetLastWin32Error(), "GetCursorPos failed.");
+        return new Point(p.X, p.Y);
+    }
+
+    // Records pointer input. Nothing is drawn here: a frame is due at most
+    // once per gate interval, now or from a one-shot timer.
+    public void QueueInput()
+    {
+        LastInputUtc = DateTime.UtcNow;
+        Gate.Pending = true;
+    }
+
+    public void PointerMoved()
+    {
+        LastInputUtc = DateTime.UtcNow;
+        double due = Gate.Input(NowMs);
+        if (due == 0) Frame();
+        else if (due > 0) ArmFrameTimer(due);
+    }
+
+    void ArmFrameTimer(double due)
+    {
+        if (frameTimerArmed || timerHwnd == IntPtr.Zero) return;
+        frameTimerArmed = true;
+        SnipOverlayNative.SetTimer(timerHwnd, (IntPtr)FrameTimer, (uint)Math.Max(1, Math.Ceiling(due)), IntPtr.Zero);
+    }
+
+    internal void Timer(int id)
+    {
+        SnipOverlayNative.KillTimer(timerHwnd, (IntPtr)id);
+        if (Closing) return;
+        if (id == FrameTimer)
+        {
+            frameTimerArmed = false;
+            double due = Gate.Due(NowMs);
+            if (due == 0) Frame();
+            else if (due > 0) ArmFrameTimer(due);
+        }
+        else if (id == LoupeTimer && loupeHeld)
+        {
+            loupeHeld = false;
+            Apply(true);
+        }
+    }
+
+    // Renders a pending frame now, whatever the gate says (the suite's tick).
+    public bool Flush()
+    {
+        if (!Gate.Pending) return false;
+        Frame();
+        return true;
+    }
+
+    // One frame: read the pointer, work out what every monitor shows, and
+    // invalidate only what changed. A frame on the same pixel and in the same
+    // drag state changes nothing and is dropped.
+    public void Frame()
+    {
+        Gate.Rendered(NowMs);
+        if (Closing) return;
+        Point point = ReadPointer();
+        if (point == lastFramePointer && Dragging == lastFrameDragging) return;
+        bool moved = point != lastFramePointer;
+        lastFramePointer = point;
+        lastFrameDragging = Dragging;
+        Pointer = point;
+        if (Remote && moved)
+        {
+            // Remote sessions send every changed pixel: the loupe waits until
+            // the pointer rests instead of following it across the screen.
+            loupeHeld = true;
+            if (timerHwnd != IntPtr.Zero)
+                SnipOverlayNative.SetTimer(timerHwnd, (IntPtr)LoupeTimer, (uint)LoupePauseMs, IntPtr.Zero);
+        }
+        Apply(moved);
+        FrameCount++;
+    }
+
+    // Starts a drag at -point: settles the hover there first so a fast press
+    // commits the window actually under the pointer, and returns that window's
+    // bounds as the click candidate (empty when there is none).
+    public Rectangle BeginDrag(Point point)
+    {
+        LastInputUtc = DateTime.UtcNow;
+        Pointer = point;
+        int hit = HitTest(point);
+        Rectangle candidate = hit >= 0 ? hitRects[hit] : Rectangle.Empty;
+        Anchor = point;
+        Selection = new Rectangle(point, Size.Empty);
+        Dragging = true;
+        lastFramePointer = point;
+        lastFrameDragging = true;
+        Gate.Pending = false;
+        Apply(true);
+        FrameCount++;
+        return candidate;
+    }
+
+    public void EndDrag()
+    {
+        Dragging = false;
+        lastFrameDragging = false;
+        ReleasePointer();
+    }
+
+    // Gives up mouse capture only when one of this session's windows holds it.
+    void ReleasePointer()
+    {
+        IntPtr holder = SnipOverlayNative.GetCapture();
+        if (holder == IntPtr.Zero) return;
+        foreach (var w in Windows)
+            if (w.Created && w.Hwnd == holder) { SnipOverlayNative.ReleaseCapture(); return; }
+    }
+
+    // The first frame, before the windows are shown.
+    public void Start(Point point)
+    {
+        foreach (var w in Windows) if (w.HintDib == null) RenderHint(w);
+        Pointer = point;
+        lastFramePointer = point;
+        Apply(true);
+    }
+
+    int MonitorAt(Point point)
+    {
+        for (int i = 0; i < Windows.Length; i++) if (Windows[i].Bounds.Contains(point)) return i;
+        return -1;
+    }
+
+    // ---- state ------------------------------------------------------------------
+
+    void Apply(bool pointerChanged)
+    {
+        Point p = Pointer;
+        if (Dragging)
+        {
+            Selection = SnipOverlayGeometry.DragRectangle(Anchor, p);
+            HoverHwnd = IntPtr.Zero;
+            Hover = Rectangle.Empty;
+        }
+        else
+        {
+            int hit = HitTest(p);
+            HoverHwnd = hit >= 0 ? hitHandles[hit] : IntPtr.Zero;
+            Hover = hit >= 0 ? hitRects[hit] : Rectangle.Empty;
+        }
+
+        int focus = MonitorAt(p);
+        if (!darkened)
+        {
+            foreach (var w in Windows) Darken(w, w.Index == focus ? FocusedLevel : UnfocusedLevel);
+            darkened = true;
+            FocusIndex = focus;
+        }
+        else if (focus != FocusIndex)
+        {
+            if (FocusIndex >= 0) Darken(Windows[FocusIndex], UnfocusedLevel);
+            if (focus >= 0) Darken(Windows[focus], FocusedLevel);
+            FocusIndex = focus;
+        }
+
+        // The chip belongs to the monitor under the pointer while that monitor
+        // holds part of the selection, else to the one holding the most of it.
+        ChipIndex = -1;
+        if (Dragging && Selection.Width > 0 && Selection.Height > 0)
+        {
+            long largest = 0;
+            foreach (var w in Windows)
+            {
+                Rectangle part = Rectangle.Intersect(Selection, w.Bounds);
+                if (part.Width <= 0 || part.Height <= 0) continue;
+                if (w.Index == focus) { ChipIndex = w.Index; break; }
+                long area = (long)part.Width * part.Height;
+                if (area > largest) { largest = area; ChipIndex = w.Index; }
+            }
+        }
+
+        foreach (var w in Windows)
+        {
+            var now = new SnipOverlayVisual();
+            Point origin = w.Bounds.Location;
+            now.Focused = w.Index == focus;
+            Rectangle sel = Dragging ? Local(Rectangle.Intersect(Selection, w.Bounds), origin) : Rectangle.Empty;
+            Rectangle hov = !Dragging && !Hover.IsEmpty ? Local(Rectangle.Intersect(Hover, w.Bounds), origin) : Rectangle.Empty;
+            w.SelectionPart = sel;
+            w.HoverPart = hov;
+            now.Marquee = Dragging ? sel : hov;
+            now.Cutout = Dragging ? (Remote ? Rectangle.Empty : sel) : hov;
+            now.Fill = HighContrast && Dragging && !sel.IsEmpty;
+            if (!Remote)
+            {
+                if (p.Y >= w.Bounds.Top && p.Y < w.Bounds.Bottom)
+                    now.GuideH = new Rectangle(0, p.Y - origin.Y, w.Bounds.Width, w.Guide);
+                if (p.X >= w.Bounds.Left && p.X < w.Bounds.Right)
+                    now.GuideV = new Rectangle(p.X - origin.X, 0, w.Guide, w.Bounds.Height);
+            }
+            if (!Dragging && now.Focused && w.HintDib != null)
+                now.Hint = new Rectangle((w.Bounds.Width - w.HintDib.Width) / 2,
+                    w.Bounds.Height - SnipOverlayGeometry.Px(24, w.Scale) - w.HintDib.Height,
+                    w.HintDib.Width, w.HintDib.Height);
+
+            if (w.Index == ChipIndex)
+            {
+                string text = SnipOverlayGeometry.ChipText(Selection.Width, Selection.Height);
+                if (text != w.ChipText || chipScale != w.Scale || chipDib == null)
+                {
+                    RenderChip(w, text);
+                    w.ChipText = text;
+                    chipVersion++;
+                }
+                int edge;
+                now.Chip = SnipOverlayGeometry.PlaceChip(sel, chipSize, w.Bounds.Size,
+                    SnipOverlayGeometry.Px(SnipOverlayGeometry.ChipGapDip, w.Scale), out edge);
+                now.ChipVersion = chipVersion;
+                w.ChipEdge = edge;
+            }
+            else { w.ChipText = ""; w.ChipEdge = -1; }
+
+            if (now.Focused && !(Remote && loupeHeld))
+            {
+                int avoidCount = 0;
+                if (Dragging && Selection.Width > 0 && Selection.Height > 0) avoid[avoidCount++] = Local(Selection, origin);
+                if (!now.Chip.IsEmpty) avoid[avoidCount++] = now.Chip;
+                if (!now.Hint.IsEmpty) avoid[avoidCount++] = now.Hint;
+                Size size = LoupeSize(w.Scale);
+                now.Loupe = SnipOverlayGeometry.PlaceLoupe(new Point(p.X - origin.X, p.Y - origin.Y),
+                    w.Bounds.Size, size, avoid, avoidCount);
+                if (pointerChanged || loupeScale != w.Scale || w.Visual.Loupe.IsEmpty)
+                {
+                    RenderLoupe(w);
+                    loupeVersion++;
+                }
+                now.LoupeVersion = loupeVersion;
+            }
+
+            Invalidate(w, now);
+            w.Visual = now;
+        }
+    }
+
+    static Rectangle Local(Rectangle r, Point origin)
+    {
+        if (r.Width <= 0 || r.Height <= 0) return Rectangle.Empty;
+        r.Offset(-origin.X, -origin.Y);
+        return r;
+    }
+
+    void Invalidate(SnipOverlayWindow w, SnipOverlayVisual now)
+    {
+        if (!w.Created || w.Closed) return;
+        if (w.Visual.Focused != now.Focused && !HighContrast)
+        {
+            SnipOverlayNative.InvalidateRect(w.Hwnd, IntPtr.Zero, false);
+            return;
+        }
+        int count = SnipOverlayGeometry.Dirty(w.Visual, now, w.Keyline, w.Stroke, dirty);
+        for (int i = 0; i < count; i++)
+        {
+            var r = new SnipOverlayNative.RECT { Left = dirty[i].Left, Top = dirty[i].Top, Right = dirty[i].Right, Bottom = dirty[i].Bottom };
+            SnipOverlayNative.InvalidateRect(w.Hwnd, ref r, false);
+        }
+    }
+
+    // ---- painting ---------------------------------------------------------------
+
+    internal void Paint(SnipOverlayWindow w)
+    {
+        IntPtr region = SnipOverlayNative.CreateRectRgn(0, 0, 0, 0);
+        try
+        {
+            SnipOverlayNative.GetUpdateRgn(w.Hwnd, region, false);
+            SnipOverlayNative.PAINTSTRUCT ps;
+            IntPtr hdc = SnipOverlayNative.BeginPaint(w.Hwnd, out ps);
+            try
+            {
+                int size = SnipOverlayNative.GetRegionData(region, 0, null);
+                if (size > regionBuffer.Length) regionBuffer = new byte[size];
+                int count = 0;
+                if (size > 32 && SnipOverlayNative.GetRegionData(region, size, regionBuffer) != 0)
+                    count = BitConverter.ToInt32(regionBuffer, 8);
+                if (count == 0)
+                {
+                    PaintArea(w, hdc, Rectangle.FromLTRB(ps.rcPaint.Left, ps.rcPaint.Top, ps.rcPaint.Right, ps.rcPaint.Bottom));
+                }
+                for (int i = 0; i < count; i++)
+                {
+                    int at = 32 + i * 16;
+                    PaintArea(w, hdc, Rectangle.FromLTRB(BitConverter.ToInt32(regionBuffer, at),
+                        BitConverter.ToInt32(regionBuffer, at + 4), BitConverter.ToInt32(regionBuffer, at + 8),
+                        BitConverter.ToInt32(regionBuffer, at + 12)));
+                }
+            }
+            finally { SnipOverlayNative.EndPaint(w.Hwnd, ref ps); }
+        }
+        finally { SnipOverlayNative.DeleteObject(region); }
+    }
+
+    // Draws one monitor whole into a bitmap, exactly as its window paints.
+    public Bitmap Render(int index)
+    {
+        var w = Windows[index];
+        using (var target = new SnipDib(w.Bounds.Width, w.Bounds.Height, false))
+        {
+            PaintArea(w, target.Dc, new Rectangle(0, 0, w.Bounds.Width, w.Bounds.Height));
+            SnipOverlayNative.GdiFlush();
+            var copy = new Bitmap(w.Bounds.Width, w.Bounds.Height, PixelFormat.Format32bppArgb);
+            using (var g = Graphics.FromImage(copy))
+            {
+                g.CompositingMode = CompositingMode.SourceCopy;
+                g.DrawImageUnscaled(target.View, 0, 0);
+            }
+            return copy;
+        }
+    }
+
+    void PaintArea(SnipOverlayWindow w, IntPtr hdc, Rectangle r)
+    {
+        if (r.Width <= 0 || r.Height <= 0) return;
+        int ox = w.Bounds.X - Virtual.X, oy = w.Bounds.Y - Virtual.Y;
+        var v = w.Visual;
+        if (HighContrast) Fill(hdc, r, windowBrush);
+        else SnipOverlayNative.BitBlt(hdc, r.X, r.Y, r.Width, r.Height, dark.Dc, r.X + ox, r.Y + oy, 0x00CC0020);
+        Rectangle cut = Rectangle.Intersect(r, v.Cutout);
+        if (cut.Width > 0 && cut.Height > 0)
+            SnipOverlayNative.BitBlt(hdc, cut.X, cut.Y, cut.Width, cut.Height, bright.Dc, cut.X + ox, cut.Y + oy, 0x00CC0020);
+        if (v.Fill) Fill(hdc, Rectangle.Intersect(r, v.Marquee), highlightBrush);
+        Blend(hdc, r, v.GuideH, accent1, GuideAlpha);
+        Blend(hdc, r, v.GuideV, accent1, GuideAlpha);
+        if (!v.Marquee.IsEmpty)
+        {
+            int count = SnipOverlayGeometry.Ring(v.Marquee, w.Keyline, 0, dirty, 0);
+            for (int i = 0; i < count; i++) Blend(hdc, r, dirty[i], black1, KeylineAlpha);
+            count = SnipOverlayGeometry.Ring(v.Marquee, 0, w.Stroke, dirty, 0);
+            for (int i = 0; i < count; i++) Fill(hdc, Rectangle.Intersect(r, dirty[i]), accentBrush);
+        }
+        Overlay(hdc, r, v.Chip, chipDib);
+        Overlay(hdc, r, v.Loupe, loupeDib);
+        Overlay(hdc, r, v.Hint, w.HintDib);
+    }
+
+    static void Fill(IntPtr hdc, Rectangle r, IntPtr brush)
+    {
+        if (r.Width <= 0 || r.Height <= 0) return;
+        var rect = new SnipOverlayNative.RECT { Left = r.Left, Top = r.Top, Right = r.Right, Bottom = r.Bottom };
+        SnipOverlayNative.FillRect(hdc, ref rect, brush);
+    }
+
+    static void Blend(IntPtr hdc, Rectangle clip, Rectangle area, SnipDib colour, int alpha)
+    {
+        Rectangle r = Rectangle.Intersect(clip, area);
+        if (r.Width <= 0 || r.Height <= 0) return;
+        SnipOverlayNative.GdiAlphaBlend(hdc, r.X, r.Y, r.Width, r.Height, colour.Dc, 0, 0, 1, 1, alpha << 16);
+    }
+
+    static void Overlay(IntPtr hdc, Rectangle clip, Rectangle area, SnipDib image)
+    {
+        if (image == null) return;
+        Rectangle r = Rectangle.Intersect(clip, area);
+        if (r.Width <= 0 || r.Height <= 0) return;
+        SnipOverlayNative.GdiAlphaBlend(hdc, r.X, r.Y, r.Width, r.Height, image.Dc, r.X - area.X, r.Y - area.Y,
+            r.Width, r.Height, (255 << 16) | (1 << 24));
+    }
+
+    // ---- chrome: chip, loupe, hint ----------------------------------------------
+
+    Size chipSize;
+    readonly Dictionary<string, Font> fonts = new Dictionary<string, Font>();
+    readonly Dictionary<int, SolidBrush> brushes = new Dictionary<int, SolidBrush>();
+    readonly StringFormat typographic = MakeFormat();
+    Graphics measure;
+    Bitmap measureBitmap;
+
+    static StringFormat MakeFormat()
+    {
+        var format = (StringFormat)StringFormat.GenericTypographic.Clone();
+        format.FormatFlags |= StringFormatFlags.MeasureTrailingSpaces | StringFormatFlags.NoWrap;
+        return format;
+    }
+
+    Font FontFor(string family, double pixels, FontStyle style)
+    {
+        string key = family + "|" + pixels.ToString("0.###") + "|" + (int)style;
+        Font font;
+        if (!fonts.TryGetValue(key, out font))
+        {
+            font = new Font(family, (float)pixels, style, GraphicsUnit.Pixel);
+            fonts[key] = font;
+        }
+        return font;
+    }
+
+    SolidBrush BrushFor(Color c)
+    {
+        SolidBrush brush;
+        if (!brushes.TryGetValue(c.ToArgb(), out brush)) { brush = new SolidBrush(c); brushes[c.ToArgb()] = brush; }
+        return brush;
+    }
+
+    float TextWidth(string text, Font font)
+    {
+        if (measure == null) { measureBitmap = new Bitmap(1, 1); measure = Graphics.FromImage(measureBitmap); }
+        measure.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+        return measure.MeasureString(text, font, PointF.Empty, typographic).Width;
+    }
+
+    static GraphicsPath Rounded(float x, float y, float w, float h, float radius)
+    {
+        var path = new GraphicsPath();
+        float d = Math.Min(radius * 2, Math.Min(w, h));
+        if (d <= 0) { path.AddRectangle(new RectangleF(x, y, w, h)); return path; }
+        path.AddArc(x, y, d, d, 180, 90);
+        path.AddArc(x + w - d, y, d, d, 270, 90);
+        path.AddArc(x + w - d, y + h - d, d, d, 0, 90);
+        path.AddArc(x, y + h - d, d, d, 90, 90);
+        path.CloseFigure();
+        return path;
+    }
+
+    void FillRounded(Graphics g, Color c, float x, float y, float w, float h, float radius)
+    {
+        using (var path = Rounded(x, y, w, h, radius)) g.FillPath(BrushFor(c), path);
+    }
+
+    void Text(Graphics g, string text, Font font, Color c, float x, float top, float height)
+    {
+        float y = top + (height - font.GetHeight(g)) / 2f;
+        g.DrawString(text, font, BrushFor(c), x, y, typographic);
+    }
+
+    static SnipDib Ensure(SnipDib dib, int width, int height)
+    {
+        if (dib != null && dib.Width >= width && dib.Height >= height) return dib;
+        if (dib != null) dib.Dispose();
+        return new SnipDib(width, height, true);
+    }
+
+    static void Prepare(Graphics g, int width, int height)
+    {
+        g.ResetClip();
+        g.CompositingMode = CompositingMode.SourceCopy;
+        g.FillRectangle(Brushes.Transparent, 0, 0, width, height);
+        g.CompositingMode = CompositingMode.SourceOver;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+        g.PixelOffsetMode = PixelOffsetMode.Half;
+    }
+
+    // "572 x 224" in bold on a solid accent chip, 22 DIP tall, 7 DIP padding.
+    void RenderChip(SnipOverlayWindow w, string text)
+    {
+        double s = w.Scale;
+        Font font = FontFor("Segoe UI", 12 * s, FontStyle.Bold);
+        int height = SnipOverlayGeometry.Px(22, s);
+        int pad = SnipOverlayGeometry.Px(7, s);
+        int width = (int)Math.Ceiling(TextWidth(text, font)) + 2 * pad;
+        chipDib = Ensure(chipDib, Math.Max(width, SnipOverlayGeometry.Px(160, s)), height);
+        chipSize = new Size(width, height);
+        chipScale = s;
+        Graphics g = chipDib.Draw();
+        Prepare(g, chipDib.Width, chipDib.Height);
+        FillRounded(g, accent, 0, 0, width, height, (float)(4 * s));
+        Text(g, text, font, onAccent, pad, 0, height);
+        g.Flush(FlushIntention.Sync);
+    }
+
+    public Size LoupeSize(double s)
+    {
+        int border = SnipOverlayGeometry.Px(SnipOverlayGeometry.LoupeBorderDip, s);
+        int viewport = SnipOverlayGeometry.LoupeSource * SnipOverlayGeometry.Px(SnipOverlayGeometry.LoupeZoomDip, s);
+        return new Size(viewport + 2 * border, viewport + SnipOverlayGeometry.Px(SnipOverlayGeometry.LoupeStripDip, s) + 2 * border);
+    }
+
+    // The pixel loupe: 15 source pixels at 8x, nearest neighbour, a faint grid,
+    // the centre pixel ringed in accent over a dark keyline, and a readout
+    // strip with the coordinates, a swatch and the hex colour.
+    void RenderLoupe(SnipOverlayWindow w)
+    {
+        double s = w.Scale;
+        Size size = LoupeSize(s);
+        int border = SnipOverlayGeometry.Px(1, s);
+        int zoom = SnipOverlayGeometry.Px(SnipOverlayGeometry.LoupeZoomDip, s);
+        int viewport = SnipOverlayGeometry.LoupeSource * zoom;
+        int strip = SnipOverlayGeometry.Px(SnipOverlayGeometry.LoupeStripDip, s);
+        int t1 = SnipOverlayGeometry.Px(1, s), t2 = SnipOverlayGeometry.Px(2, s);
+        if (loupeScale != s && loupeDib != null) { loupeDib.Dispose(); loupeDib = null; }
+        loupeDib = Ensure(loupeDib, size.Width, size.Height);
+        loupeScale = s;
+        Graphics g = loupeDib.Draw();
+        Prepare(g, loupeDib.Width, loupeDib.Height);
+        FillRounded(g, line, 0, 0, size.Width, size.Height, (float)(6 * s));
+        FillRounded(g, chrome, border, border, size.Width - 2 * border, size.Height - 2 * border, (float)(5 * s));
+        using (var inner = Rounded(border, border, size.Width - 2 * border, size.Height - 2 * border, (float)(5 * s)))
+        {
+            g.SetClip(inner);
+            g.SmoothingMode = SmoothingMode.None;
+            Point source = SnipOverlayGeometry.LoupeSourceOrigin(Pointer,
+                new Rectangle(Virtual.X, Virtual.Y, Virtual.Width, Virtual.Height), SnipOverlayGeometry.LoupeSource);
+            g.InterpolationMode = InterpolationMode.NearestNeighbor;
+            g.CompositingMode = CompositingMode.SourceCopy;
+            g.DrawImage(bright.View, new Rectangle(border, border, viewport, viewport),
+                source.X, source.Y, SnipOverlayGeometry.LoupeSource, SnipOverlayGeometry.LoupeSource, GraphicsUnit.Pixel);
+            g.CompositingMode = CompositingMode.SourceOver;
+            g.PixelOffsetMode = PixelOffsetMode.None;
+            SolidBrush grid = BrushFor(Color.FromArgb(GridAlpha, mat));
+            for (int i = 1; i < SnipOverlayGeometry.LoupeSource; i++)
+            {
+                g.FillRectangle(grid, border + i * zoom, border, t1, viewport);
+                g.FillRectangle(grid, border, border + i * zoom, viewport, t1);
+            }
+            int centre = border + (SnipOverlayGeometry.LoupeSource / 2) * zoom;
+            var cell = new Rectangle(centre - t2, centre - t2, zoom + 2 * t2, zoom + 2 * t2);
+            FillRing(g, Rectangle.Inflate(cell, t1, t1), t1, Color.FromArgb(KeylineAlpha, 0, 0, 0));
+            FillRing(g, cell, t2, accent);
+
+            // Readout: coordinates left; swatch and hex right.
+            LoupeCoordinates = Pointer.X.ToString(System.Globalization.CultureInfo.InvariantCulture) + ", " +
+                Pointer.Y.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            Color pixel;
+            bool hasPixel = TryGetPixel(Pointer, out pixel);
+            LoupePixel = hasPixel ? pixel : Color.Empty;
+            LoupeHex = hasPixel ? SnipOverlayGeometry.Hex(pixel.R, pixel.G, pixel.B) : "";
+            Font font;
+            RectangleF[] layout = ReadoutLayout(LoupeCoordinates, LoupeHex, s, out font);
+            float top = border + viewport;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            Text(g, LoupeCoordinates, font, ink, layout[0].X, top, strip);
+            if (hasPixel)
+            {
+                RectangleF sw = layout[1];
+                float radius = (float)(2 * s * sw.Width / (10 * s));
+                FillRounded(g, ink3, sw.X, top + sw.Y, sw.Width, sw.Height, radius);
+                FillRounded(g, pixel, sw.X + t1, top + sw.Y + t1, sw.Width - 2 * t1, sw.Height - 2 * t1, Math.Max(0, radius - t1));
+                Text(g, LoupeHex, font, ink, layout[2].X, top, strip);
+            }
+            g.ResetClip();
+        }
+        g.Flush(FlushIntention.Sync);
+    }
+
+    // Where the readout strip puts its three parts, loupe-local X and
+    // strip-local Y: the coordinates 6 DIP in from the left, the hex 6 DIP in
+    // from the right, the 10 DIP swatch 6 DIP before the hex. A line too wide
+    // for the strip is scaled down whole, gaps included, as a Viewbox would.
+    // [0] coordinates, [1] swatch, [2] hex (the last two empty without -hex).
+    public RectangleF[] ReadoutLayout(string coordinates, string hex, double s, out Font font)
+    {
+        Size size = LoupeSize(s);
+        int border = SnipOverlayGeometry.Px(1, s);
+        float strip = SnipOverlayGeometry.Px(SnipOverlayGeometry.LoupeStripDip, s);
+        bool hasHex = !string.IsNullOrEmpty(hex);
+        double margin = 6 * s, gap = 6 * s, swatch = 10 * s;
+        double available = size.Width - 2 * border - 2 * margin;
+        double fontPx = 11 * s;
+        font = FontFor("Segoe UI Semibold", fontPx, FontStyle.Regular);
+        double coordsWidth = TextWidth(coordinates, font);
+        double hexWidth = hasHex ? TextWidth(hex, font) : 0;
+        double need = coordsWidth + (hasHex ? gap + swatch + gap + hexWidth : 0);
+        if (need > available)
+        {
+            double k = available / need;
+            font = FontFor("Segoe UI Semibold", fontPx * k, FontStyle.Regular);
+            coordsWidth = TextWidth(coordinates, font);
+            hexWidth = hasHex ? TextWidth(hex, font) : 0;
+            gap *= k; swatch *= k;
+        }
+        float textHeight = font.GetHeight();
+        var result = new RectangleF[3];
+        result[0] = new RectangleF((float)(border + margin), (strip - textHeight) / 2f, (float)coordsWidth, textHeight);
+        if (hasHex)
+        {
+            float right = (float)(size.Width - border - margin);
+            float hexX = right - (float)hexWidth;
+            float swatchX = hexX - (float)gap - (float)swatch;
+            result[1] = new RectangleF(swatchX, (strip - (float)swatch) / 2f, (float)swatch, (float)swatch);
+            result[2] = new RectangleF(hexX, (strip - textHeight) / 2f, (float)hexWidth, textHeight);
+        }
+        return result;
+    }
+
+    void FillRing(Graphics g, Rectangle r, int thickness, Color c)
+    {
+        SolidBrush brush = BrushFor(c);
+        g.FillRectangle(brush, r.X, r.Y, r.Width, thickness);
+        g.FillRectangle(brush, r.X, r.Bottom - thickness, r.Width, thickness);
+        g.FillRectangle(brush, r.X, r.Y + thickness, thickness, r.Height - 2 * thickness);
+        g.FillRectangle(brush, r.Right - thickness, r.Y + thickness, thickness, r.Height - 2 * thickness);
+    }
+
+    // The instruction pill: "Drag a region or click a window  [Esc] cancel",
+    // 32 DIP tall on the chrome with a line border, drawn once per window.
+    void RenderHint(SnipOverlayWindow w)
+    {
+        double s = w.Scale;
+        Font text = FontFor("Segoe UI", 12 * s, FontStyle.Regular);
+        Font key = FontFor("Segoe UI Semibold", 11 * s, FontStyle.Regular);
+        const string message = HintMessage, keyText = HintKey, cancel = HintAction;
+        int border = SnipOverlayGeometry.Px(1, s);
+        int height = SnipOverlayGeometry.Px(32, s);
+        double pad = 12 * s;
+        double messageWidth = TextWidth(message, text), keyWidth = TextWidth(keyText, key), cancelWidth = TextWidth(cancel, text);
+        double keyPadX = 5 * s;
+        double keyBoxWidth = keyWidth + 2 * keyPadX + 2 * border;
+        double keyBoxHeight = key.GetHeight() + 1 * s + 2 * border;
+        double width = 2 * border + pad + messageWidth + 12 * s + keyBoxWidth + 6 * s + cancelWidth + pad;
+        int pixelWidth = (int)Math.Ceiling(width);
+        var dib = new SnipDib(pixelWidth, height, true);
+        Graphics g = dib.Draw();
+        Prepare(g, dib.Width, dib.Height);
+        FillRounded(g, line, 0, 0, pixelWidth, height, (float)(6 * s));
+        FillRounded(g, chrome, border, border, pixelWidth - 2 * border, height - 2 * border, (float)(5 * s));
+        float x = (float)(border + pad);
+        Text(g, message, text, ink, x, 0, height);
+        x += (float)(messageWidth + 12 * s);
+        float keyTop = (float)((height - keyBoxHeight) / 2);
+        FillRounded(g, line, x, keyTop, (float)keyBoxWidth, (float)keyBoxHeight, (float)(3 * s));
+        FillRounded(g, raised, x + border, keyTop + border, (float)keyBoxWidth - 2 * border, (float)keyBoxHeight - 2 * border, (float)(2 * s));
+        Text(g, keyText, key, ink, x + border + (float)keyPadX, keyTop, (float)(keyBoxHeight - 1 * s));
+        x += (float)(keyBoxWidth + 6 * s);
+        Text(g, cancel, text, ink2, x, 0, height);
+        g.Flush(FlushIntention.Sync);
+        if (w.HintDib != null) w.HintDib.Dispose();
+        w.HintDib = dib;
+    }
+}
+
+public static class SnipOverlayNative
+{
+    public const string ClassName = "SnipIT.SmartOverlay";
+    public static readonly IntPtr Instance = GetModuleHandle(null);
+    static WndProcDelegate wndProc;
+    static bool registered;
+    static readonly Dictionary<IntPtr, KeyValuePair<SnipOverlaySession, SnipOverlayWindow>> map =
+        new Dictionary<IntPtr, KeyValuePair<SnipOverlaySession, SnipOverlayWindow>>();
+
+    internal static Exception Failure(int error, string message)
+    {
+        return new InvalidOperationException(message + " (Win32 error " + error + ")");
+    }
+
+    public static void EnsureClass()
+    {
+        if (registered) return;
+        wndProc = WndProc;
+        var wc = new WNDCLASSEX
+        {
+            cbSize = Marshal.SizeOf(typeof(WNDCLASSEX)),
+            lpfnWndProc = Marshal.GetFunctionPointerForDelegate(wndProc),
+            hInstance = Instance,
+            hCursor = LoadCursor(IntPtr.Zero, (IntPtr)32515),  // IDC_CROSS
+            lpszClassName = ClassName
+        };
+        if (RegisterClassEx(ref wc) == 0)
+        {
+            int error = Marshal.GetLastWin32Error();
+            if (error != 1410) throw SnipOverlayNative.Failure(error, "RegisterClassEx failed.");  // already registered
+        }
+        registered = true;
+    }
+
+    internal static void Register(IntPtr hwnd, SnipOverlaySession session, SnipOverlayWindow window)
+    {
+        map[hwnd] = new KeyValuePair<SnipOverlaySession, SnipOverlayWindow>(session, window);
+    }
+
+    internal static void Unregister(IntPtr hwnd) { map.Remove(hwnd); }
+
+    static IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam)
+    {
+        KeyValuePair<SnipOverlaySession, SnipOverlayWindow> entry;
+        if (!map.TryGetValue(hwnd, out entry)) return DefWindowProc(hwnd, msg, wParam, lParam);
+        SnipOverlaySession session = entry.Key;
+        SnipOverlayWindow window = entry.Value;
+        try
+        {
+            switch (msg)
+            {
+                case 0x0014: return (IntPtr)1;  // WM_ERASEBKGND: every pixel is painted
+                case 0x000F: session.Paint(window); return IntPtr.Zero;  // WM_PAINT
+                case 0x0200: session.PointerMoved(); return IntPtr.Zero;  // WM_MOUSEMOVE
+                case 0x0201:  // WM_LBUTTONDOWN
+                    SetCapture(hwnd);
+                    if (session.MouseDown != null && !session.Closing) session.MouseDown(window.Index);
+                    return IntPtr.Zero;
+                case 0x0202:  // WM_LBUTTONUP
+                    try { if (session.MouseUp != null && !session.Closing) session.MouseUp(); }
+                    finally { if (GetCapture() == hwnd) ReleaseCapture(); }
+                    return IntPtr.Zero;
+                case 0x0204:  // WM_RBUTTONDOWN
+                    if (session.Cancel != null && !session.Closing) session.Cancel();
+                    return IntPtr.Zero;
+                case 0x0100:  // WM_KEYDOWN
+                    session.LastInputUtc = DateTime.UtcNow;
+                    if (wParam.ToInt64() == 0x1B && session.Cancel != null && !session.Closing) session.Cancel();
+                    return IntPtr.Zero;
+                case 0x0113: session.Timer((int)wParam.ToInt64()); return IntPtr.Zero;  // WM_TIMER
+                case 0x0010:  // WM_CLOSE: any one overlay closing cancels them all
+                    if (session.Closing) return DefWindowProc(hwnd, msg, wParam, lParam);
+                    if (session.CloseRequested != null) session.CloseRequested(); else session.Close();
+                    return IntPtr.Zero;
+                case 0x02E0: return IntPtr.Zero;  // WM_DPICHANGED: the window keeps its physical bounds
+                case 0x0002: session.Destroyed(window); break;  // WM_DESTROY
+            }
+        }
+        catch (Exception ex)
+        {
+            if (session.Fault == null) session.Fault = ex;
+            try { if (session.Faulted != null) session.Faulted(ex); else session.Close(); } catch { }
+            return IntPtr.Zero;
+        }
+        return DefWindowProc(hwnd, msg, wParam, lParam);
+    }
+
+    delegate IntPtr WndProcDelegate(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam);
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct WNDCLASSEX
+    {
+        public int cbSize, style;
+        public IntPtr lpfnWndProc;
+        public int cbClsExtra, cbWndExtra;
+        public IntPtr hInstance, hIcon, hCursor, hbrBackground;
+        public string lpszMenuName, lpszClassName;
+        public IntPtr hIconSm;
+    }
+
+    [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
+    [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X, Y; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct PAINTSTRUCT
+    {
+        public IntPtr hdc;
+        public bool fErase;
+        public RECT rcPaint;
+        public bool fRestore, fIncUpdate;
+        [MarshalAs(UnmanagedType.ByValArray, SizeConst = 32)] public byte[] rgbReserved;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct BITMAPINFOHEADER
+    {
+        public int biSize, biWidth, biHeight;
+        public short biPlanes, biBitCount;
+        public int biCompression, biSizeImage, biXPelsPerMeter, biYPelsPerMeter, biClrUsed, biClrImportant;
+    }
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern ushort RegisterClassEx(ref WNDCLASSEX wc);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern IntPtr CreateWindowEx(int exStyle, string className, string title, int style,
+        int x, int y, int width, int height, IntPtr parent, IntPtr menu, IntPtr instance, IntPtr param);
+    [DllImport("user32.dll")] static extern IntPtr DefWindowProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam);
+    [DllImport("user32.dll")] public static extern bool DestroyWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hwnd, int command);
+    [DllImport("user32.dll")] public static extern bool UpdateWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] public static extern bool InvalidateRect(IntPtr hwnd, ref RECT rect, bool erase);
+    [DllImport("user32.dll")] public static extern bool InvalidateRect(IntPtr hwnd, IntPtr rect, bool erase);
+    [DllImport("user32.dll")] public static extern int GetUpdateRgn(IntPtr hwnd, IntPtr region, bool erase);
+    [DllImport("user32.dll")] public static extern IntPtr BeginPaint(IntPtr hwnd, out PAINTSTRUCT ps);
+    [DllImport("user32.dll")] public static extern bool EndPaint(IntPtr hwnd, ref PAINTSTRUCT ps);
+    [DllImport("user32.dll")] public static extern int FillRect(IntPtr hdc, ref RECT rect, IntPtr brush);
+    [DllImport("user32.dll")] public static extern IntPtr SetTimer(IntPtr hwnd, IntPtr id, uint ms, IntPtr callback);
+    [DllImport("user32.dll")] public static extern bool KillTimer(IntPtr hwnd, IntPtr id);
+    [DllImport("user32.dll")] public static extern IntPtr SetCapture(IntPtr hwnd);
+    [DllImport("user32.dll")] public static extern IntPtr GetCapture();
+    [DllImport("user32.dll")] public static extern bool ReleaseCapture();
+    [DllImport("user32.dll", SetLastError = true)] public static extern bool GetCursorPos(out POINT point);
+    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hwnd, out RECT rect);
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hwnd);
+    [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hwnd);
+    [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(POINT point);
+    [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
+    [DllImport("user32.dll")] public static extern IntPtr GetWindow(IntPtr hwnd, uint command);
+    [DllImport("user32.dll")] static extern IntPtr LoadCursor(IntPtr instance, IntPtr name);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern IntPtr GetModuleHandle(string name);
+    [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr hwnd, int attribute, out RECT value, int size);
+    [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr hwnd, int attribute, out int value, int size);
+    [DllImport("gdi32.dll", SetLastError = true)]
+    public static extern IntPtr CreateDIBSection(IntPtr hdc, ref BITMAPINFOHEADER info, int usage, out IntPtr bits, IntPtr section, int offset);
+    [DllImport("gdi32.dll")] public static extern IntPtr CreateCompatibleDC(IntPtr hdc);
+    [DllImport("gdi32.dll")] public static extern IntPtr SelectObject(IntPtr hdc, IntPtr obj);
+    [DllImport("gdi32.dll")] public static extern bool DeleteDC(IntPtr hdc);
+    [DllImport("gdi32.dll")] public static extern bool DeleteObject(IntPtr obj);
+    [DllImport("gdi32.dll")] public static extern IntPtr CreateSolidBrush(int colorRef);
+    [DllImport("gdi32.dll")] public static extern IntPtr CreateRectRgn(int left, int top, int right, int bottom);
+    [DllImport("gdi32.dll")] public static extern int GetRegionData(IntPtr region, int size, byte[] data);
+    [DllImport("gdi32.dll")] public static extern bool BitBlt(IntPtr hdc, int x, int y, int w, int h, IntPtr src, int sx, int sy, int rop);
+    [DllImport("gdi32.dll")] public static extern bool GdiFlush();
+    [DllImport("gdi32.dll")]
+    public static extern bool GdiAlphaBlend(IntPtr hdc, int x, int y, int w, int h, IntPtr src, int sx, int sy, int sw, int sh, int blend);
+}
+'@
+
+$script:SnipNativeSources = @(
+    $script:SnipNativeMethodsSource
+    $script:SnipForegroundTrackerSource
+    $script:SnipPixelKernelsSource
+    $script:SnipTrayPaintingSource
+    $script:SnipHotkeyWindowSource
+    $script:SnipCaptureNativeSource
+    $script:SnipOverlayNativeSource
+)
+
+# 'InMemory', 'Present' (already compiled in this process) or 'Failed', with the
+# compiler's message in $script:SnipNativeCompileError.
+$script:SnipNativeLoadResult = $null
+$script:SnipNativeCompileError = $null
+
+# One compilation unit from the parts: every leading using directive is lifted
+# into a single header (ordinal order, no duplicates), the bodies follow in order.
+function Get-SnipNativeSource {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([string[]]$Parts = $script:SnipNativeSources)
+
+    $usings = [System.Collections.Generic.SortedSet[string]]::new([StringComparer]::Ordinal)
+    # Blank lines and line comments ahead of the first type are skipped too.
+    $header = [regex]'\A(?:[ \t]*(?:using[ \t]+[\w.]+[ \t]*;|//[^\n]*)?[ \t]*\r?\n)*'
+    $bodies = foreach ($part in $Parts) {
+        $lead = $header.Match([string]$part).Value
+        foreach ($directive in [regex]::Matches($lead, 'using[ \t]+[\w.]+[ \t]*;')) {
+            [void]$usings.Add($directive.Value)
+        }
+        ([string]$part).Substring($lead.Length)
+    }
+    (@($usings) + @('') + @($bodies)) -join "`n"
+}
+
+# The compiler's references, as file paths: under $PSHOME first, else the host's
+# trusted platform assembly list. A PowerShell installed as a .NET tool keeps
+# WinForms and System.Drawing in the shared Microsoft.WindowsDesktop.App folder,
+# not under $PSHOME. Never resolve them as [SomeType].Assembly.Location: naming
+# a WinForms type loads WinForms, and this runs before the DPI awareness request,
+# which must come before any UI assembly. A reference found nowhere is an error
+# that names it.
+function Get-SnipNativeReferencePath {
+    [CmdletBinding()]
+    [OutputType([string[]])]
+    param(
+        [string]$Root = $PSHOME,
+        [string[]]$PlatformAssembly = @(([AppContext]::GetData('TRUSTED_PLATFORM_ASSEMBLIES')) -split ';')
+    )
+
+    $missing = [System.Collections.Generic.List[string]]::new()
+
+    foreach ($name in 'System.Windows.Forms', 'System.Windows.Forms.Primitives',
+        'System.ComponentModel.Primitives', 'System.Drawing.Common',
+        'System.Drawing.Primitives', 'System.Private.Windows.GdiPlus',
+        'System.Private.Windows.Core', 'Microsoft.Win32.SystemEvents',
+        # Reference assemblies, as Add-Type itself resolves these names: once
+        # any reference is named it no longer adds the ones List<T> and
+        # Interlocked need (SnipCaptureNative).
+        'ref\System.Runtime', 'ref\System.Collections',
+        'ref\System.Runtime.InteropServices', 'ref\System.Threading',
+        # Parallel.For in the native overlay's snapshot copy (SnipOverlaySession).
+        'ref\System.Threading.Tasks.Parallel') {
+        $path = Join-Path $Root "$name.dll"
+        if (-not [System.IO.File]::Exists($path)) {
+            $file = ($name -replace '^ref\\') + '.dll'
+            $path = $PlatformAssembly | Where-Object { $_ -and [System.IO.Path]::GetFileName($_) -eq $file } |
+                Select-Object -First 1
+        }
+        if ($path -and [System.IO.File]::Exists($path)) { $path }
+        # GdiPlus only exists from .NET 10; earlier System.Drawing.Common stands alone.
+        elseif ($name -ne 'System.Private.Windows.GdiPlus') { $missing.Add("$name.dll") }
+    }
+    if ($missing.Count) { throw "no file for the reference(s): $($missing -join ', ')" }
+}
+
+# Compiles every part in memory, once per process. The compile does not load the
+# assemblies it references, and the types are only resolved by name, so the DPI
+# request can still follow it before any UI assembly loads.
+function Import-SnipNativeAssembly {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param()
+
+    if ($null -ne ('Native' -as [type])) { return 'Present' }
+    try {
+        # -unsafe: the native overlay copies and darkens snapshot rows through
+        # pointers (SnipOverlaySession).
+        Add-Type -TypeDefinition (Get-SnipNativeSource) `
+            -ReferencedAssemblies @(Get-SnipNativeReferencePath) `
+            -CompilerOptions '-unsafe' -ErrorAction Stop
+        'InMemory'
+    } catch {
+        $script:SnipNativeCompileError = $_.Exception.Message
+        'Failed'
+    }
+}
+#endregion
 
 #region DPI awareness (must run before any UI assembly loads) ================
 # Windows latches the process DPI awareness mode the first time anything in the
@@ -44,7 +2332,6 @@ param([switch]$CoreOnly)
 # script's first line runs — which is exactly why we read the result back
 # instead of assuming it.
 
-$script:SnipDpiAwarenessRequested = $false
 $script:SnipDpiAwarenessGranted   = $false
 $script:SnipProcessDpiAwareness   = 'Unknown'
 $script:SnipThreadDpiAwareness    = 'Unknown'
@@ -104,48 +2391,31 @@ function Resolve-SnipMonitorDpi {
     }
 }
 
+if (-not $CoreOnly -and $IsWindows) {
+    $script:SnipNativeLoadResult = Import-SnipNativeAssembly
+}
+
 # The request itself is a no-op for portable core loads, for test mode, and off
 # Windows — all three either have no display subsystem to configure or must not
 # mutate the host process that is running the suite.
 if (-not $CoreOnly -and -not $env:SNIPIT_TEST_MODE -and $IsWindows) {
     try {
-        if (-not ('SnipDpiBootstrap' -as [type])) {
-            Add-Type -TypeDefinition @'
-using System;
-using System.Runtime.InteropServices;
-
-// Deliberately minimal: this type exists only so the awareness request can run
-// before any real UI assembly is loaded. Everything else lives in [Native].
-public static class SnipDpiBootstrap {
-    [DllImport("user32.dll")]
-    public static extern bool SetProcessDpiAwarenessContext(IntPtr value);
-    [DllImport("user32.dll")]
-    public static extern IntPtr GetThreadDpiAwarenessContext();
-    [DllImport("user32.dll")]
-    public static extern int GetAwarenessFromDpiAwarenessContext(IntPtr value);
-    [DllImport("shcore.dll")]
-    public static extern int GetProcessDpiAwareness(IntPtr process, out int awareness);
-    public static readonly IntPtr PerMonitorAwareV2 = new IntPtr(-4);
-}
-'@
-        }
-        $script:SnipDpiAwarenessRequested = $true
-        $script:SnipDpiAwarenessGranted = [bool][SnipDpiBootstrap]::SetProcessDpiAwarenessContext(
-            [SnipDpiBootstrap]::PerMonitorAwareV2)
+        $script:SnipDpiAwarenessGranted = [bool][Native]::SetProcessDpiAwarenessContext(
+            [Native]::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
     } catch {
         $script:SnipDpiAwarenessGranted = $false
     }
     try {
         [int]$processAwareness = 1
-        if ([SnipDpiBootstrap]::GetProcessDpiAwareness(
+        if ([Native]::GetProcessDpiAwareness(
                 [IntPtr]::Zero, [ref]$processAwareness) -eq 0) {
             $script:SnipProcessDpiAwareness = Get-SnipDpiAwarenessName -Value $processAwareness
         }
     } catch {}
     try {
-        $threadContext = [SnipDpiBootstrap]::GetThreadDpiAwarenessContext()
+        $threadContext = [Native]::GetThreadDpiAwarenessContext()
         $script:SnipThreadDpiAwareness = Get-SnipDpiAwarenessName -Value (
-            [SnipDpiBootstrap]::GetAwarenessFromDpiAwarenessContext($threadContext))
+            [Native]::GetAwarenessFromDpiAwarenessContext($threadContext))
     } catch {}
     # Both have to agree: the process mode decides how Screen.AllScreens is
     # virtualized, and the thread mode decides how the Win32 rect queries behind
@@ -192,98 +2462,6 @@ function Test-IsClickVsDrag {
     $dx = [math]::Abs($CurrentX - $AnchorX)
     $dy = [math]::Abs($CurrentY - $AnchorY)
     if ($dx -lt $Threshold -and $dy -lt $Threshold) { 'click' } else { 'drag' }
-}
-
-# Loupe geometry. The sampled patch is deliberately odd-sized so one pixel sits
-# dead centre under the centre-cell marker, and the viewport is a whole multiple
-# of it so nearest-neighbour scaling paints square pixels of equal size instead
-# of duplicating some rows and not others: 15 source pixels at 8x fill the
-# 120 DIP viewport. Both numbers are mirrored in the SmartOverlay XAML
-# (LoupeViewport, LoupeCentreCell) and asserted by the suite.
-$script:SnipLoupeSourceSize   = 15
-$script:SnipLoupeViewportSize = 120
-
-function Get-LoupeMagnification {
-    # Pure: how many device-independent pixels one captured pixel occupies in
-    # the loupe, plus the two invariants the loupe depends on being true.
-    param(
-        [int]$ViewportSize = $script:SnipLoupeViewportSize,
-        [int]$SourceSize   = $script:SnipLoupeSourceSize
-    )
-    if ($SourceSize -le 0) {
-        throw "Loupe source size must be positive (got $SourceSize)."
-    }
-    [pscustomobject][ordered]@{
-        Factor     = $ViewportSize / $SourceSize
-        IsIntegral = (($ViewportSize % $SourceSize) -eq 0)
-        IsCentred  = (($SourceSize % 2) -eq 1)
-    }
-}
-
-function Get-SnipLoupeGridData {
-    # Pure: path markup for the loupe's faint pixel grid, one hairline at the
-    # leading edge of every magnified pixel except the viewport's own edges.
-    # Lines sit on the half DIP so a 1 DIP stroke covers one whole device pixel
-    # at 100 % instead of smearing across two.
-    [CmdletBinding()]
-    [OutputType([string])]
-    param(
-        [int]$ViewportSize = $script:SnipLoupeViewportSize,
-        [int]$SourceSize   = $script:SnipLoupeSourceSize
-    )
-    $magnification = Get-LoupeMagnification -ViewportSize $ViewportSize -SourceSize $SourceSize
-    $culture = [Globalization.CultureInfo]::InvariantCulture
-    $parts = [System.Collections.Generic.List[string]]::new()
-    for ($index = 1; $index -lt $SourceSize; $index++) {
-        $offset = ($index * $magnification.Factor + 0.5).ToString($culture)
-        $parts.Add("M$offset,0V$ViewportSize")
-        $parts.Add("M0,$($offset)H$ViewportSize")
-    }
-    $parts -join ' '
-}
-
-function Get-LoupeSourceRect {
-    param(
-        [Parameter(Mandatory)] [int]$MouseX,
-        [Parameter(Mandatory)] [int]$MouseY,
-        [Parameter(Mandatory)] [int]$VsX,
-        [Parameter(Mandatory)] [int]$VsY,
-        [Parameter(Mandatory)] [int]$VsWidth,
-        [Parameter(Mandatory)] [int]$VsHeight,
-        [int]$Size = $script:SnipLoupeSourceSize
-    )
-    $half = [math]::Floor($Size / 2)
-    $sx = $MouseX - $VsX - $half
-    $sy = $MouseY - $VsY - $half
-    $sx = [math]::Max(0, [math]::Min($VsWidth  - $Size, $sx))
-    $sy = [math]::Max(0, [math]::Min($VsHeight - $Size, $sy))
-    [pscustomobject]@{ X = [int]$sx; Y = [int]$sy; Size = $Size }
-}
-
-function Get-LoupePosition {
-    # Position the magnifier loupe near the cursor, flipping to the opposite side
-    # when it would spill off the virtual screen.
-    #   $Offset            — gap below/right of the cursor in the default position
-    #   $FlipMarginX/Y     — gap above/left of the cursor after a flip (smaller than
-    #                         $Offset so the flipped loupe sits tighter to the cursor)
-    param(
-        [Parameter(Mandatory)] [int]$MouseX,
-        [Parameter(Mandatory)] [int]$MouseY,
-        [Parameter(Mandatory)] [int]$VsX,
-        [Parameter(Mandatory)] [int]$VsY,
-        [Parameter(Mandatory)] [int]$VsWidth,
-        [Parameter(Mandatory)] [int]$VsHeight,
-        [int]$LoupeWidth  = 170,
-        [int]$LoupeHeight = 190,
-        [int]$Offset      = 24,
-        [int]$FlipMarginX = 14,
-        [int]$FlipMarginY = 10
-    )
-    $lx = $MouseX - $VsX + $Offset
-    $ly = $MouseY - $VsY + $Offset
-    if ($lx + $LoupeWidth  -gt $VsWidth)  { $lx = $MouseX - $VsX - $LoupeWidth  - $FlipMarginX }
-    if ($ly + $LoupeHeight -gt $VsHeight) { $ly = $MouseY - $VsY - $LoupeHeight - $FlipMarginY }
-    [pscustomobject]@{ X = [int]$lx; Y = [int]$ly }
 }
 
 function Get-DefaultSnipFilename {
@@ -523,6 +2701,29 @@ function Get-SnipSnapshotCropRectangle {
     }
 }
 
+# -Bounds' X, Y, Width and Height as integers, or $null when one of them is
+# missing or is not a number. -AwayFromZero rounds halves up rather than to even.
+function ConvertTo-SnipPixelBounds {
+    [CmdletBinding()]
+    param([AllowNull()] $Bounds, [switch]$AwayFromZero)
+
+    if ($null -eq $Bounds) { return $null }
+    $values = [int[]]::new(4)
+    $names = 'X', 'Y', 'Width', 'Height'
+    for ($index = 0; $index -lt 4; $index++) {
+        $property = $Bounds.PSObject.Properties[$names[$index]]
+        if ($null -eq $property) { return $null }
+        try {
+            $values[$index] = if ($AwayFromZero) {
+                [int][math]::Round([double]$property.Value, 0, [MidpointRounding]::AwayFromZero)
+            } else { [int]$property.Value }
+        } catch { return $null }
+    }
+    [pscustomobject][ordered]@{
+        X = $values[0]; Y = $values[1]; Width = $values[2]; Height = $values[3]
+    }
+}
+
 function Test-CaptureRectValid {
     param(
         [Parameter(Mandatory)] [int]$Width,
@@ -536,15 +2737,55 @@ function Get-InstallPaths {
     param(
         [string]$LocalAppData = $env:LOCALAPPDATA,
         [string]$DesktopDir,
-        [string]$StartupDir
+        [string]$StartupDir,
+        # The running script: the one place the shortcuts point at. It is never
+        # copied; $null (no file on disk) means there is nothing to point at.
+        [string]$ScriptPath
     )
     [pscustomobject]@{
         AppDir          = Join-Path $LocalAppData 'SnipIT'
-        ScriptPath      = Join-Path (Join-Path $LocalAppData 'SnipIT') 'SnipIT.ps1'
+        ScriptPath      = if ($ScriptPath) { [System.IO.Path]::GetFullPath($ScriptPath) } else { $null }
+        # Where earlier versions kept a copy of the script; only ever cleaned up.
+        LegacyScriptPath = Join-Path (Join-Path $LocalAppData 'SnipIT') 'SnipIT.ps1'
         Marker          = Join-Path (Join-Path $LocalAppData 'SnipIT') '.installed'
         DesktopShortcut = if ($DesktopDir) { Join-Path $DesktopDir 'SnipIT.lnk' } else { $null }
         StartupShortcut = if ($StartupDir) { Join-Path $StartupDir 'SnipIT.lnk' } else { $null }
     }
+}
+
+# One-time cleanup of the copy earlier versions left in the app folder. Never
+# touches the running script, never runs without one (the shortcuts would be left
+# pointing at nothing), and never throws: a failed delete only costs a log line.
+function Remove-SnipLegacyScriptCopy {
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param(
+        [Parameter(Mandatory)] [object]$Paths,
+        [AllowNull()] [string]$RunningScriptPath,
+        [scriptblock]$Log = { param($message) Write-SnipDiag -Message $message }
+    )
+
+    try {
+        if ([string]::IsNullOrWhiteSpace($RunningScriptPath)) { return $false }
+        $legacy = [System.IO.Path]::GetFullPath([string]$Paths.LegacyScriptPath)
+        if (-not [System.IO.File]::Exists($legacy)) { return $false }
+        if ($legacy -ieq [System.IO.Path]::GetFullPath($RunningScriptPath)) { return $false }
+        [System.IO.File]::Delete($legacy)
+        & $Log "Removed the obsolete script copy: $legacy"
+        return $true
+    } catch {
+        try { & $Log "Obsolete script copy could not be removed: $($_.Exception.Message)" } catch {}
+        return $false
+    }
+}
+
+# The program a shortcut starts. A PowerShell installed as a .NET tool runs inside
+# dotnet.exe, which cannot take these arguments, so pwsh.exe in $PSHOME is used then.
+# (The launch guard at the top of the script does the same inline: no functions exist yet.)
+function Get-SnipHostPath {
+    param([string]$ProcessPath = [Environment]::ProcessPath)
+    if ([IO.Path]::GetFileNameWithoutExtension($ProcessPath) -eq 'pwsh') { return $ProcessPath }
+    Join-Path $PSHOME 'pwsh.exe'
 }
 
 function Get-ShortcutArguments {
@@ -651,34 +2892,33 @@ function Get-ClampedAnnotationRect {
     [pscustomobject]@{ X = $nx; Y = $ny; Width = $nw; Height = $nh }
 }
 
-function Get-ZoomCenteredOffset {
-    # Compute the scroll offset that keeps the content point currently under
-    # ($CursorX, $CursorY) anchored after a scale change (Ctrl+MouseWheel zoom).
-    # Content coords = viewport-offset + viewport-position; if the same image
-    # pixel should land on the same viewport pixel after scaling, the offset
-    # must shift by (OldOffset + Cursor) * NewScale/OldScale - Cursor.
-    # Result is clamped to [0, Content - Viewport].
+# The resize handle of -Bounds whose centre lies within -Tolerance of (X, Y):
+# one of the four corners or four edge midpoints by name, or $null.
+function Find-SnipHandleAt {
     param(
-        [Parameter(Mandatory)] [double]$CursorX,
-        [Parameter(Mandatory)] [double]$CursorY,
-        [Parameter(Mandatory)] [double]$OldScrollX,
-        [Parameter(Mandatory)] [double]$OldScrollY,
-        [Parameter(Mandatory)] [double]$OldScale,
-        [Parameter(Mandatory)] [double]$NewScale,
-        [Parameter(Mandatory)] [double]$ContentWidth,
-        [Parameter(Mandatory)] [double]$ContentHeight,
-        [Parameter(Mandatory)] [double]$ViewportWidth,
-        [Parameter(Mandatory)] [double]$ViewportHeight
+        [Parameter(Mandatory)] $Bounds,
+        [Parameter(Mandatory)] [double]$X,
+        [Parameter(Mandatory)] [double]$Y,
+        [Parameter(Mandatory)] [double]$Tolerance
     )
-    if ($OldScale -le 0) { $OldScale = 1.0 }
-    $ratio = $NewScale / $OldScale
-    $newX = ($OldScrollX + $CursorX) * $ratio - $CursorX
-    $newY = ($OldScrollY + $CursorY) * $ratio - $CursorY
-    $maxX = [math]::Max(0.0, $ContentWidth  - $ViewportWidth)
-    $maxY = [math]::Max(0.0, $ContentHeight - $ViewportHeight)
-    $newX = [math]::Max(0.0, [math]::Min($maxX, $newX))
-    $newY = [math]::Max(0.0, [math]::Min($maxY, $newY))
-    [pscustomobject]@{ X = $newX; Y = $newY }
+    $left = [double]$Bounds.X; $top = [double]$Bounds.Y
+    $width = [double]$Bounds.Width; $height = [double]$Bounds.Height
+    $centers = [ordered]@{
+        TopLeft = @($left, $top)
+        Top = @(($left + ($width / 2.0)), $top)
+        TopRight = @(($left + $width), $top)
+        Right = @(($left + $width), ($top + ($height / 2.0)))
+        BottomRight = @(($left + $width), ($top + $height))
+        Bottom = @(($left + ($width / 2.0)), ($top + $height))
+        BottomLeft = @($left, ($top + $height))
+        Left = @($left, ($top + ($height / 2.0)))
+    }
+    foreach ($entry in $centers.GetEnumerator()) {
+        $dx = $X - $entry.Value[0]
+        $dy = $Y - $entry.Value[1]
+        if ([math]::Sqrt($dx * $dx + $dy * $dy) -le $Tolerance) { return [string]$entry.Key }
+    }
+    $null
 }
 
 function Get-SnipZoomAnchoredOffset {
@@ -750,20 +2990,18 @@ function Get-SnipRecordValue {
     return $Default
 }
 
+# Semantic records currently need only immutable text, booleans, characters,
+# and numeric scalars. An explicit list prevents arbitrary structs from
+# smuggling mutable or disposable references into history snapshots.
+$script:SnipAtomicSemanticTypes = [System.Collections.Generic.HashSet[type]]::new([type[]]@(
+    [string], [bool], [char], [sbyte], [byte], [int16], [uint16],
+    [int32], [uint32], [int64], [uint64], [single], [double], [decimal]))
+
 function Test-SnipAtomicSemanticValue {
     param([AllowNull()] $Value)
 
     if ($null -eq $Value) { return $false }
-    # Semantic records currently need only immutable text, booleans, characters,
-    # and numeric scalars. An explicit list prevents arbitrary structs from
-    # smuggling mutable or disposable references into history snapshots.
-    $typeName = $Value.GetType().FullName
-    $typeName -in @(
-        'System.String', 'System.Boolean', 'System.Char',
-        'System.SByte', 'System.Byte', 'System.Int16', 'System.UInt16',
-        'System.Int32', 'System.UInt32', 'System.Int64', 'System.UInt64',
-        'System.Single', 'System.Double', 'System.Decimal'
-    )
+    $script:SnipAtomicSemanticTypes.Contains($Value.GetType())
 }
 
 function Copy-SnipSemanticKey {
@@ -846,29 +3084,61 @@ function Copy-SnipSemanticValue {
 function ConvertTo-SnipAnnotationGeometry {
     param([Parameter(Mandatory)] $Geometry)
 
+    # Fast path for a geometry object with every field present: the same
+    # property reads Get-SnipRecordValue makes, without a call per field.
+    # Anything else takes the general path below, errors included.
+    if ($Geometry -isnot [System.Collections.IDictionary]) {
+        $fields = $Geometry.PSObject.Properties
+        $typeField = $fields['Type']
+        $fastType = if ($null -ne $typeField) { ([string]$typeField.Value).ToLowerInvariant() } else { '' }
+        if ($fastType -eq 'bounds' -or $fastType -eq 'textbounds' -or $fastType -eq 'stepbounds') {
+            $xField = $fields['X']; $yField = $fields['Y']
+            $widthField = $fields['Width']; $heightField = $fields['Height']
+            if ($null -ne $xField -and $null -ne $yField -and
+                $null -ne $widthField -and $null -ne $heightField) {
+                return [pscustomobject][ordered]@{
+                    Type = if ($fastType -eq 'bounds') { 'Bounds' }
+                        elseif ($fastType -eq 'textbounds') { 'TextBounds' } else { 'StepBounds' }
+                    X = [int]$xField.Value
+                    Y = [int]$yField.Value
+                    Width = [int]$widthField.Value
+                    Height = [int]$heightField.Value
+                }
+            }
+        } elseif ($fastType -eq 'line') {
+            $startField = $fields['Start']; $endField = $fields['End']
+            if ($null -ne $startField -and $null -ne $endField -and
+                $null -ne $startField.Value -and $null -ne $endField.Value -and
+                $startField.Value -isnot [System.Collections.IDictionary] -and
+                $endField.Value -isnot [System.Collections.IDictionary]) {
+                $startFields = $startField.Value.PSObject.Properties
+                $endFields = $endField.Value.PSObject.Properties
+                $startX = $startFields['X']; $startY = $startFields['Y']
+                $endX = $endFields['X']; $endY = $endFields['Y']
+                if ($null -ne $startX -and $null -ne $startY -and
+                    $null -ne $endX -and $null -ne $endY) {
+                    return [pscustomobject][ordered]@{
+                        Type = 'Line'
+                        Start = [pscustomobject][ordered]@{
+                            X = [int]$startX.Value
+                            Y = [int]$startY.Value
+                        }
+                        End = [pscustomobject][ordered]@{
+                            X = [int]$endX.Value
+                            Y = [int]$endY.Value
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     $type = [string](Get-SnipRecordValue -InputObject $Geometry -Name Type -Required)
     switch ($type.ToLowerInvariant()) {
-        'bounds' {
+        { $_ -in 'bounds', 'textbounds', 'stepbounds' } {
             return [pscustomobject][ordered]@{
-                Type = 'Bounds'
-                X = [int](Get-SnipRecordValue -InputObject $Geometry -Name X -Required)
-                Y = [int](Get-SnipRecordValue -InputObject $Geometry -Name Y -Required)
-                Width = [int](Get-SnipRecordValue -InputObject $Geometry -Name Width -Required)
-                Height = [int](Get-SnipRecordValue -InputObject $Geometry -Name Height -Required)
-            }
-        }
-        'textbounds' {
-            return [pscustomobject][ordered]@{
-                Type = 'TextBounds'
-                X = [int](Get-SnipRecordValue -InputObject $Geometry -Name X -Required)
-                Y = [int](Get-SnipRecordValue -InputObject $Geometry -Name Y -Required)
-                Width = [int](Get-SnipRecordValue -InputObject $Geometry -Name Width -Required)
-                Height = [int](Get-SnipRecordValue -InputObject $Geometry -Name Height -Required)
-            }
-        }
-        'stepbounds' {
-            return [pscustomobject][ordered]@{
-                Type = 'StepBounds'
+                Type = if ($_ -eq 'bounds') { 'Bounds' }
+                    elseif ($_ -eq 'textbounds') { 'TextBounds' } else { 'StepBounds' }
                 X = [int](Get-SnipRecordValue -InputObject $Geometry -Name X -Required)
                 Y = [int](Get-SnipRecordValue -InputObject $Geometry -Name Y -Required)
                 Width = [int](Get-SnipRecordValue -InputObject $Geometry -Name Width -Required)
@@ -895,6 +3165,18 @@ function ConvertTo-SnipAnnotationGeometry {
             $points = [System.Collections.ArrayList]::new()
             if ($null -ne $sourcePoints) {
                 foreach ($point in $sourcePoints) {
+                    # Same lookup Get-SnipRecordValue makes, without a call per
+                    # field: a long pen stroke has hundreds of points.
+                    $pointX = $null; $pointY = $null
+                    if ($null -ne $point -and $point -isnot [System.Collections.IDictionary]) {
+                        $pointProperties = $point.PSObject.Properties
+                        $pointX = $pointProperties['X']; $pointY = $pointProperties['Y']
+                    }
+                    if ($null -ne $pointX -and $null -ne $pointY) {
+                        [void]$points.Add([pscustomobject][ordered]@{
+                            X = [int]$pointX.Value; Y = [int]$pointY.Value })
+                        continue
+                    }
                     [void]$points.Add([pscustomobject][ordered]@{
                         X = [int](Get-SnipRecordValue -InputObject $point -Name X -Required)
                         Y = [int](Get-SnipRecordValue -InputObject $point -Name Y -Required)
@@ -953,92 +3235,85 @@ function New-SnipAnnotation {
 function Copy-SnipAnnotation {
     param([Parameter(Mandatory)] $Annotation)
 
+    # Fast path for a canonical record object: the same reads the general path
+    # makes through Get-SnipRecordValue, without a call per field.
+    if ($Annotation -isnot [System.Collections.IDictionary]) {
+        $fields = $Annotation.PSObject.Properties
+        $kindField = $fields['Kind']; $geometryField = $fields['Geometry']; $idField = $fields['Id']
+        if ($null -ne $kindField -and $null -ne $geometryField -and $null -ne $idField -and
+            $null -ne $geometryField.Value -and
+            -not [string]::IsNullOrWhiteSpace([string]$kindField.Value) -and
+            -not [string]::IsNullOrWhiteSpace([string]$idField.Value)) {
+            $colorField = $fields['Color']; $strokeField = $fields['StrokeWidth']
+            $opacityField = $fields['Opacity']; $propertiesField = $fields['Properties']
+            $zField = $fields['Z']
+            $kind = [string]$kindField.Value
+            $color = if ($null -ne $colorField) { [string]$colorField.Value } else { '' }
+            $strokeWidth = if ($null -ne $strokeField) { [double]$strokeField.Value } else { 1.0 }
+            $opacity = if ($null -ne $opacityField) { [double]$opacityField.Value } else { 1.0 }
+            $properties = if ($null -ne $propertiesField) { $propertiesField.Value } else { [ordered]@{} }
+            $z = if ($null -ne $zField) { [double]$zField.Value } else { [double]0 }
+            # The record New-SnipAnnotation builds for an explicit Id, in the
+            # same order, so a failure surfaces from the same step.
+            $semanticProperties = if ($null -eq $properties) {
+                [ordered]@{}
+            } else {
+                Copy-SnipSemanticValue -Value $properties
+            }
+            return [pscustomobject][ordered]@{
+                Id = [string]$idField.Value
+                Kind = $kind
+                Geometry = ConvertTo-SnipAnnotationGeometry -Geometry $geometryField.Value
+                Color = $color
+                StrokeWidth = $strokeWidth
+                Opacity = $opacity
+                Properties = $semanticProperties
+                Z = $z
+            }
+        }
+    }
+
     $kind = Get-SnipRecordValue -InputObject $Annotation -Name Kind
     $geometry = Get-SnipRecordValue -InputObject $Annotation -Name Geometry
     $id = [string](Get-SnipRecordValue -InputObject $Annotation -Name Id)
-    if (-not [string]::IsNullOrWhiteSpace([string]$kind) -and $null -ne $geometry) {
-        if ([string]::IsNullOrWhiteSpace($id)) {
-            throw [ArgumentException]::new(
-                'A canonical annotation must already own a nonempty stable Id.', 'Annotation')
-        }
-        $arguments = @{
-            Kind = [string]$kind
-            Geometry = $geometry
-            Color = [string](Get-SnipRecordValue -InputObject $Annotation -Name Color -Default '')
-            StrokeWidth = [double](Get-SnipRecordValue -InputObject $Annotation -Name StrokeWidth -Default 1.0)
-            Opacity = [double](Get-SnipRecordValue -InputObject $Annotation -Name Opacity -Default 1.0)
-            Properties = Get-SnipRecordValue -InputObject $Annotation -Name Properties -Default ([ordered]@{})
-            Z = [double](Get-SnipRecordValue -InputObject $Annotation -Name Z -Default 0)
-            Id = $id
-        }
-        return New-SnipAnnotation @arguments
+    if ([string]::IsNullOrWhiteSpace([string]$kind) -or $null -eq $geometry) {
+        throw [ArgumentException]::new('An annotation must own a Kind and a Geometry.', 'Annotation')
     }
-
-    $legacyType = [string](Get-SnipRecordValue -InputObject $Annotation -Name Type -Required)
-    $x = [int](Get-SnipRecordValue -InputObject $Annotation -Name X -Required)
-    $y = [int](Get-SnipRecordValue -InputObject $Annotation -Name Y -Required)
-    $width = [int](Get-SnipRecordValue -InputObject $Annotation -Name W -Required)
-    $height = [int](Get-SnipRecordValue -InputObject $Annotation -Name H -Required)
-    $properties = [ordered]@{}
-    switch ($legacyType.ToLowerInvariant()) {
-        'highlight' {
-            $canonicalKind = 'Highlight'
-            $canonicalGeometry = [pscustomobject]@{
-                Type='Bounds'; X=$x; Y=$y; Width=$width; Height=$height
-            }
-        }
-        'rect' {
-            $canonicalKind = 'Rectangle'
-            $canonicalGeometry = [pscustomobject]@{
-                Type='Bounds'; X=$x; Y=$y; Width=$width; Height=$height
-            }
-        }
-        'arrow' {
-            $canonicalKind = 'Arrow'
-            $canonicalGeometry = [pscustomobject]@{
-                Type='Line'
-                Start=[pscustomobject]@{X=$x;Y=$y}
-                End=[pscustomobject]@{X=($x + $width);Y=($y + $height)}
-            }
-        }
-        'text' {
-            $canonicalKind = 'Text'
-            $canonicalGeometry = [pscustomobject]@{
-                Type='TextBounds'; X=$x; Y=$y; Width=$width; Height=$height
-            }
-            $properties.Text = Get-SnipRecordValue -InputObject $Annotation -Name Text
-            $properties.FontSize = Get-SnipRecordValue -InputObject $Annotation -Name FontSize -Default 0
-        }
-        default {
-            throw [ArgumentException]::new("Unsupported legacy annotation type '$legacyType'.", 'Annotation')
-        }
+    if ([string]::IsNullOrWhiteSpace($id)) {
+        throw [ArgumentException]::new(
+            'A canonical annotation must already own a nonempty stable Id.', 'Annotation')
     }
-
-    $arguments = @{
-        Kind = $canonicalKind
-        Geometry = $canonicalGeometry
-        Color = [string](Get-SnipRecordValue -InputObject $Annotation -Name Color -Default '')
-        StrokeWidth = [double](Get-SnipRecordValue -InputObject $Annotation -Name StrokeWidth -Default 1.0)
-        Opacity = [double](Get-SnipRecordValue -InputObject $Annotation -Name Opacity -Default 1.0)
-        Properties = $properties
-        Z = [double](Get-SnipRecordValue -InputObject $Annotation -Name Z -Default 0)
-    }
-    if (-not [string]::IsNullOrWhiteSpace($id)) { $arguments.Id = $id }
-    New-SnipAnnotation @arguments
+    New-SnipAnnotation -Kind ([string]$kind) -Geometry $geometry `
+        -Color ([string](Get-SnipRecordValue -InputObject $Annotation -Name Color -Default '')) `
+        -StrokeWidth ([double](Get-SnipRecordValue -InputObject $Annotation -Name StrokeWidth -Default 1.0)) `
+        -Opacity ([double](Get-SnipRecordValue -InputObject $Annotation -Name Opacity -Default 1.0)) `
+        -Properties (Get-SnipRecordValue -InputObject $Annotation -Name Properties -Default ([ordered]@{})) `
+        -Z ([double](Get-SnipRecordValue -InputObject $Annotation -Name Z -Default 0)) -Id $id
 }
 
-function Copy-AnnotationList {
-    # Keep the historical non-enumerated ArrayList shape used by Preview history,
-    # while routing every member through the one canonical stable-record copier.
-    param([AllowNull()][AllowEmptyCollection()] $Annotations)
-    $copy = [System.Collections.ArrayList]::new()
-    if ($null -eq $Annotations) { return ,$copy }
-    foreach ($annotation in $Annotations) {
-        [void]$copy.Add((Copy-SnipAnnotation -Annotation $annotation))
+# Annotation records are values: no code changes one in place. An edit makes a
+# new record (New-SnipAnnotation, Copy-SnipAnnotation, Move-SnipAnnotation,
+# Resize-SnipAnnotation all return fresh objects) and replaces the old one in
+# the list. That is what lets history, the canvas visuals and the export share
+# records instead of copying them. A record is shareable as is when it is not
+# a dictionary and carries a nonempty Kind and Id and a Geometry; anything else
+# goes through Copy-SnipAnnotation.
+function Test-SnipSharedAnnotation {
+    param([AllowNull()] $Annotation)
+    if ($null -eq $Annotation -or $Annotation -is [System.Collections.IDictionary]) {
+        return $false
     }
-    return ,$copy
+    $properties = $Annotation.PSObject.Properties
+    $kind = $properties['Kind']; $geometry = $properties['Geometry']; $id = $properties['Id']
+    $null -ne $kind -and $null -ne $geometry -and $null -ne $id -and
+        $null -ne $geometry.Value -and
+        -not [string]::IsNullOrWhiteSpace([string]$kind.Value) -and
+        -not [string]::IsNullOrWhiteSpace([string]$id.Value)
 }
 
+# One undo/redo entry: the annotation list and the crop. The list is copied and
+# its records shared (see Test-SnipSharedAnnotation), so a snapshot costs one
+# list, not a deep copy of every annotation.
 function New-SnipEditorSnapshot {
     [CmdletBinding()]
     param(
@@ -1055,9 +3330,19 @@ function New-SnipEditorSnapshot {
             Height = [int](Get-SnipRecordValue -InputObject $CropRectangle -Name Height -Required)
         }
     }
+    $records = [System.Collections.ArrayList]::new()
+    if ($null -ne $Annotations) {
+        foreach ($annotation in $Annotations) {
+            if (Test-SnipSharedAnnotation $annotation) {
+                [void]$records.Add($annotation)
+            } else {
+                [void]$records.Add((Copy-SnipAnnotation -Annotation $annotation))
+            }
+        }
+    }
     [pscustomobject][ordered]@{
         Version = 1
-        Annotations = Copy-AnnotationList -Annotations $Annotations
+        Annotations = $records
         CropRectangle = $cropCopy
     }
 }
@@ -1162,43 +3447,12 @@ function Get-SnipAnnotationHitView {
 
     $kind = Get-SnipRecordValue -InputObject $Annotation -Name Kind
     $geometry = Get-SnipRecordValue -InputObject $Annotation -Name Geometry
-    if (-not [string]::IsNullOrWhiteSpace([string]$kind) -and $null -ne $geometry) {
-        $id = [string](Get-SnipRecordValue -InputObject $Annotation -Name Id)
-        if ([string]::IsNullOrWhiteSpace($id)) {
-            throw [ArgumentException]::new(
-                'A canonical annotation must own a nonempty stable Id.', 'Annotation')
-        }
-        return [pscustomobject]@{
-            Geometry = $geometry
-            Z = [double](Get-SnipRecordValue -InputObject $Annotation -Name Z -Default 0)
-        }
-    }
-
-    $legacyType = [string](Get-SnipRecordValue -InputObject $Annotation -Name Type -Required)
-    $x = [int](Get-SnipRecordValue -InputObject $Annotation -Name X -Required)
-    $y = [int](Get-SnipRecordValue -InputObject $Annotation -Name Y -Required)
-    $width = [int](Get-SnipRecordValue -InputObject $Annotation -Name W -Required)
-    $height = [int](Get-SnipRecordValue -InputObject $Annotation -Name H -Required)
-    $geometry = switch ($legacyType.ToLowerInvariant()) {
-        { $_ -in 'highlight', 'rect' } {
-            [pscustomobject]@{ Type='Bounds'; X=$x; Y=$y; Width=$width; Height=$height }
-            break
-        }
-        'arrow' {
-            [pscustomobject]@{
-                Type='Line'; Start=[pscustomobject]@{X=$x;Y=$y}
-                End=[pscustomobject]@{X=($x + $width);Y=($y + $height)}
-            }
-            break
-        }
-        'text' {
-            [pscustomobject]@{ Type='TextBounds'; X=$x; Y=$y; Width=$width; Height=$height }
-            break
-        }
-        default {
-            throw [ArgumentException]::new(
-                "Unsupported legacy annotation type '$legacyType'.", 'Annotation')
-        }
+    $id = [string](Get-SnipRecordValue -InputObject $Annotation -Name Id)
+    if ([string]::IsNullOrWhiteSpace([string]$kind) -or $null -eq $geometry -or
+        [string]::IsNullOrWhiteSpace($id)) {
+        throw [ArgumentException]::new(
+            'A canonical annotation must own a Kind, a Geometry and a nonempty stable Id.',
+            'Annotation')
     }
     [pscustomobject]@{
         Geometry = $geometry
@@ -1387,40 +3641,30 @@ function Get-SnipStepNumbering {
     $numbering.ToArray()
 }
 
-# Appends one freehand sample to a Points path, dropping samples that land on
-# top of the previous one. Without the filter a slow drag produces thousands of
-# duplicate vertices, which is both a fat record and a visibly lumpy Polyline.
-function Add-SnipFreehandPoint {
-    [CmdletBinding()]
+# One freehand pointer sample as a {X;Y} record, or $null when it lands within
+# MinimumDistance of the previous sample. Without the filter a slow drag
+# produces thousands of duplicate vertices, which is both a fat record and a
+# visibly lumpy Polyline. The caller keeps the stroke in a list and appends,
+# so a sample costs the same however long the stroke already is.
+function Get-SnipFreehandSample {
     param(
-        [AllowNull()][AllowEmptyCollection()] $Points,
-        [Parameter(Mandatory)] [double]$X,
-        [Parameter(Mandatory)] [double]$Y,
+        [AllowNull()] $Last,
+        [double]$X,
+        [double]$Y,
         [double]$MinimumDistance = 2.0
     )
 
-    $path = [System.Collections.ArrayList]::new()
-    if ($null -ne $Points) {
-        foreach ($point in $Points) {
-            [void]$path.Add([pscustomobject][ordered]@{
-                X = [int](Get-SnipRecordValue -InputObject $point -Name X -Required)
-                Y = [int](Get-SnipRecordValue -InputObject $point -Name Y -Required)
-            })
-        }
-    }
     $nextX = [int][math]::Round($X, 0, [MidpointRounding]::AwayFromZero)
     $nextY = [int][math]::Round($Y, 0, [MidpointRounding]::AwayFromZero)
-    if ($path.Count -gt 0) {
-        $last = $path[$path.Count - 1]
-        $deltaX = $nextX - [int]$last.X
-        $deltaY = $nextY - [int]$last.Y
+    if ($null -ne $Last) {
+        $deltaX = $nextX - [int]$Last.X
+        $deltaY = $nextY - [int]$Last.Y
         $threshold = [math]::Max(0.0, $MinimumDistance)
         if ((($deltaX * $deltaX) + ($deltaY * $deltaY)) -lt ($threshold * $threshold)) {
-            return $path.ToArray()
+            return $null
         }
     }
-    [void]$path.Add([pscustomobject][ordered]@{ X = $nextX; Y = $nextY })
-    $path.ToArray()
+    [pscustomobject][ordered]@{ X = $nextX; Y = $nextY }
 }
 
 # One source of truth for how hard Blur and Pixelate obscure, so the WPF preview
@@ -1439,28 +3683,6 @@ function Get-SnipObscureMetrics {
             $width * 3.0, 0, [MidpointRounding]::AwayFromZero))
         BlurRadius = [int][math]::Max(2.0, [math]::Round(
             $width * 2.0, 0, [MidpointRounding]::AwayFromZero))
-    }
-}
-
-# Reference block average for the Pixelate mosaic: the colour one output block
-# takes is the mean of the source pixels it covers.
-function Get-SnipBlockAverage {
-    [CmdletBinding()]
-    param([AllowNull()][AllowEmptyCollection()][object[]] $Pixels)
-
-    if ($null -eq $Pixels -or $Pixels.Count -eq 0) { return $null }
-    $red = 0L; $green = 0L; $blue = 0L
-    foreach ($pixel in $Pixels) {
-        $red += [long](Get-SnipRecordValue -InputObject $pixel -Name R -Required)
-        $green += [long](Get-SnipRecordValue -InputObject $pixel -Name G -Required)
-        $blue += [long](Get-SnipRecordValue -InputObject $pixel -Name B -Required)
-    }
-    $count = [double]$Pixels.Count
-    [pscustomobject][ordered]@{
-        R = [int][math]::Round($red / $count, 0, [MidpointRounding]::AwayFromZero)
-        G = [int][math]::Round($green / $count, 0, [MidpointRounding]::AwayFromZero)
-        B = [int][math]::Round($blue / $count, 0, [MidpointRounding]::AwayFromZero)
-        Count = [int]$Pixels.Count
     }
 }
 
@@ -1524,6 +3746,26 @@ function Select-SnipAnnotation {
     [string]$annotation.Id
 }
 
+# The integer extent of a point list, as Measure-Object -Minimum/-Maximum
+# reported it, in one pass.
+function Get-SnipPointExtent {
+    param([Parameter(Mandatory)] [object[]]$Points)
+
+    $minimumX = [double]$Points[0].X; $maximumX = $minimumX
+    $minimumY = [double]$Points[0].Y; $maximumY = $minimumY
+    foreach ($point in $Points) {
+        $pointX = [double]$point.X; $pointY = [double]$point.Y
+        if ($pointX -lt $minimumX) { $minimumX = $pointX }
+        if ($pointX -gt $maximumX) { $maximumX = $pointX }
+        if ($pointY -lt $minimumY) { $minimumY = $pointY }
+        if ($pointY -gt $maximumY) { $maximumY = $pointY }
+    }
+    [pscustomobject]@{
+        MinimumX = [int]$minimumX; MaximumX = [int]$maximumX
+        MinimumY = [int]$minimumY; MaximumY = [int]$maximumY
+    }
+}
+
 function Move-SnipAnnotation {
     [CmdletBinding()]
     param(
@@ -1557,10 +3799,9 @@ function Move-SnipAnnotation {
         }
         'Line' {
             $points = @($geometry.Start, $geometry.End)
-            $minimumX = [int](($points | Measure-Object X -Minimum).Minimum)
-            $maximumX = [int](($points | Measure-Object X -Maximum).Maximum)
-            $minimumY = [int](($points | Measure-Object Y -Minimum).Minimum)
-            $maximumY = [int](($points | Measure-Object Y -Maximum).Maximum)
+            $extent = Get-SnipPointExtent -Points $points
+            $minimumX = $extent.MinimumX; $maximumX = $extent.MaximumX
+            $minimumY = $extent.MinimumY; $maximumY = $extent.MaximumY
             if (($maximumX - $minimumX) -gt ($SourceWidth - 1) -or
                 ($maximumY - $minimumY) -gt ($SourceHeight - 1)) {
                 throw [ArgumentException]::new(
@@ -1576,10 +3817,9 @@ function Move-SnipAnnotation {
         'Points' {
             $points = @($geometry.Points)
             if ($points.Count -gt 0) {
-                $minimumX = [int](($points | Measure-Object X -Minimum).Minimum)
-                $maximumX = [int](($points | Measure-Object X -Maximum).Maximum)
-                $minimumY = [int](($points | Measure-Object Y -Minimum).Minimum)
-                $maximumY = [int](($points | Measure-Object Y -Maximum).Maximum)
+                $extent = Get-SnipPointExtent -Points $points
+                $minimumX = $extent.MinimumX; $maximumX = $extent.MaximumX
+                $minimumY = $extent.MinimumY; $maximumY = $extent.MaximumY
                 if (($maximumX - $minimumX) -gt ($SourceWidth - 1) -or
                     ($maximumY - $minimumY) -gt ($SourceHeight - 1)) {
                     throw [ArgumentException]::new(
@@ -1595,6 +3835,68 @@ function Move-SnipAnnotation {
         }
     }
     $copy
+}
+
+# Shifts a point list inside the source, failing when it has no extent or
+# cannot fit, and reports its new extent. Points are changed in place: the
+# caller passes a fresh copy.
+function Invoke-SnipPointGeometryNormalization {
+    param(
+        [AllowNull()][AllowEmptyCollection()][object[]]$Points,
+        [Parameter(Mandatory)][string]$Label,
+        [Parameter(Mandatory)][int]$SourceWidth,
+        [Parameter(Mandatory)][int]$SourceHeight
+    )
+
+    if ($null -eq $Points -or $Points.Count -eq 0) {
+        throw [ArgumentException]::new(
+            "$Label geometry must contain points.", 'Annotation')
+    }
+    $minimumX = [int]$Points[0].X
+    $maximumX = $minimumX
+    $minimumY = [int]$Points[0].Y
+    $maximumY = $minimumY
+    for ($index = 1; $index -lt $Points.Count; $index++) {
+        $pointX = [int]$Points[$index].X
+        $pointY = [int]$Points[$index].Y
+        $minimumX = [math]::Min($minimumX, $pointX)
+        $maximumX = [math]::Max($maximumX, $pointX)
+        $minimumY = [math]::Min($minimumY, $pointY)
+        $maximumY = [math]::Max($maximumY, $pointY)
+    }
+    $spanX = [long]$maximumX - [long]$minimumX
+    $spanY = [long]$maximumY - [long]$minimumY
+    if (($spanX -eq 0 -and $spanY -eq 0) -or
+        $spanX -gt ($SourceWidth - 1) -or $spanY -gt ($SourceHeight - 1)) {
+        throw [ArgumentException]::new(
+            "$Label geometry must have positive extent and fit inside the source.",
+            'Annotation')
+    }
+
+    $shiftX = 0L
+    if ($minimumX -lt 0) {
+        $shiftX = -[long]$minimumX
+    } elseif ($maximumX -gt ($SourceWidth - 1)) {
+        $shiftX = [long]($SourceWidth - 1) - [long]$maximumX
+    }
+    $shiftY = 0L
+    if ($minimumY -lt 0) {
+        $shiftY = -[long]$minimumY
+    } elseif ($maximumY -gt ($SourceHeight - 1)) {
+        $shiftY = [long]($SourceHeight - 1) - [long]$maximumY
+    }
+    foreach ($point in $Points) {
+        $point.X = [int]([long]$point.X + $shiftX)
+        $point.Y = [int]([long]$point.Y + $shiftY)
+    }
+
+    [pscustomobject]@{
+        Points = $Points
+        MinimumX = [int]([long]$minimumX + $shiftX)
+        MaximumX = [int]([long]$maximumX + $shiftX)
+        MinimumY = [int]([long]$minimumY + $shiftY)
+        MaximumY = [int]([long]$maximumY + $shiftY)
+    }
 }
 
 function Resize-SnipAnnotation {
@@ -1619,67 +3921,6 @@ function Resize-SnipAnnotation {
     $copy = Copy-SnipAnnotation -Annotation $Annotation
     $geometry = $copy.Geometry
     $boundsHandles = @('TopLeft','Top','TopRight','Right','BottomRight','Bottom','BottomLeft','Left')
-    $clampCoordinate = {
-        param([long]$Value, [long]$Maximum)
-        [int][math]::Max(0L, [math]::Min($Maximum, $Value))
-    }.GetNewClosure()
-    $normalizePointGeometry = {
-        param(
-            [AllowNull()][AllowEmptyCollection()][object[]]$Points,
-            [Parameter(Mandatory)][string]$Label
-        )
-
-        if ($null -eq $Points -or $Points.Count -eq 0) {
-            throw [ArgumentException]::new(
-                "$Label geometry must contain points.", 'Annotation')
-        }
-        $minimumX = [int]$Points[0].X
-        $maximumX = $minimumX
-        $minimumY = [int]$Points[0].Y
-        $maximumY = $minimumY
-        for ($index = 1; $index -lt $Points.Count; $index++) {
-            $pointX = [int]$Points[$index].X
-            $pointY = [int]$Points[$index].Y
-            $minimumX = [math]::Min($minimumX, $pointX)
-            $maximumX = [math]::Max($maximumX, $pointX)
-            $minimumY = [math]::Min($minimumY, $pointY)
-            $maximumY = [math]::Max($maximumY, $pointY)
-        }
-        $spanX = [long]$maximumX - [long]$minimumX
-        $spanY = [long]$maximumY - [long]$minimumY
-        if (($spanX -eq 0 -and $spanY -eq 0) -or
-            $spanX -gt ($SourceWidth - 1) -or $spanY -gt ($SourceHeight - 1)) {
-            throw [ArgumentException]::new(
-                "$Label geometry must have positive extent and fit inside the source.",
-                'Annotation')
-        }
-
-        $shiftX = 0L
-        if ($minimumX -lt 0) {
-            $shiftX = -[long]$minimumX
-        } elseif ($maximumX -gt ($SourceWidth - 1)) {
-            $shiftX = [long]($SourceWidth - 1) - [long]$maximumX
-        }
-        $shiftY = 0L
-        if ($minimumY -lt 0) {
-            $shiftY = -[long]$minimumY
-        } elseif ($maximumY -gt ($SourceHeight - 1)) {
-            $shiftY = [long]($SourceHeight - 1) - [long]$maximumY
-        }
-        foreach ($point in $Points) {
-            $point.X = [int]([long]$point.X + $shiftX)
-            $point.Y = [int]([long]$point.Y + $shiftY)
-        }
-
-        [pscustomobject]@{
-            Points = $Points
-            MinimumX = [int]([long]$minimumX + $shiftX)
-            MaximumX = [int]([long]$maximumX + $shiftX)
-            MinimumY = [int]([long]$minimumY + $shiftY)
-            MaximumY = [int]([long]$maximumY + $shiftY)
-        }
-    }.GetNewClosure()
-
     if ([string]$geometry.Type -in @('Bounds','TextBounds','StepBounds')) {
         if ($Handle -notin $boundsHandles) {
             throw [ArgumentException]::new("Handle '$Handle' cannot resize $($geometry.Type) geometry.", 'Handle')
@@ -1703,16 +3944,16 @@ function Resize-SnipAnnotation {
         $movesTop = $Handle -in @('TopLeft','Top','TopRight')
         $movesBottom = $Handle -in @('BottomLeft','Bottom','BottomRight')
         if ($movesLeft) {
-            $left = & $clampCoordinate ([long]$left + [long]$DeltaX) ([long]$SourceWidth)
+            $left = [int][math]::Max(0L, [math]::Min([long]$SourceWidth, [long]$left + [long]$DeltaX))
         }
         if ($movesRight) {
-            $right = & $clampCoordinate ([long]$right + [long]$DeltaX) ([long]$SourceWidth)
+            $right = [int][math]::Max(0L, [math]::Min([long]$SourceWidth, [long]$right + [long]$DeltaX))
         }
         if ($movesTop) {
-            $top = & $clampCoordinate ([long]$top + [long]$DeltaY) ([long]$SourceHeight)
+            $top = [int][math]::Max(0L, [math]::Min([long]$SourceHeight, [long]$top + [long]$DeltaY))
         }
         if ($movesBottom) {
-            $bottom = & $clampCoordinate ([long]$bottom + [long]$DeltaY) ([long]$SourceHeight)
+            $bottom = [int][math]::Max(0L, [math]::Min([long]$SourceHeight, [long]$bottom + [long]$DeltaY))
         }
 
         if ($left -eq $right) {
@@ -1750,11 +3991,13 @@ function Resize-SnipAnnotation {
         if ($Handle -notin @('Start','End')) {
             throw [ArgumentException]::new("Handle '$Handle' cannot resize Line geometry.", 'Handle')
         }
-        [void](& $normalizePointGeometry -Points @($geometry.Start, $geometry.End) -Label Line)
+        [void](Invoke-SnipPointGeometryNormalization -Points @($geometry.Start, $geometry.End) -Label Line `
+            -SourceWidth $SourceWidth -SourceHeight $SourceHeight)
         $point = if ($Handle -eq 'Start') { $geometry.Start } else { $geometry.End }
-        $point.X = & $clampCoordinate ([long]$point.X + [long]$DeltaX) ([long]($SourceWidth - 1))
-        $point.Y = & $clampCoordinate ([long]$point.Y + [long]$DeltaY) ([long]($SourceHeight - 1))
-        [void](& $normalizePointGeometry -Points @($geometry.Start, $geometry.End) -Label Line)
+        $point.X = [int][math]::Max(0L, [math]::Min([long]($SourceWidth - 1), [long]$point.X + [long]$DeltaX))
+        $point.Y = [int][math]::Max(0L, [math]::Min([long]($SourceHeight - 1), [long]$point.Y + [long]$DeltaY))
+        [void](Invoke-SnipPointGeometryNormalization -Points @($geometry.Start, $geometry.End) -Label Line `
+            -SourceWidth $SourceWidth -SourceHeight $SourceHeight)
         return $copy
     }
 
@@ -1762,7 +4005,8 @@ function Resize-SnipAnnotation {
         if ($Handle -notin $boundsHandles) {
             throw [ArgumentException]::new("Handle '$Handle' cannot resize Points geometry.", 'Handle')
         }
-        $normalized = & $normalizePointGeometry -Points @($geometry.Points) -Label Points
+        $normalized = Invoke-SnipPointGeometryNormalization -Points @($geometry.Points) -Label Points `
+            -SourceWidth $SourceWidth -SourceHeight $SourceHeight
         $points = @($normalized.Points)
         $minimumX = [double]$normalized.MinimumX
         $maximumX = [double]$normalized.MaximumX
@@ -1776,12 +4020,12 @@ function Resize-SnipAnnotation {
         $anchorX = if ($movesLeft) { $maximumX } else { $minimumX }
         $movingOriginalX = if ($movesLeft) { $minimumX } else { $maximumX }
         $movingNewX = if ($movesLeft -or $movesRight) {
-            & $clampCoordinate ([long]$movingOriginalX + [long]$DeltaX) ([long]($SourceWidth - 1))
+            [int][math]::Max(0L, [math]::Min([long]($SourceWidth - 1), [long]$movingOriginalX + [long]$DeltaX))
         } else { $movingOriginalX }
         $anchorY = if ($movesTop) { $maximumY } else { $minimumY }
         $movingOriginalY = if ($movesTop) { $minimumY } else { $maximumY }
         $movingNewY = if ($movesTop -or $movesBottom) {
-            & $clampCoordinate ([long]$movingOriginalY + [long]$DeltaY) ([long]($SourceHeight - 1))
+            [int][math]::Max(0L, [math]::Min([long]($SourceHeight - 1), [long]$movingOriginalY + [long]$DeltaY))
         } else { $movingOriginalY }
 
         foreach ($point in $points) {
@@ -1802,7 +4046,8 @@ function Resize-SnipAnnotation {
                     [math]::Round($scaledY, 0, [MidpointRounding]::AwayFromZero)))
             }
         }
-        [void](& $normalizePointGeometry -Points $points -Label Points)
+        [void](Invoke-SnipPointGeometryNormalization -Points $points -Label Points `
+            -SourceWidth $SourceWidth -SourceHeight $SourceHeight)
         return $copy
     }
 
@@ -1984,37 +4229,6 @@ function Resolve-WindowCaptureTarget {
     return $ForegroundHwnd
 }
 
-function Invoke-CaptureLoop {
-    # Pure orchestration for the capture/preview/"New snip" loop.
-    #
-    # Contract (important — this encodes the capture-ownership invariant):
-    # The preview window takes ownership of the capture it receives and
-    # disposes it on close. The loop therefore MUST call $CaptureFactory
-    # on every iteration to produce a fresh capture. A disposed capture
-    # is never passed back into $PreviewHandler.
-    #
-    # Parameters:
-    #   CaptureFactory   scriptblock () -> capture handle (or $null to abort the loop)
-    #   PreviewHandler   scriptblock ($capture) -> $true to loop again, $false to exit
-    #   MaxIterations    safety cap in case PreviewHandler always returns $true
-    #
-    # Returns the number of preview iterations actually run.
-    param(
-        [Parameter(Mandatory)] [scriptblock]$CaptureFactory,
-        [Parameter(Mandatory)] [scriptblock]$PreviewHandler,
-        [int]$MaxIterations = 32
-    )
-    $iterations = 0
-    while ($iterations -lt $MaxIterations) {
-        $capture = & $CaptureFactory
-        if ($null -eq $capture) { break }
-        $iterations++
-        $again = & $PreviewHandler $capture
-        if (-not $again) { break }
-    }
-    return $iterations
-}
-
 function Get-SnipContrastRatio {
     [CmdletBinding()]
     param(
@@ -2149,7 +4363,7 @@ function Get-SnipColorChannels {
 # the screen lossily, ClearType may be off and WPF may render in software:
 #
 #   - Every surface is opaque. Fluent's translucent white washes are resolved
-#     to the opaque token they read as (Get-SnipDarkroomSurfaceColor), and
+#     to the opaque token they read as ($script:SnipFluentBrushTokens), and
 #     AccentDim is the cyan-over-chrome mix precomputed, not an alpha brush.
 #   - Line is #4A4C55, not the mock's #3A3B42: a hairline at 1.2:1 dissolves
 #     under compression, this one holds 1.9:1 on chrome and 1.8:1 on panel.
@@ -2168,7 +4382,7 @@ function Get-SnipColorChannels {
 #   inactive controls). Mark is 4.51 on chrome as a swatch, never text.
 #
 # Each token is published to WPF as Snip<Token>Brush and Snip<Token>Color (see
-# Register-SnipDarkroomResources), and the stock Fluent keys are rewritten onto
+# Register-SnipDarkroomResources), and the stock Fluent keys are repainted with
 # the same values, so a surface can name either and get the same colour.
 $script:SnipDarkroomTokens = [ordered]@{
     Mat = '#16171A'         # the canvas mat behind the capture
@@ -2219,122 +4433,301 @@ function Get-SnipDarkroomResourceKey {
     "Snip$Token$Kind"
 }
 
-# The level Fluent Dark grounds its translucent washes on (#202020). A wash is
-# weighed by what it composites to over this ground, which is the colour the
-# Fluent designers saw, and that weight picks the Darkroom token.
-$script:SnipFluentGroundLevel = 32
-
-# Fluent keys whose role a value alone cannot tell, pinned to a token by name.
-# Each pattern also matches its ...Brush twin. First match wins.
-$script:SnipDarkroomKeyRules = @(
-    # The window ground in every mode Fluent builds, light included.
-    [pscustomobject]@{ Pattern = 'ApplicationBackground(Color(Dark|Light)?)?'; Token = 'Chrome' }
-    [pscustomobject]@{ Pattern = 'WindowBackground'; Token = 'Chrome' }
-    [pscustomobject]@{ Pattern = '(ToolBar|ToolBarTray|ToolBarHorizontal|ToolBarVertical|StatusBar)Background'; Token = 'Chrome' }
-    # Focus is the app talking: a cyan ring over a dark keyline.
-    [pscustomobject]@{ Pattern = 'FocusStrokeColorOuter'; Token = 'Accent' }
-    [pscustomobject]@{ Pattern = 'FocusStrokeColorInner'; Token = 'Mat' }
-    # Feedback text and the text selection.
-    [pscustomobject]@{ Pattern = 'SystemFillColorCritical'; Token = 'Error' }
-    [pscustomobject]@{ Pattern = 'SystemFillColorSuccess'; Token = 'Success' }
-    [pscustomobject]@{ Pattern = 'TextControlSelectionHighlightColor'; Token = 'Accent' }
-    # A checked toggle (the active rail tool, Pin) is the dim cyan plate with
-    # cyan ink, not a solid accent block.
-    [pscustomobject]@{ Pattern = 'ToggleButtonBackgroundChecked(PointerOver|Pressed)?'; Token = 'AccentDim' }
-    [pscustomobject]@{ Pattern = 'ToggleButtonForegroundChecked(PointerOver|Pressed)?'; Token = 'Accent' }
-    # Glyphs drawn on a solid accent fill take the on-accent ink.
-    [pscustomobject]@{ Pattern = 'ToggleSwitchKnobFillOn(PointerOver|Pressed)?'; Token = 'OnAccent' }
-    [pscustomobject]@{ Pattern = 'CheckBoxCheckGlyphForeground(PointerOver|Pressed)?'; Token = 'OnAccent' }
-    [pscustomobject]@{ Pattern = 'RadioButtonCheckGlyphFill(PointerOver|Pressed)?'; Token = 'OnAccent' }
-)
-
-# Ladders from a Fluent weight (the 0..255 grey a colour composites to over the
-# Fluent ground) to a Darkroom token, by role. Each rung is an exclusive upper
-# bound. Fills walk the full surface ladder; strokes never fall below Line, so
-# no border vanishes; text never falls below Disabled. The bounds sit between
-# the weights Fluent actually ships: a #0D white wash (card) weighs 43.4, #0F
-# (control at rest) 45.1, #15 (control hover) 50.4, #2C2C2C (menus) 44.
-$script:SnipDarkroomLadders = @{
-    Fill = @(
-        @(26, 'Mat'), @(36, 'Chrome'), @(44.5, 'Panel'), @(49, 'Raised'),
-        @(60, 'Hover'), @(95, 'Line'), @(125, 'Disabled'), @(175, 'Ink3'),
-        @(225, 'Ink2'), @(256, 'Ink'))
-    Stroke = @(
-        @(95, 'Line'), @(125, 'Disabled'), @(175, 'Ink3'), @(225, 'Ink2'), @(256, 'Ink'))
-    Text = @(
-        @(125, 'Disabled'), @(175, 'Ink3'), @(225, 'Ink2'), @(256, 'Ink'))
+# What the Darkroom makes of Microsoft's Fluent Dark dictionary: every Fluent
+# key SnipIT repaints, grouped by the Darkroom token it takes. Nothing else in
+# Fluent changes, and SnipIT still owns no styles or templates of its own.
+#
+#   - Surfaces, bars, cards, borders and text take the opaque token they read
+#     as over the Fluent ground (#202020): the 6 % white wash of a control at
+#     rest is Raised, the 8 % hover wash Hover, a stroke Line, and primary,
+#     secondary, tertiary and disabled text Ink, Ink2, Ink3 and Disabled. No
+#     translucent wash is left for Citrix to encode over whatever is behind it.
+#   - Every accent takes the fixed cyan family (Get-SnipAccentPalette) one rung
+#     per Fluent variant. Fluent Dark fills with the Windows accent's Light2
+#     tint, so Light2 lands on the cyan base and the rest of the family keeps
+#     its place around it. The Windows accent is never read, so SnipIT looks
+#     the same whatever colour the taskbar is.
+#   - A checked toggle is the dim cyan plate with cyan ink, focus is a cyan
+#     ring over a mat keyline, and ink drawn on an accent fill is the on-accent
+#     teal. 'Token@AA' keeps Fluent's alpha AA over the token.
+#   - Hues with a meaning of their own (caution yellow, status backgrounds),
+#     fully transparent keys and the near-black smoke and shadow washes stay
+#     exactly as Fluent ships them.
+#
+# Brush keys, Color keys and gradient brushes are listed apart because the type
+# of each key is Fluent's, not ours. A gradient is a copy of Fluent's own brush
+# with its stops repainted in order; '-' keeps the colour Fluent's stop shows.
+# Such a stop can hold a reference to another key (MenuPopupBrush's middle
+# stop names ControlMediumColor), so it takes the colour the reference
+# resolves to: the copy can then be frozen and looks exactly like Fluent's.
+#
+# The tables cover the union of the keys .NET 9's and .NET 10's Fluent Dark
+# dictionaries carry (PowerShell 7.5 and 7.6); a key one runtime lacks is an
+# unused resource there. The interactive suite fails on any colour key a
+# runtime's Fluent adds that the tables neither cover nor deliberately leave.
+#
+# Get-SnipThemeDictionary turns the tables into one frozen dictionary per
+# process, and Initialize-SnipWindowTheme merges it after Fluent's, so it wins
+# every lookup without writing a single key into Fluent.
+$script:SnipFluentBrushTokens = [ordered]@{
+    Mat = '
+        ControlOnImageFillColorTertiaryBrush FocusStrokeColorInnerBrush
+        SolidBackgroundFillColorBaseAltBrush'
+    Chrome = '
+        ApplicationBackgroundBrush ApplicationBackgroundColorDarkBrush
+        ApplicationBackgroundColorLightBrush CalendarViewBackground ContentDialogBackground
+        ControlFillColorInputActiveBrush ControlOnImageFillColorDefaultBrush
+        ControlOnImageFillColorDisabledBrush ControlOnImageFillColorSecondaryBrush
+        DatePickerBackgroundFocused LoadingScreenBackground MessageBoxBackground
+        NavigationWindowBackground SolidBackgroundFillColorBaseBrush
+        SolidBackgroundFillColorSecondaryBrush TextControlBackgroundFocused WindowBackground'
+    Panel = '
+        ButtonBackgroundDisabled ButtonBackgroundPressed CardBackground CardBackgroundDisabled
+        CardBackgroundFillColorDefaultBrush CardBackgroundFillColorSecondaryBrush
+        CardBackgroundPressed CardFooterBackground
+        CheckBoxCheckBackgroundFillUncheckedPointerOver ComboBoxBackgroundDisabled
+        ComboBoxBackgroundPressed ComboBoxDropDownBackground
+        ComboBoxDropDownBackgroundPointerPressed ContentDialogTopOverlay ContextMenuBackground
+        ControlAltFillColorTertiaryBrush ControlFillColorDisabledBrush
+        ControlFillColorTertiaryBrush DataGridHeaderBackground DataGridHeaderBackgroundPressed
+        DataGridHeaderBackgroundSelected DatePickerPopupBackground ExpanderContentBackground
+        ExpanderHeaderBackground FlyoutBackground FrameMenuItemBackgroundSelected
+        GridsplitterBackgroundPointerOver GridViewColumnHeaderBackgroundPressed
+        HyperlinkButtonBackgroundPressed InfoBarInformationalSeverityBackgroundBrush
+        LayerFillColorAltBrush LayerFillColorDefaultBrush LayerOnAcrylicFillColorDefaultBrush
+        LayerOnMicaBaseAltFillColorDefaultBrush LayerOnMicaBaseAltFillColorTertiaryBrush
+        ListBoxBackground ListBoxItemUnselectedBackgroundPointerOverThemeBrush
+        MenuBarItemBackgroundMousePointer MenuBarItemBackgroundPointerOver
+        MenuBarItemBackgroundSelected MessageBoxTopOverlay NavigationViewContentBackground
+        NavigationViewItemBackgroundPressed RadioButtonOuterEllipseFillPointerOver
+        RepeatButtonBackgroundDisabled RepeatButtonBackgroundPressed
+        ScrollBarTrackFillPointerOver SnackBarBackground
+        SolidBackgroundFillColorQuarternaryBrush SolidBackgroundFillColorTertiaryBrush
+        StatusBarItemBackgroundDisabled SubtleFillColorTertiaryBrush
+        SystemFillColorAttentionBackgroundBrush SystemFillColorNeutralBackgroundBrush
+        TabViewItemHeaderBackgroundSelected TextControlBackgroundDisabled
+        TextControlButtonBackgroundPressed TimePickerButtonBackground
+        TimePickerButtonBackgroundDisabled TimePickerButtonBackgroundPressed
+        ToggleButtonBackgroundDisabled ToggleButtonBackgroundPressed
+        ToggleSwitchFillOffPointerOver ToolTipBackground ToolTipBackgroundBrush'
+    Raised = '
+        ButtonBackground CalendarViewItemBackgroundPointerOver
+        CheckBoxCheckBackgroundFillUncheckedPressed ComboBoxBackground ComboBoxBackgroundFocused
+        ComboBoxDropDownBackgroundPointerOver ComboBoxFocusedDropDownBackgroundPointerPressed
+        ComboBoxItemBackgroundSelected ControlAltFillColorQuarternaryBrush
+        ControlFillColorDefaultBrush DataGridHeaderBackgroundPointerOver DatePickerBackground
+        GridsplitterBackgroundPressed GridViewColumnHeaderBackgroundPointerOver
+        HyperlinkButtonBackgroundPointerOver LayerOnMicaBaseAltFillColorSecondaryBrush
+        ListViewItemBackgroundPointerOver NavigationViewItemBackgroundPointerOver
+        NavigationViewItemBackgroundSelected NavigationViewItemBackgroundSelectedLeftFluent
+        RadioButtonOuterEllipseFillPressed RepeatButtonBackground
+        SubtleFillColorSecondaryBrush SystemFillColorSolidAttentionBackgroundBrush
+        SystemFillColorSolidNeutralBackgroundBrush TextControlBackground
+        TextControlButtonBackgroundPointerOver ToggleButtonBackground
+        TreeViewItemBackgroundPointerOver TreeViewItemBackgroundSelected'
+    Hover = '
+        ButtonBackgroundPointerOver CardBackgroundPointerOver ComboBoxBackgroundPointerOver
+        ControlFillColorSecondaryBrush DatePickerBackgroundPointerOver
+        GridViewColumnHeaderGripperThumbFill RepeatButtonBackgroundPointerOver
+        TextControlBackgroundPointerOver TimePickerButtonBackgroundPointerOver
+        ToggleButtonBackgroundPointerOver'
+    Line = '
+        ButtonBorderBrushDisabled ButtonBorderBrushPressed CalendarViewBorderBrush
+        CardBorderBrush CardBorderBrushDisabled CardBorderBrushPressed
+        CardStrokeColorDefaultBrush CardStrokeColorDefaultSolidBrush
+        CheckBoxCheckBackgroundStrokeUncheckedDisabled
+        CheckBoxCheckBackgroundStrokeUncheckedPressed ComboBoxBorderBrushDisabled
+        ComboBoxBorderBrushPressed ComboBoxDropDownBorderBrush ContentDialogBorderBrush
+        ContentDialogSeparatorBorderBrush ContextMenuBorderBrush
+        ControlSolidFillColorDefaultBrush ControlStrokeColorDefaultBrush
+        ControlStrokeColorForStrongFillWhenOnImageBrush ControlStrokeColorSecondaryBrush
+        ControlStrongFillColorDisabledBrush ControlStrongStrokeColorDisabledBrush
+        DataGridHeaderBorderBrush DataGridHeaderBorderBrushDisabled
+        DataGridHeaderBorderBrushPointerOver DataGridHeaderBorderBrushPressed
+        DataGridHeaderBorderBrushSelected DataGridHeaderSeparatorBrush
+        DividerStrokeColorDefaultBrush ExpanderHeaderBorderBrush
+        ExpanderHeaderBorderPointerOverBrush ExpanderHeaderDisabledBorderBrush
+        FlyoutBorderBrush InfoBarBorderBrush MenuBarItemBorderBrush
+        MessageBoxSeparatorBorderBrush NavigationViewContentGridBorderBrush
+        NavigationViewItemSeparatorForeground ProgressBarBorderBrush
+        RadioButtonOuterEllipseCheckedFillDisabled
+        RadioButtonOuterEllipseCheckedStrokeDisabled RadioButtonOuterEllipseStrokeDisabled
+        RadioButtonOuterEllipseStrokePressed RepeatButtonBorderBrushDisabled
+        RepeatButtonBorderBrushPressed SeparatorBorderBrush SliderOuterThumbBackground
+        SnackBarBorderBrush SurfaceStrokeColorDefaultBrush SurfaceStrokeColorFlyoutBrush
+        SurfaceStrokeColorInverseBrush TabViewBorderBrush TabViewSelectedItemBorderBrush
+        TextControlBorderBrushDisabled ThumbBackgroundDisabled
+        TimePickerButtonBorderBrushDisabled TimePickerButtonBorderBrushPressed
+        ToggleButtonBackgroundCheckedDisabled ToggleButtonBorderBrushDisabled
+        ToggleButtonBorderBrushPressed ToggleSwitchFillOnDisabled
+        ToggleSwitchStrokeOffDisabled ToggleSwitchStrokeOnDisabled ToolTipBorderBrush'
+    Ink = '
+        BreadcrumbBarCurrentNormalForegroundBrush BreadcrumbBarNormalForegroundBrush
+        ButtonForeground ButtonForegroundPointerOver CalendarViewForeground CardForeground
+        CardForegroundPointerOver CheckBoxForegroundUnchecked ComboBoxDropDownForeground
+        ComboBoxForeground ComboBoxForegroundFocused ComboBoxForegroundFocusedPressed
+        ComboBoxForegroundPointerOver ComboBoxForegroundPressed ComboBoxItemForeground
+        ComboBoxItemForegroundSelected ContentDialogForeground ContextMenuForeground
+        DataGridColumnHeaderForeground DatePickerForeground DatePickerTextBoxCaretBrush
+        DatePickerTextBoxForeground ExpanderHeaderForeground FrameForeground
+        GroupBoxHeaderForeground InfoBarTitleForeground LabelForeground ListBoxItemForeground
+        ListBoxItemSelectedForegroundThemeBrush ListViewItemForeground LoadingScreenForeground
+        MenuBarForeground MessageBoxForeground NavigationViewItemForeground
+        NavigationViewItemForegroundLeftFluent NavigationViewItemForegroundPointerOver
+        NavigationViewItemForegroundPointerOverLeftFluent NavigationWindowForeground
+        PageForeground RadioButtonForeground RepeatButtonForeground SnackBarForeground
+        TabViewForeground TabViewItemForegroundSelected TextControlForeground
+        TextControlForegroundFocused TextControlForegroundPointerOver
+        TextFillColorDarkInverseBrush TextFillColorLightPrimaryBrush TextFillColorPrimaryBrush
+        TimePickerButtonForegroundPointerOver ToggleButtonForeground
+        ToggleSwitchContentForeground ToolTipForeground ToolTipForegroundBrush
+        TreeViewItemForeground WindowForeground'
+    Ink2 = '
+        BreadcrumbBarHoverForegroundBrush ButtonForegroundPressed CalendarViewButtonForeground
+        CalendarViewNavigationButtonForeground CardForegroundPressed
+        ComboBoxDropDownGlyphForeground ComboBoxDropDownGlyphForegroundFocused
+        ComboBoxDropDownGlyphForegroundFocusedPressed ComboBoxEditableDropDownGlyphForeground
+        ControlStrongFillColorLightBrush GridViewColumnHeaderForeground
+        NavigationViewItemForegroundPressed RepeatButtonForegroundPressed
+        TextControlButtonForeground TextControlButtonForegroundPointerOver
+        TextControlPlaceholderForeground TextFillColorLightSecondaryBrush
+        TextFillColorSecondaryBrush TimePickerButtonForegroundDefault
+        TimePickerButtonForegroundPressed ToggleButtonForegroundPressed
+        ToggleSwitchKnobFillOff ToggleSwitchKnobFillOffPointerOver
+        ToggleSwitchKnobFillOffPressed'
+    Ink3 = '
+        CheckBoxCheckBackgroundStrokeUnchecked
+        CheckBoxCheckBackgroundStrokeUncheckedPointerOver ControlStrongFillColorDefaultBrush
+        ControlStrongStrokeColorDefaultBrush DataGridColumnFloatingHeaderBorderBrush
+        DataGridHeaderDropSeparatorBackground GridsplitterForeground
+        KeyboardFocusBorderColorBrush ProgressBarBackground RadioButtonOuterEllipseStroke
+        RadioButtonOuterEllipseStrokePointerOver ResizeGripForeground
+        ScrollBarButtonArrowForeground ScrollBarThumbFill SliderTickBarFill SliderTrackFill
+        SliderTrackFillPointerOver SystemFillColorNeutralBrush
+        SystemFillColorSolidNeutralBrush TextControlButtonForegroundPressed
+        TextFillColorLightTertiaryBrush TextFillColorTertiaryBrush ThumbBackground
+        ToggleButtonForegroundCheckedDisabled ToggleSwitchKnobFillOnDisabled
+        ToggleSwitchStrokeOff ToggleSwitchStrokeOffPointerOver'
+    Disabled = '
+        ButtonForegroundDisabled CardForegroundDisabled CheckBoxCheckGlyphForegroundDisabled
+        CheckBoxForegroundUncheckedDisabled ComboBoxDropDownGlyphForegroundDisabled
+        ComboBoxForegroundDisabled DataGridHeaderForegroundDisabled
+        ExpanderHeaderDisabledForeground FrameMenuItemForegroundDisabled
+        HyperlinkButtonForegroundDisabled HyperlinkForegroundDisabled
+        RadioButtonForegroundDisabled RepeatButtonForegroundDisabled
+        StatusBarItemForegroundDisabled TextControlForegroundDisabled
+        TextFillColorDisabledBrush TextFillColorLightDisabledBrush
+        TimePickerButtonForegroundDisabled ToggleButtonForegroundDisabled
+        ToggleSwitchContentForegroundDisabled ToggleSwitchKnobFillOffDisabled'
+    Accent = '
+        AccentButtonBackground AccentButtonBackgroundPointerOver AccentButtonBackgroundPressed
+        AccentFillColorDefaultBrush AccentFillColorSecondaryBrush AccentFillColorTertiaryBrush
+        AccentTextFillColorTertiaryBrush CalendarViewSelectedBackground
+        CalendarViewSelectedBorderBrush CalendarViewTodayBackground
+        CheckBoxCheckBackgroundFillChecked CheckBoxCheckBackgroundFillCheckedPointerOver
+        CheckBoxCheckBackgroundFillCheckedPressed CheckBoxCheckBackgroundFillIndeterminate
+        CheckBoxCheckBackgroundFillIndeterminatePointerOver
+        CheckBoxCheckBackgroundFillIndeterminatePressed CheckBoxCheckBackgroundStrokeChecked
+        CheckBoxCheckBackgroundStrokeCheckedPointerOver
+        CheckBoxCheckBackgroundStrokeCheckedPressed CheckBoxCheckBackgroundStrokeIndeterminate
+        CheckBoxCheckBackgroundStrokeIndeterminatePointerOver
+        CheckBoxCheckBackgroundStrokeIndeterminatePressed ComboBoxBorderBrushFocused
+        ComboBoxItemPillFillBrush DatePickerBorderBrushFocused DatePickerFocusedBorderBrush
+        FocusStrokeColorOuterBrush HyperlinkButtonForegroundPressed ListViewItemPillFillBrush
+        NavigationViewSelectionIndicatorForeground ProgressBarForeground
+        ProgressRingForegroundThemeBrush RadioButtonCheckOuterEllipseCheckedFillPointerOver
+        RadioButtonCheckOuterEllipseCheckedFillPressed
+        RadioButtonCheckOuterEllipseCheckedStrokePressed RadioButtonOuterEllipseCheckedFill
+        RadioButtonOuterEllipseCheckedStroke RadioButtonOuterEllipseCheckedStrokePointerOver
+        RatingControlSelectedForeground SliderThumbBackground SliderThumbBackgroundPointerOver
+        TextControlFocusedBorderBrush TextControlSelectionHighlightColor
+        ToggleButtonForegroundChecked ToggleButtonForegroundCheckedPressed ToggleSwitchFillOn
+        ToggleSwitchFillOnPointerOver ToggleSwitchStrokeOn ToggleSwitchStrokeOnPointerOver
+        TreeViewItemSelectionIndicatorForeground'
+    OnAccent = '
+        AccentButtonForeground AccentButtonForegroundPointerOver CheckBoxCheckGlyphForeground
+        CheckBoxCheckGlyphForegroundPressed RadioButtonCheckGlyphFill
+        TextOnAccentFillColorPrimaryBrush TextOnAccentFillColorSelectedTextBrush
+        ToggleSwitchKnobFillOn ToggleSwitchKnobFillOnPointerOver ToggleSwitchKnobFillOnPressed'
+    AccentDim = '
+        ToggleButtonBackgroundChecked ToggleButtonBackgroundCheckedPointerOver
+        ToggleButtonBackgroundCheckedPressed'
+    AccentDark2 = '
+        AccentFillColorSelectedTextBackgroundBrush InfoBarInformationalSeverityIconBackground
+        ListBoxItemBackgroundSelectedPressedThemeBrush
+        ListBoxItemSelectedBackgroundPointerOverThemeBrush
+        ListBoxItemSelectedBackgroundPressedThemeBrush ListBoxItemSelectedBackgroundThemeBrush
+        SystemFillColorAttentionBrush'
+    AccentLight1 = '
+        AccentTextFillColorPrimaryBrush AccentTextFillColorSecondaryBrush
+        DataGridRowSelectedBackgroundThemeBrush HyperlinkButtonForeground
+        HyperlinkButtonForegroundPointerOver HyperlinkForeground
+        HyperlinkForegroundPointerOver ThumbRateForeground'
+    'OnAccent@80' = 'AccentButtonForegroundPressed TextOnAccentFillColorSecondaryBrush'
+    'OnAccent@87' = 'AccentButtonForegroundDisabled TextOnAccentFillColorDisabledBrush'
 }
 
-# Decides what one Fluent theme colour becomes in Darkroom, as '#AARRGGBB', or
-# $null to leave it exactly as Fluent wrote it.
-#
-#   - A key holding 'Accent' is the accent pass's business, never this one's.
-#   - A key in the rules table above takes its token by name.
-#   - Otherwise only Fluent's neutrals move (R = G = B); anything with a hue --
-#     the accent family, caution yellow, status backgrounds -- is left alone.
-#     The neutral's role comes from its key name (fill, stroke or text), its
-#     weight from compositing it over the Fluent ground, and the ladder for the
-#     role turns the weight into a token. The result is always opaque.
-#   - Fully transparent keys stay transparent, and a translucent or pure
-#     near-black (smoke, shadows, ink for light surfaces) is left alone unless
-#     it is a stroke, which becomes Line.
-#
-# -Color takes anything exposing byte A/R/G/B (a WPF Color) or a '#RRGGBB' /
-# '#AARRGGBB' string, so the mapping is testable on a machine with no WPF.
-function Get-SnipDarkroomSurfaceColor {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory, Position = 0)] [AllowEmptyString()] [string]$Key,
-        [Parameter(Mandatory, Position = 1)] $Color,
-        $Palette = (Get-SnipDarkroomPalette)
-    )
+$script:SnipFluentColorTokens = [ordered]@{
+    Mat = 'ControlOnImageFillColorTertiary FocusStrokeColorInner SolidBackgroundFillColorBaseAlt'
+    Chrome = '
+        ApplicationBackgroundColor ApplicationBackgroundColorDark
+        ApplicationBackgroundColorLight ControlFillColorInputActive
+        ControlOnImageFillColorDefault ControlOnImageFillColorDisabled
+        ControlOnImageFillColorSecondary SolidBackgroundFillColorBase
+        SolidBackgroundFillColorSecondary'
+    Panel = '
+        AcrylicBackgroundFillColorDefault CardBackgroundFillColorDefault
+        CardBackgroundFillColorSecondary ControlAltFillColorTertiary ControlFillColorDisabled
+        ControlFillColorTertiary LayerFillColorAlt LayerFillColorDefault
+        LayerOnAcrylicFillColorDefault LayerOnMicaBaseAltFillColorDefault
+        LayerOnMicaBaseAltFillColorTertiary SolidBackgroundFillColorQuarternary
+        SolidBackgroundFillColorTertiary SubtleFillColorTertiary SystemChromeMediumLowColor
+        SystemFillColorAttentionBackground SystemFillColorNeutralBackground'
+    Raised = '
+        ControlAltFillColorQuarternary ControlFillColorDefault
+        LayerOnMicaBaseAltFillColorSecondary SubtleFillColorSecondary
+        SystemFillColorSolidAttentionBackground SystemFillColorSolidNeutralBackground'
+    Hover = 'ControlFillColorSecondary'
+    Line = '
+        CardStrokeColorDefault CardStrokeColorDefaultSolid ControlSolidFillColorDefault
+        ControlStrokeColorDefault ControlStrokeColorForStrongFillWhenOnImage
+        ControlStrokeColorSecondary ControlStrongFillColorDisabled
+        ControlStrongStrokeColorDisabled DividerStrokeColorDefault SurfaceStrokeColorDefault
+        SurfaceStrokeColorFlyout SurfaceStrokeColorInverse'
+    Ink = '
+        ControlLightColor TextFillColorDarkInverse TextFillColorLightPrimary
+        TextFillColorPrimary'
+    Ink2 = 'ControlStrongFillColorLight TextFillColorLightSecondary TextFillColorSecondary'
+    Ink3 = '
+        ControlStrongFillColorDefault ControlStrongStrokeColorDefault DisabledForegroundColor
+        KeyboardFocusBorderColor SystemFillColorNeutral SystemFillColorSolidNeutral
+        TextFillColorLightTertiary TextFillColorTertiary'
+    Disabled = 'GlyphColor TextFillColorDisabled TextFillColorLightDisabled'
+    Accent = 'FocusStrokeColorOuter SystemAccentColorLight2'
+    OnAccent = 'TextOnAccentFillColorPrimary TextOnAccentFillColorSelectedText'
+    AccentDark3 = '
+        SystemAccentColorDark1 SystemAccentColorDark2 SystemAccentColorDark3
+        SystemAccentColorSecondary SystemAccentColorTertiary'
+    AccentDark2 = 'SystemAccentColor SystemAccentColorPrimary'
+    AccentDark1 = 'SystemAccentColorLight1'
+    AccentLight1 = 'SystemAccentColorLight3'
+    'OnAccent@80' = 'TextOnAccentFillColorSecondary'
+    'OnAccent@87' = 'TextOnAccentFillColorDisabled'
+}
 
-    if ($Key -like '*Accent*') { return $null }
-    $channels = Get-SnipColorChannels -Color $Color
-
-    $token = $null
-    foreach ($rule in $script:SnipDarkroomKeyRules) {
-        if ($Key -match "^(?:$($rule.Pattern))(?:Brush)?$") {
-            $token = $rule.Token
-            break
-        }
-    }
-
-    if ($null -eq $token) {
-        if ($channels.A -eq 0) { return $null }
-        if ($channels.R -ne $channels.G -or $channels.G -ne $channels.B) { return $null }
-
-        $role = if ($Key -match 'Background') {
-            'Fill'
-        } elseif ($Key -match 'Stroke|Border|Divider|Separator') {
-            'Stroke'
-        } elseif ($Key -match 'Foreground|TextFill|Glyph|Placeholder|Caret') {
-            'Text'
-        } else { 'Fill' }
-
-        $ground = [int]$script:SnipFluentGroundLevel
-        $level = [int]$channels.R
-        $opacity = $channels.A / 255.0
-        # Near-black washes (smoke, shadows, ink meant for light surfaces) sit
-        # well below the ground; dark translucent surfaces such as the focused
-        # text box (#B31E1E1E) sit just under it and still map.
-        $nearBlack = $level -lt ($ground / 2) -and ($channels.A -lt 255 -or $level -eq 0)
-        if ($nearBlack -and $role -ne 'Stroke') { return $null }
-
-        $weight = $opacity * $level + (1.0 - $opacity) * $ground
-        foreach ($rung in $script:SnipDarkroomLadders[$role]) {
-            if ($weight -lt [double]$rung[0]) {
-                $token = [string]$rung[1]
-                break
-            }
-        }
-    }
-    if ($null -eq $token) { return $null }
-
-    $target = Get-SnipColorChannels -Color $Palette.$token
-    $replacement = '#{0:X2}{1:X2}{2:X2}{3:X2}' -f $target.A, $target.R, $target.G, $target.B
-    if ($replacement -eq $channels.Hex) { return $null }
-    $replacement
+$script:SnipFluentGradientTokens = [ordered]@{
+    ButtonBorderBrush = 'Line Line'
+    ButtonBorderBrushPointerOver = 'Line Line'
+    CircleElevationBorderBrush = 'Line Line'
+    ComboBoxBorderBrush = 'Line Line'
+    ComboBoxBorderBrushPointerOver = 'Line Line'
+    ControlElevationBorderBrush = 'Line Line'
+    MenuPopupBrush = 'Ink - Ink'
+    TextControlBorderBrush = 'Ink3 Line'
+    TextControlBorderBrushFocused = 'Accent -'
+    TextControlBorderBrushPointerOver = 'Ink3 Line'
+    TextControlElevationBorderBrush = 'Ink3 Line'
+    TextControlElevationBorderFocusedBrush = 'Accent -'
 }
 
 # The annotation swatches, in the order the editor offers them. Coral is the
@@ -2412,19 +4805,6 @@ function Get-SnipTrayMenuPalette {
     }
 }
 
-# The accent family, darkest to lightest. Windows derives six tints either side
-# of the base and every Fluent accent key is one of these seven; keeping them in
-# ladder order is what lets the swap below move a whole family by index.
-$script:SnipAccentVariantOrder = @(
-    'Dark3', 'Dark2', 'Dark1', 'Base', 'Light1', 'Light2', 'Light3')
-
-# The Fluent keys that paint ink *on* an accent fill rather than the fill itself.
-# Their value is not an accent colour -- it is the black or white Windows picked
-# to read against the accent -- so they are matched by name, not by value.
-$script:SnipOnAccentInkKeyPrefixes = @(
-    'TextOnAccentFillColor'
-    'AccentButtonForeground')
-
 # Mixes a colour toward white or black by -Amount, which is how the Windows
 # accent tints are derived: Light1/2/3 are the base mixed with white at
 # 20 / 40 / 60 %, and Dark1/2/3 the same mix with black. Alpha rides along
@@ -2481,103 +4861,6 @@ function Get-SnipAccentPalette {
     }
     $palette['OnAccent'] = Get-SnipColorChannels -Color $OnAccent
     [pscustomobject]$palette
-}
-
-# Builds the lookup that turns one accent family into another.
-#
-# -Source is the family being replaced: variant name -> colour, normally the
-# Windows accent and its six tints. Every colour Fluent baked into its accent
-# keys is one of those seven values, so recognising them by value finds every
-# accent use in the theme without a hand-maintained list of resource keys.
-#
-# -Anchor names the source variant the theme is currently using as its primary
-# accent fill: stock Fluent picks Dark1 in Light mode and Light2 in Dark mode so
-# that its own ink reads against it. The ladder is shifted so that variant lands
-# on the cyan base, and the rest of the family keeps its relative position and
-# clamps at the ends. That is what makes the Copy & close button the same cyan
-# whichever Windows accent is set, while the tints around it stay ordered the way
-# Fluent expects -- a straight variant-for-variant swap would instead hand the
-# primary button a pale or a dark tint depending on which variant Fluent fills with.
-function Get-SnipAccentMap {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory)] $Source,
-        $Palette = (Get-SnipAccentPalette),
-        [string]$Anchor = 'Base'
-    )
-
-    $order = $script:SnipAccentVariantOrder
-    $baseIndex = [array]::IndexOf($order, 'Base')
-    $anchorIndex = [array]::IndexOf($order, $Anchor)
-    if ($anchorIndex -lt 0) { $anchorIndex = $baseIndex }
-    $shift = $baseIndex - $anchorIndex
-
-    $variants = [ordered]@{}
-    $colors = [ordered]@{}
-    foreach ($name in $order) {
-        $value = $null
-        if ($Source -is [System.Collections.IDictionary]) {
-            if ($Source.Contains($name)) { $value = $Source[$name] }
-        } elseif ($null -ne $Source -and $null -ne $Source.psobject.Properties[$name]) {
-            $value = $Source.$name
-        }
-        if ($null -eq $value) { continue }
-        $index = [array]::IndexOf($order, $name) + $shift
-        if ($index -lt 0) {
-            $index = 0
-        } elseif ($index -ge $order.Count) {
-            $index = $order.Count - 1
-        }
-        $target = $Palette.($order[$index])
-        $variants[$name] = $target
-        $from = (Get-SnipColorChannels -Color $value).Rgb
-        if (-not $colors.Contains($from)) { $colors[$from] = $target }
-    }
-    # The ink rides in the same table so a caller needs one object, not two.
-    $variants['OnAccent'] = $Palette.OnAccent
-
-    [pscustomobject]@{
-        Anchor = $order[$anchorIndex]
-        Shift = $shift
-        Variants = $variants
-        Colors = $colors
-    }
-}
-
-# Decides what one themed colour becomes under an accent swap, and returns
-# $null when it becomes nothing -- which is the answer for every neutral in the
-# dictionary, so a caller can walk thousands of keys and touch only the accent.
-#
-# Alpha always survives: Fluent tints many accent keys down to a wash, and
-# replacing the colour without keeping the transparency would turn a hover
-# highlight into a solid block.
-function Get-SnipAccentReplacement {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory, Position = 0)] [AllowEmptyString()] [string]$Key,
-        [Parameter(Mandatory, Position = 1)] $Color,
-        [Parameter(Mandatory)] $Map
-    )
-
-    $channels = Get-SnipColorChannels -Color $Color
-    $target = $null
-    foreach ($prefix in $script:SnipOnAccentInkKeyPrefixes) {
-        if ($Key.StartsWith($prefix, [StringComparison]::Ordinal)) {
-            $target = $Map.Variants['OnAccent']
-            break
-        }
-    }
-    if ($null -eq $target) {
-        $table = $Map.Colors
-        if ($table -is [System.Collections.IDictionary] -and $table.Contains($channels.Rgb)) {
-            $target = $table[$channels.Rgb]
-        }
-    }
-    if ($null -eq $target) { return $null }
-
-    $replacement = '#{0:X2}{1:X2}{2:X2}{3:X2}' -f $channels.A, $target.R, $target.G, $target.B
-    if ($replacement -eq $channels.Hex) { return $null }
-    $replacement
 }
 
 function Get-SnipDefaultSettings {
@@ -2833,51 +5116,6 @@ function Sort-SnipMonitorDescriptors {
     }
 }
 
-function Get-SnipSizeChipPlacement {
-    # Places the live "W x H px" chip against the bottom-right corner of the drag
-    # rectangle, which is the corner the pointer is dragging, and flips it inside
-    # the monitor when the chip would otherwise be clipped. Everything is in the
-    # owning overlay's local DIPs.
-    #
-    # Preference order: just below the rectangle, then just above it, then tucked
-    # inside its bottom edge for a selection that already fills the monitor.
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory)] [double]$RectX,
-        [Parameter(Mandatory)] [double]$RectY,
-        [Parameter(Mandatory)] [double]$RectWidth,
-        [Parameter(Mandatory)] [double]$RectHeight,
-        [Parameter(Mandatory)] [double]$ChipWidth,
-        [Parameter(Mandatory)] [double]$ChipHeight,
-        [Parameter(Mandatory)] [double]$MonitorWidth,
-        [Parameter(Mandatory)] [double]$MonitorHeight,
-        [double]$Gap = 8
-    )
-
-    $rectBottom = $RectY + $RectHeight
-    $below = $rectBottom + $Gap
-    $above = $RectY - $ChipHeight - $Gap
-    $edge = 'Below'
-    $y = $below
-    if ($below + $ChipHeight -gt $MonitorHeight) {
-        if ($above -ge 0) {
-            $y = $above
-            $edge = 'Above'
-        } else {
-            $y = $rectBottom - $ChipHeight - $Gap
-            $edge = 'Inside'
-        }
-    }
-    $x = $RectX + $RectWidth - $ChipWidth
-    $maxX = [math]::Max(0.0, $MonitorWidth - $ChipWidth)
-    $maxY = [math]::Max(0.0, $MonitorHeight - $ChipHeight)
-    [pscustomobject][ordered]@{
-        X = [double][math]::Max(0.0, [math]::Min($maxX, $x))
-        Y = [double][math]::Max(0.0, [math]::Min($maxY, $y))
-        Edge = $edge
-    }
-}
-
 function Test-SnipOverlayIdleTimeout {
     # The Smart overlay is a modal, always-on-top, full-desktop surface. If
     # something steals the foreground away from it — a UAC prompt, a session
@@ -2902,24 +5140,31 @@ function Test-SnipOverlayIdleTimeout {
     ($NowUtc - $LastInputUtc) -ge $Timeout
 }
 
-# Remote sessions (RDP, Citrix ICA/HDX) ship every repaint over the wire, so
-# the overlay runs a leaner mode there: no guides, and redraws capped at about
-# 30 Hz and only when the pointer reaches a different pixel. See
-# Get-SnipOverlayRedrawDecision.
-$script:SnipRemoteRedrawInterval = [timespan]::FromMilliseconds(33)
+# Remote sessions (RDP, Citrix ICA/HDX) ship every changed pixel over the
+# wire, so the overlay runs leaner there: no guides, a loupe that waits for
+# the pointer to rest, and a dimmer left whole during a drag. Frames are
+# capped at 30 a second in every session (SnipFrameGate).
 $script:SnipOverlayLoggedMode = $null
 
 function Test-SnipRemoteSession {
-    # True when this process draws into a remote desktop session.
-    # SNIPIT_REMOTE_SESSION=1 / 0 forces the answer either way (the suite, and a
-    # user who wants the full overlay on a fast LAN session or the lean one
-    # locally); anything else falls through to the system's own answer, which is
-    # GetSystemMetrics(SM_REMOTESESSION) and covers Citrix as well as RDP.
+    # True when this process draws into a remote session. The first check that
+    # answers wins:
+    #   1. SNIPIT_REMOTE_SESSION=1 / 0 forces either answer (the suite, and a
+    #      user who wants the full overlay on a fast LAN session, or the lean
+    #      one locally); anything else falls through.
+    #   2. SESSIONNAME starts with ICA- or RDP-.
+    #   3. GetSystemMetrics(SM_REMOTESESSION). It can miss single-session
+    #      Citrix desktop VDAs, which is why 2 comes first.
+    #   4. WPF render tier 0 (no usable GPU, so every frame is software
+    #      rendered): a weak hint, but the lean overlay suits it either way.
+    # Each probe is injectable; one that throws or returns nothing is skipped.
     [CmdletBinding()]
     [OutputType([bool])]
     param(
         [AllowNull()] [AllowEmptyString()] [string]$Override = $env:SNIPIT_REMOTE_SESSION,
-        [scriptblock]$Probe = { [System.Windows.Forms.SystemInformation]::TerminalServerSession }
+        [AllowNull()] [AllowEmptyString()] [string]$SessionName = $env:SESSIONNAME,
+        [scriptblock]$Probe = { [System.Windows.Forms.SystemInformation]::TerminalServerSession },
+        [scriptblock]$RenderTier = { [System.Windows.Media.RenderCapability]::Tier -shr 16 }
     )
 
     if (-not [string]::IsNullOrWhiteSpace($Override)) {
@@ -2927,44 +5172,18 @@ function Test-SnipRemoteSession {
         if ($value -match '^(?:1|true|yes|on)$') { return $true }
         if ($value -match '^(?:0|false|no|off)$') { return $false }
     }
-    try {
-        $output = @(& $Probe)
-        return ($output.Count -gt 0 -and [bool]$output[-1])
-    } catch {
-        return $false
+    $ask = {
+        param([scriptblock]$Check)
+        try {
+            $output = @(& $Check)
+            if ($output.Count -gt 0) { $output[-1] } else { $null }
+        } catch { $null }
     }
-}
-
-function Get-SnipOverlayRedrawDecision {
-    # Pure: what a render tick with pointer work queued should do.
-    #   Render  draw now
-    #   Skip    nothing visible would change; drop the queued work
-    #   Defer   too soon after the last frame; keep the work for a later tick
-    # Locally every tick renders, exactly as before. In a remote session a tick
-    # renders only when the pointer is on a different physical pixel from the
-    # last frame and at least -MinInterval has passed. A state change (a drag
-    # starting or ending) always renders, so the marquee never lags the button.
-    [CmdletBinding()]
-    [OutputType([string])]
-    param(
-        [bool]$RemoteSession = $false,
-        $Point,
-        $LastPoint,
-        [bool]$StateChanged = $false,
-        [datetime]$NowUtc = [datetime]::UtcNow,
-        [datetime]$LastRenderUtc = [datetime]::MinValue,
-        [timespan]$MinInterval = $script:SnipRemoteRedrawInterval
-    )
-
-    if (-not $RemoteSession -or $StateChanged -or
-        $null -eq $Point -or $null -eq $LastPoint) {
-        return 'Render'
-    }
-    if ([int]$Point.X -eq [int]$LastPoint.X -and [int]$Point.Y -eq [int]$LastPoint.Y) {
-        return 'Skip'
-    }
-    if (($NowUtc - $LastRenderUtc) -lt $MinInterval) { return 'Defer' }
-    'Render'
+    if (-not [string]::IsNullOrWhiteSpace($SessionName) -and
+        $SessionName.Trim() -match '^(?:ICA|RDP)-') { return $true }
+    if ([bool](& $ask $Probe)) { return $true }
+    $tier = & $ask $RenderTier
+    $null -ne $tier -and [int]$tier -eq 0
 }
 
 function Write-SnipOverlaySessionMode {
@@ -2977,66 +5196,12 @@ function Write-SnipOverlaySessionMode {
     if ($script:SnipOverlayLoggedMode -eq $mode) { return $false }
     $script:SnipOverlayLoggedMode = $mode
     $message = if ($RemoteSession) {
-        'Smart overlay: remote session mode (guides off, redraw at most ~30 Hz on pixel change).'
+        'Smart overlay: remote session mode (guides off, loupe on pause, dimmer whole while dragging).'
     } else {
         'Smart overlay: local session mode.'
     }
     try { Write-SnipDiag -Message $message } catch {}
     $true
-}
-
-function Get-SnipSizeChipText {
-    # Pure: the size chip's label, whole physical pixels, e.g. "572 × 224".
-    [CmdletBinding()]
-    [OutputType([string])]
-    param(
-        [Parameter(Mandatory)] [double]$Width,
-        [Parameter(Mandatory)] [double]$Height
-    )
-    '{0} {1} {2}' -f [int]$Width, [char]0x00D7, [int]$Height
-}
-
-function Get-SnipPixelHex {
-    # Pure: '#RRGGBB' for the loupe readout.
-    [CmdletBinding()]
-    [OutputType([string])]
-    param(
-        [Parameter(Mandatory)] [int]$R,
-        [Parameter(Mandatory)] [int]$G,
-        [Parameter(Mandatory)] [int]$B
-    )
-    '#{0:X2}{1:X2}{2:X2}' -f ($R -band 0xFF), ($G -band 0xFF), ($B -band 0xFF)
-}
-
-function Get-SnipBitmapSourcePixel {
-    # Reads one pixel of a WPF BitmapSource as R, G, B and '#RRGGBB'. Formats
-    # other than the 32 bpp BGR family are converted first. Returns $null when
-    # the point is outside the source.
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory)] [System.Windows.Media.Imaging.BitmapSource]$Source,
-        [Parameter(Mandatory)] [int]$X,
-        [Parameter(Mandatory)] [int]$Y
-    )
-
-    if ($X -lt 0 -or $Y -lt 0 -or $X -ge $Source.PixelWidth -or $Y -ge $Source.PixelHeight) {
-        return $null
-    }
-    $formats = [System.Windows.Media.PixelFormats]
-    $readable = $Source
-    if ($Source.Format -ne $formats::Bgra32 -and $Source.Format -ne $formats::Pbgra32 -and
-        $Source.Format -ne $formats::Bgr32) {
-        $readable = [System.Windows.Media.Imaging.FormatConvertedBitmap]::new(
-            $Source, $formats::Bgra32, $null, 0)
-    }
-    $pixel = [byte[]]::new(4)
-    $readable.CopyPixels([System.Windows.Int32Rect]::new($X, $Y, 1, 1), $pixel, 4, 0)
-    [pscustomobject][ordered]@{
-        R = [int]$pixel[2]
-        G = [int]$pixel[1]
-        B = [int]$pixel[0]
-        Hex = Get-SnipPixelHex -R $pixel[2] -G $pixel[1] -B $pixel[0]
-    }
 }
 
 function Get-SnipMonitorLayouts {
@@ -3151,84 +5316,6 @@ function Get-SnipMonitorLayouts {
     $layouts
 }
 
-function Get-SnipOverlayIntersections {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory)] $Rectangle,
-        [Parameter(Mandatory)] [object[]]$MonitorLayouts
-    )
-
-    if ($null -eq $Rectangle) {
-        throw [ArgumentNullException]::new('Rectangle')
-    }
-    foreach ($propertyName in 'X','Y','Width','Height') {
-        if ($null -eq $Rectangle.PSObject.Properties[$propertyName]) {
-            throw [ArgumentException]::new(
-                "Selection rectangle is missing '$propertyName'.", 'Rectangle')
-        }
-    }
-    try {
-        $rectangleX = [double]$Rectangle.X
-        $rectangleY = [double]$Rectangle.Y
-        $rectangleWidth = [double]$Rectangle.Width
-        $rectangleHeight = [double]$Rectangle.Height
-    } catch {
-        throw [ArgumentException]::new(
-            'Selection rectangle contains a non-numeric coordinate or size.',
-            'Rectangle', $_.Exception)
-    }
-    if (-not [double]::IsFinite($rectangleX) -or
-        -not [double]::IsFinite($rectangleY) -or
-        -not [double]::IsFinite($rectangleWidth) -or
-        -not [double]::IsFinite($rectangleHeight)) {
-        throw [ArgumentException]::new(
-            'Selection rectangle coordinates and size must be finite.', 'Rectangle')
-    }
-    if ($rectangleWidth -le 0 -or $rectangleHeight -le 0) { return }
-
-    $rectangleRight = $rectangleX + $rectangleWidth
-    $rectangleBottom = $rectangleY + $rectangleHeight
-    foreach ($layout in @($MonitorLayouts)) {
-        if ($null -eq $layout) { continue }
-        foreach ($propertyName in 'Id','Index','PhysicalX','PhysicalY',
-            'PhysicalWidth','PhysicalHeight','ScaleX','ScaleY') {
-            if ($null -eq $layout.PSObject.Properties[$propertyName]) {
-                throw [ArgumentException]::new(
-                    "Monitor layout is missing '$propertyName'.", 'MonitorLayouts')
-            }
-        }
-
-        $left = [math]::Max($rectangleX, [double]$layout.PhysicalX)
-        $top = [math]::Max($rectangleY, [double]$layout.PhysicalY)
-        $right = [math]::Min(
-            $rectangleRight,
-            [double]$layout.PhysicalX + [double]$layout.PhysicalWidth)
-        $bottom = [math]::Min(
-            $rectangleBottom,
-            [double]$layout.PhysicalY + [double]$layout.PhysicalHeight)
-        if ($right -le $left -or $bottom -le $top) { continue }
-
-        $localPhysicalX = $left - [double]$layout.PhysicalX
-        $localPhysicalY = $top - [double]$layout.PhysicalY
-        $physicalWidth = $right - $left
-        $physicalHeight = $bottom - $top
-        [pscustomobject][ordered]@{
-            MonitorId = [string]$layout.Id
-            MonitorIndex = [int]$layout.Index
-            PhysicalX = $left
-            PhysicalY = $top
-            PhysicalWidth = $physicalWidth
-            PhysicalHeight = $physicalHeight
-            LocalPhysicalX = $localPhysicalX
-            LocalPhysicalY = $localPhysicalY
-            DipX = $localPhysicalX / [double]$layout.ScaleX
-            DipY = $localPhysicalY / [double]$layout.ScaleY
-            DipWidth = $physicalWidth / [double]$layout.ScaleX
-            DipHeight = $physicalHeight / [double]$layout.ScaleY
-        }
-    }
-}
-
 function Get-SnipExportRectangle {
     # Resolves the source-pixel rectangle an export (Copy/Save) must cover.
     # No crop -> the whole bitmap; a crop -> the same clamp Get-SnipCropRectangle
@@ -3259,40 +5346,6 @@ function Get-SnipExportRectangle {
         -SourceWidth $Width -SourceHeight $Height -Preset 'Free'
     if ($null -eq $clamped) { return $fullSource }
     $clamped
-}
-
-function ConvertTo-SnipCropLocalRect {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory)] $Rectangle,
-        [Parameter(Mandatory)] $Crop
-    )
-
-    if ($Rectangle.Width -le 0 -or $Rectangle.Height -le 0 -or
-        $Crop.Width -le 0 -or $Crop.Height -le 0) {
-        return $null
-    }
-
-    $intersectionLeft = [math]::Max([double]$Rectangle.X, [double]$Crop.X)
-    $intersectionTop = [math]::Max([double]$Rectangle.Y, [double]$Crop.Y)
-    $intersectionRight = [math]::Min(
-        [double]$Rectangle.X + [double]$Rectangle.Width,
-        [double]$Crop.X + [double]$Crop.Width
-    )
-    $intersectionBottom = [math]::Min(
-        [double]$Rectangle.Y + [double]$Rectangle.Height,
-        [double]$Crop.Y + [double]$Crop.Height
-    )
-    if ($intersectionRight -le $intersectionLeft -or $intersectionBottom -le $intersectionTop) {
-        return $null
-    }
-
-    [pscustomobject][ordered]@{
-        X = $intersectionLeft - [double]$Crop.X
-        Y = $intersectionTop - [double]$Crop.Y
-        Width = $intersectionRight - $intersectionLeft
-        Height = $intersectionBottom - $intersectionTop
-    }
 }
 
 function Resolve-PreviewKeyCommand {
@@ -3886,6 +5939,40 @@ function Invoke-SnipPreviewTransfer {
     }
 }
 
+# Asks a surface to close with -Result: through its Close scriptblock, or its
+# Close() method with RequestedResult set first. $false when it has neither.
+function Close-SnipSurfaceObject {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] $Surface, [Parameter(Mandatory)] [string]$Result)
+
+    $closeProperty = $Surface.PSObject.Properties['Close']
+    if ($null -ne $closeProperty -and $closeProperty.Value -is [scriptblock]) {
+        & $closeProperty.Value $Result
+        return $true
+    }
+    if ($null -eq $Surface.PSObject.Methods['Close']) { return $false }
+    $requestedProperty = $Surface.PSObject.Properties['RequestedResult']
+    if ($null -ne $requestedProperty) { $requestedProperty.Value = $Result }
+    $Surface.Close()
+    $true
+}
+
+# Promotes the pending request and pumps it, or with none pending leaves the
+# coordinator in -IdlePhase.
+function Start-SnipPendingRequest {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] $Coordinator, [string]$IdlePhase = 'Idle')
+
+    if ($null -eq $Coordinator.PendingRequest) {
+        $Coordinator.Phase = $IdlePhase
+        return
+    }
+    $Coordinator.ActiveRequest = $Coordinator.PendingRequest
+    $Coordinator.PendingRequest = $null
+    $Coordinator.Phase = 'CaptureStarting'
+    Send-SnipCapturePump -Coordinator $Coordinator
+}
+
 function Set-SnipAuxiliarySurface {
     [CmdletBinding()]
     param(
@@ -3901,14 +5988,7 @@ function Set-SnipAuxiliarySurface {
         $closeResult = if ($Coordinator.ShutdownRequested -or
             $Coordinator.Phase -eq 'ShuttingDown') { 'Shutdown' } else { 'Preempted' }
         try {
-            $closeProperty = $Surface.PSObject.Properties['Close']
-            if ($null -ne $closeProperty -and $closeProperty.Value -is [scriptblock]) {
-                & $closeProperty.Value $closeResult
-            } elseif ($null -ne $Surface.PSObject.Methods['Close']) {
-                $requestedProperty = $Surface.PSObject.Properties['RequestedResult']
-                if ($null -ne $requestedProperty) { $requestedProperty.Value = $closeResult }
-                $Surface.Close()
-            }
+            [void](Close-SnipSurfaceObject -Surface $Surface -Result $closeResult)
         } catch {
             $Coordinator.LastError = $_
         }
@@ -3953,16 +6033,8 @@ function Close-SnipActiveSurface {
         Invoke-SnipCancelDelay -Coordinator $Coordinator
         $Coordinator.LastResult = $Result
         $Coordinator.ActiveRequest = $null
-        if ($null -ne $Coordinator.PendingRequest) {
-            $Coordinator.ActiveRequest = $Coordinator.PendingRequest
-            $Coordinator.PendingRequest = $null
-            $Coordinator.Phase = 'CaptureStarting'
-            Send-SnipCapturePump -Coordinator $Coordinator
-        } elseif ($Result -eq 'Shutdown') {
-            $Coordinator.Phase = 'ShuttingDown'
-        } else {
-            $Coordinator.Phase = 'Idle'
-        }
+        Start-SnipPendingRequest -Coordinator $Coordinator `
+            -IdlePhase $(if ($Result -eq 'Shutdown') { 'ShuttingDown' } else { 'Idle' })
         return $true
     }
 
@@ -3975,14 +6047,7 @@ function Close-SnipActiveSurface {
 
     $Coordinator.SurfaceCloseRequested = $true
     try {
-        $closeProperty = $surface.PSObject.Properties['Close']
-        if ($null -ne $closeProperty -and $closeProperty.Value -is [scriptblock]) {
-            & $closeProperty.Value $Result
-        } elseif ($null -ne $surface.PSObject.Methods['Close']) {
-            $requestedProperty = $surface.PSObject.Properties['RequestedResult']
-            if ($null -ne $requestedProperty) { $requestedProperty.Value = $Result }
-            $surface.Close()
-        } else {
+        if (-not (Close-SnipSurfaceObject -Surface $surface -Result $Result)) {
             $Coordinator.SurfaceCloseRequested = $false
             return $false
         }
@@ -4047,15 +6112,7 @@ function Complete-SnipSurface {
         Send-SnipCapturePump -Coordinator $Coordinator
         return
     }
-
-    if ($null -ne $Coordinator.PendingRequest) {
-        $Coordinator.ActiveRequest = $Coordinator.PendingRequest
-        $Coordinator.PendingRequest = $null
-        $Coordinator.Phase = 'CaptureStarting'
-        Send-SnipCapturePump -Coordinator $Coordinator
-    } else {
-        $Coordinator.Phase = 'Idle'
-    }
+    Start-SnipPendingRequest -Coordinator $Coordinator
 }
 
 function Stop-SnipCaptureCoordinator {
@@ -4087,15 +6144,8 @@ function Invoke-SnipCapturePump {
     if ($Coordinator.ShutdownRequested) { return }
 
     if ($Coordinator.Phase -eq 'Recovering') {
-        if ($null -ne $Coordinator.PendingRequest) {
-            $Coordinator.ActiveRequest = $Coordinator.PendingRequest
-            $Coordinator.PendingRequest = $null
-            $Coordinator.Phase = 'CaptureStarting'
-            Send-SnipCapturePump -Coordinator $Coordinator
-        } else {
-            $Coordinator.ActiveRequest = $null
-            $Coordinator.Phase = 'Idle'
-        }
+        $Coordinator.ActiveRequest = $null
+        Start-SnipPendingRequest -Coordinator $Coordinator
         return
     }
     if ($Coordinator.Phase -ne 'CaptureStarting' -or
@@ -4405,157 +6455,6 @@ $script:SnipEmbeddedXaml = [ordered]@{
       </StatusBar>
     </Border>
 
-    <Grid x:Name="HiddenLegacyControls" Visibility="Collapsed">
-      <StackPanel x:Name="DragHeader">
-        <TextBlock x:Name="BrandZoomText"/>
-      </StackPanel>
-      <Border x:Name="ActionsIsland"><StackPanel x:Name="ActionsPanel"/></Border>
-      <Border x:Name="ToolDock"><StackPanel x:Name="ToolPanel"/></Border>
-      <StackPanel x:Name="ColorBar"/>
-      <Button x:Name="ClearBtn"/>
-      <Button x:Name="NewBtn"/>
-      <ToggleButton x:Name="RectBtn"/>
-      <ToggleButton x:Name="ArrowBtn"/>
-    </Grid>
-  </Grid>
-</Window>
-
-'@
-    SmartOverlay = @'
-<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
-        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        WindowStyle="None" AllowsTransparency="True" Background="Transparent"
-        Topmost="True" ShowInTaskbar="False" ResizeMode="NoResize"
-        ShowActivated="True" Cursor="Cross" UseLayoutRounding="True"
-        SnapsToDevicePixels="True">
-  <!-- The overlay is deliberately the one chromeless window: it has to cover the
-       desktop edge to edge. Everything on it is opaque Darkroom chrome on the
-       Snip* tokens, with no effects, shadows or animations, so it survives a
-       Citrix or RDP session that repaints by the rectangle. -->
-  <Grid ClipToBounds="True">
-    <Image x:Name="BgImage" Stretch="Fill"
-           RenderOptions.BitmapScalingMode="NearestNeighbor"/>
-    <Rectangle x:Name="Dimmer" Fill="#66000000"/>
-    <Canvas x:Name="OverlayCanvas">
-      <!-- Guides: 1 DIP cyan hairlines through the pointer, the corner being
-           dragged. Partly transparent so they read as an aid, not a glare line.
-           Off in a remote session. -->
-      <Rectangle x:Name="GuideH" Height="1" Opacity="0.55"
-                 Fill="{DynamicResource SnipAccentBrush}"
-                 SnapsToDevicePixels="True" IsHitTestVisible="False"
-                 Visibility="Collapsed"/>
-      <Rectangle x:Name="GuideV" Width="1" Opacity="0.55"
-                 Fill="{DynamicResource SnipAccentBrush}"
-                 SnapsToDevicePixels="True" IsHitTestVisible="False"
-                 Visibility="Collapsed"/>
-      <!-- 1 px dark keyline just outside each cyan marquee: cyan alone is
-           1.8:1 on white content, the keyline keeps the edge >= 3:1 on any. -->
-      <Rectangle x:Name="HoverOutline" StrokeThickness="1" Stroke="#CC000000"
-                 SnapsToDevicePixels="True" IsHitTestVisible="False"
-                 Visibility="Collapsed"/>
-      <Rectangle x:Name="DragOutline" StrokeThickness="1" Stroke="#CC000000"
-                 SnapsToDevicePixels="True" IsHitTestVisible="False"
-                 Visibility="Collapsed"/>
-      <!-- The marquees are unfilled: the dimmer is cut out under them, so the
-           pixels inside are exactly the ones that will be captured. -->
-      <Rectangle x:Name="HoverRect" StrokeThickness="2"
-                 Stroke="{DynamicResource SnipAccentBrush}"
-                 SnapsToDevicePixels="True" IsHitTestVisible="False"
-                 Visibility="Collapsed"/>
-      <Rectangle x:Name="DragRect" StrokeThickness="2"
-                 Stroke="{DynamicResource SnipAccentBrush}"
-                 SnapsToDevicePixels="True" IsHitTestVisible="False"
-                 Visibility="Collapsed"/>
-      <!-- Live selection size, "572 x 224" in bold tabular figures on a solid
-           cyan chip. Lives on the Canvas because it tracks the drag corner. -->
-      <Border x:Name="SizeChip" Height="22" Padding="7,0" CornerRadius="4"
-              Background="{DynamicResource SnipAccentBrush}"
-              SnapsToDevicePixels="True" IsHitTestVisible="False"
-              Visibility="Collapsed" AutomationProperties.Name="Selection size">
-        <TextBlock x:Name="SizeChipText" FontSize="12" FontWeight="Bold"
-                   Typography.NumeralAlignment="Tabular"
-                   VerticalAlignment="Center"
-                   Foreground="{DynamicResource SnipOnAccentBrush}"
-                   Text="0 &#215; 0"/>
-      </Border>
-      <!-- Pixel loupe: 15 source pixels at 8x, nearest neighbour, in a 120 DIP
-           viewport (see Get-LoupeMagnification), with a readout strip under it.
-           The centre source pixel covers 56..64; its cyan outline sits just
-           outside that cell with a dark keyline outside the cyan, the same
-           treatment as the marquee, so it holds >= 3:1 on any pixel. -->
-      <Border x:Name="LoupeBorder" Width="122" Height="144" CornerRadius="6"
-              Background="{DynamicResource SnipChromeBrush}"
-              BorderBrush="{DynamicResource SnipLineBrush}"
-              BorderThickness="1" SnapsToDevicePixels="True"
-              IsHitTestVisible="False" Visibility="Collapsed"
-              AutomationProperties.Name="Pixel loupe">
-        <Grid>
-          <Grid.Clip>
-            <RectangleGeometry Rect="0,0,120,142" RadiusX="5" RadiusY="5"/>
-          </Grid.Clip>
-          <Grid.RowDefinitions>
-            <RowDefinition Height="120"/>
-            <RowDefinition Height="22"/>
-          </Grid.RowDefinitions>
-          <Grid x:Name="LoupeViewport" Width="120" Height="120" ClipToBounds="True">
-            <Image x:Name="LoupeImage" Stretch="Fill"
-                   RenderOptions.BitmapScalingMode="NearestNeighbor"/>
-            <Path x:Name="LoupeGrid" StrokeThickness="1" Opacity="0.22"
-                  Stroke="{DynamicResource SnipMatBrush}"/>
-            <Rectangle x:Name="LoupeCentreHalo" Width="14" Height="14"
-                       Margin="53,53,0,0" Stroke="#CC000000" StrokeThickness="1"
-                       HorizontalAlignment="Left" VerticalAlignment="Top"/>
-            <Rectangle x:Name="LoupeCentreCell" Width="12" Height="12"
-                       Margin="54,54,0,0" StrokeThickness="2"
-                       Stroke="{DynamicResource SnipAccentBrush}"
-                       HorizontalAlignment="Left" VerticalAlignment="Top"/>
-          </Grid>
-          <Grid x:Name="LoupeReadout" Grid.Row="1"
-                Background="{DynamicResource SnipChromeBrush}">
-            <TextBlock x:Name="LoupeText" Margin="8,0,0,0" FontSize="11"
-                       FontWeight="SemiBold" Typography.NumeralAlignment="Tabular"
-                       HorizontalAlignment="Left" VerticalAlignment="Center"
-                       Foreground="{DynamicResource SnipInkBrush}"/>
-            <StackPanel Orientation="Horizontal" Margin="0,0,8,0"
-                        HorizontalAlignment="Right" VerticalAlignment="Center">
-              <Border x:Name="LoupeSwatch" Width="10" Height="10" CornerRadius="2"
-                      Margin="0,0,5,0" BorderThickness="1"
-                      BorderBrush="{DynamicResource SnipInk3Brush}"
-                      VerticalAlignment="Center"/>
-              <TextBlock x:Name="LoupeHexText" FontSize="11" FontWeight="SemiBold"
-                         Typography.NumeralAlignment="Tabular"
-                         VerticalAlignment="Center"
-                         Foreground="{DynamicResource SnipInkBrush}"/>
-            </StackPanel>
-          </Grid>
-        </Grid>
-      </Border>
-    </Canvas>
-    <!-- Instruction pill, bottom centre of the pointer's monitor, before a drag.
-         Only keys that do something are named: Esc cancels (so do right-click
-         and Alt+F4). -->
-    <Border x:Name="HintBorder" HorizontalAlignment="Center"
-            VerticalAlignment="Bottom" Margin="0,0,0,24" Height="32"
-            Padding="12,0" CornerRadius="6" SnapsToDevicePixels="True"
-            Background="{DynamicResource SnipChromeBrush}"
-            BorderBrush="{DynamicResource SnipLineBrush}"
-            BorderThickness="1" IsHitTestVisible="False"
-            AutomationProperties.Name="Smart capture hint: drag a region or click a window, Esc to cancel">
-      <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-        <TextBlock x:Name="HintText" FontSize="12" VerticalAlignment="Center"
-                   Foreground="{DynamicResource SnipInkBrush}"
-                   Text="Drag a region or click a window"/>
-        <Border x:Name="HintCancelKey" Margin="12,0,6,0" Padding="5,0,5,1"
-                CornerRadius="3" BorderThickness="1" VerticalAlignment="Center"
-                Background="{DynamicResource SnipRaisedBrush}"
-                BorderBrush="{DynamicResource SnipLineBrush}">
-          <TextBlock x:Name="HintCancelKeyText" FontSize="11" FontWeight="SemiBold"
-                     Foreground="{DynamicResource SnipInkBrush}" Text="Esc"/>
-        </Border>
-        <TextBlock x:Name="HintCancelText" FontSize="12" VerticalAlignment="Center"
-                   Foreground="{DynamicResource SnipInk2Brush}" Text="cancel"/>
-      </StackPanel>
-    </Border>
   </Grid>
 </Window>
 
@@ -5126,8 +7025,8 @@ $script:SnipEmbeddedXaml = [ordered]@{
     </Button>
     <Button x:Name="FullBtn" TabIndex="1"
             Style="{StaticResource SnipWidgetTileStyle}"
-            ToolTip="Capture the full desktop"
-            AutomationProperties.Name="Full desktop capture">
+            ToolTip="Capture the full screen the pointer is on"
+            AutomationProperties.Name="Full screen capture">
       <StackPanel>
         <TextBlock Text="&#xE740;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets"
                    FontSize="18" HorizontalAlignment="Center" Margin="0,0,0,4"/>
@@ -5244,7 +7143,49 @@ function New-SnipDisplayTopology {
     }
 }
 
-# Rows for the tray's Display submenu, one per monitor. Pure so the WinForms
+# MonitorId a Display request carries to mean every monitor as one image.
+$script:SnipAllDisplaysId = '*'
+
+# The layout a Full capture grabs: the one whose physical rectangle holds the
+# pointer, else the nearest one (a pointer can sit in a gap between monitors of
+# a non-rectangular arrangement, or be unreadable), else the primary one.
+# Physical pixels only, so negative origins and mixed DPI need no conversion.
+function Select-SnipPointerLayout {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)] $Topology,
+        [AllowNull()] $PointerPhysicalPosition = $null
+    )
+
+    $layouts = @($Topology.Layouts)
+    if ($layouts.Count -eq 0) { return $null }
+    $primary = @($layouts | Where-Object { [bool]$_.IsPrimary }) | Select-Object -First 1
+    if ($null -eq $primary) { $primary = $layouts[0] }
+    if ($null -eq $PointerPhysicalPosition -or
+        $null -eq $PointerPhysicalPosition.PSObject.Properties['X'] -or
+        $null -eq $PointerPhysicalPosition.PSObject.Properties['Y']) { return $primary }
+
+    $pointerX = [double]$PointerPhysicalPosition.X
+    $pointerY = [double]$PointerPhysicalPosition.Y
+    $best = $null
+    $bestDistance = [double]::PositiveInfinity
+    foreach ($layout in $layouts) {
+        $left = [double]$layout.PhysicalX
+        $top = [double]$layout.PhysicalY
+        $right = $left + [double]$layout.PhysicalWidth
+        $bottom = $top + [double]$layout.PhysicalHeight
+        if ($pointerX -ge $left -and $pointerX -lt $right -and
+            $pointerY -ge $top -and $pointerY -lt $bottom) { return $layout }
+        $dx = [math]::Max([math]::Max($left - $pointerX, $pointerX - $right), 0.0)
+        $dy = [math]::Max([math]::Max($top - $pointerY, $pointerY - $bottom), 0.0)
+        $distance = $dx * $dx + $dy * $dy
+        if ($distance -lt $bestDistance) { $best = $layout; $bestDistance = $distance }
+    }
+    if ($null -ne $best) { $best } else { $primary }
+}
+
+# Rows for the tray's Display submenu, one per monitor, plus an "All displays"
+# row when there are two or more. Pure so the WinForms
 # side has nothing left to decide: the list seeded at menu construction and the
 # list rebuilt on DropDownOpening come from this one builder. An empty monitor
 # list yields a single disabled placeholder row, because WinForms gates both the
@@ -5273,6 +7214,15 @@ function Get-SnipDisplayMenuModel {
             Name = $itemName
             Text = $itemText
             MonitorId = $monitorId
+            Enabled = $true
+            IsPlaceholder = $false
+        })
+    }
+    if ($rows.Count -gt 1) {
+        $rows.Add([pscustomobject][ordered]@{
+            Name = 'Display_All'
+            Text = 'All displays'
+            MonitorId = $script:SnipAllDisplaysId
             Enabled = $true
             IsPlaceholder = $false
         })
@@ -5552,7 +7502,6 @@ function New-SnipPresentationState {
     [CmdletBinding()]
     param(
         [string]$ActiveTool = 'Select',
-        [AllowNull()][AllowEmptyCollection()] [string[]]$RecentTools = @('Highlight','ArrowLine'),
         [double]$ViewportWidth = 1200,
         [double]$ViewportHeight = 760,
         [string]$StatusKind = 'Idle',
@@ -5567,7 +7516,6 @@ function New-SnipPresentationState {
 
     [pscustomobject][ordered]@{
         ActiveTool = [string](Copy-SnipSemanticValue -Value $ActiveTool)
-        RecentTools = [string[]](Copy-SnipSemanticValue -Value @($RecentTools))
         ViewportWidth = [double]$ViewportWidth
         ViewportHeight = [double]$ViewportHeight
         StatusKind = [string](Copy-SnipSemanticValue -Value $StatusKind)
@@ -5595,28 +7543,6 @@ function Get-SnipPreviewCapabilities {
         Commands = [string[]]@(
             'CopyAndClose','CopyKeepOpen','Save','Close','NewSnip','Undo','Redo',
             'DeleteSelection','DuplicateSelection','ApplyCrop','ResetCrop','FocusCanvas')
-    }
-}
-
-function Get-SnipToolbarPresentation {
-    [CmdletBinding()]
-    param([Parameter(Mandatory)]$State)
-
-    $mode = 'Native'
-    $order = [string[]]@(
-        'Select','Highlight','RectangleEllipse','ArrowLine','Text','Pen','Steps',
-        'BlurPixelate','Crop','Undo','Redo')
-    $activeTool = if ([string]::IsNullOrWhiteSpace([string]$State.ActiveTool)) {
-        'Select'
-    } else {
-        [string]$State.ActiveTool
-    }
-    [pscustomobject][ordered]@{
-        Mode = $mode
-        Order = [string[]]$order
-        CheckedTool = $activeTool
-        MoreActive = $false
-        MoreTool = $null
     }
 }
 
@@ -5691,7 +7617,6 @@ function Get-SnipCommandPresentation {
 function Resolve-SnipPresentationKeyIntent {
     [CmdletBinding()]
     param(
-        [Parameter(Mandatory)]$State,
         [Parameter(Mandatory)][string]$FocusedRole,
         [Parameter(Mandatory)][hashtable]$EditorState,
         [Parameter(Mandatory)][string]$Key,
@@ -5726,7 +7651,14 @@ function Invoke-SnipPresentationIntent {
         [Parameter(Mandatory)]$Intent
     )
 
-    $nextState = Copy-SnipSemanticValue -Value $State
+    # Copy-on-write: intents replace top-level fields only and never write into
+    # CaptureBounds or DisplayTopology, so the next state shares those nested
+    # values with the previous one instead of deep-copying them per intent.
+    $nextState = if ($State -is [System.Management.Automation.PSCustomObject]) {
+        $State.PSObject.Copy()
+    } else {
+        Copy-SnipSemanticValue -Value $State
+    }
     $effects = [Collections.Generic.List[object]]::new()
     $type = [string]$Intent.Type
     switch ($type) {
@@ -5737,28 +7669,16 @@ function Invoke-SnipPresentationIntent {
                 $effects.Add([pscustomobject][ordered]@{ Name='CancelDraft' })
             }
             $nextState.ActiveTool = $tool
-            if ($tool -in @('Highlight','ArrowLine','RectangleEllipse','Steps')) {
-                $recent = [Collections.Generic.List[string]]::new()
-                foreach ($candidate in @($tool) + @($nextState.RecentTools)) {
-                    if (-not $recent.Contains([string]$candidate)) {
-                        $recent.Add([string]$candidate)
-                    }
-                    if ($recent.Count -eq 2) { break }
-                }
-                $nextState.RecentTools = [string[]]$recent.ToArray()
-            }
             $effects.Add([pscustomobject][ordered]@{ Name='RefreshActiveChrome' })
             if ($tool -in @(
                 'Select','Crop','Pen','Highlight','ArrowLine','RectangleEllipse',
                 'Text','Steps','BlurPixelate')) {
                 $effects.Add([pscustomobject][ordered]@{ Name='RefreshPropertyIsland' })
             }
-            $effects.Add([pscustomobject][ordered]@{ Name='RefreshResponsiveChrome' })
         }
         'ResizeViewport' {
             $nextState.ViewportWidth = [double]$Intent.Width
             $nextState.ViewportHeight = [double]$Intent.Height
-            $effects.Add([pscustomobject][ordered]@{ Name='RefreshResponsiveChrome' })
             $effects.Add([pscustomobject][ordered]@{ Name='RefreshStatus' })
         }
         'SetStatus' {
@@ -5813,10 +7733,6 @@ if (-not $IsWindows) { throw 'SnipIT full runtime requires Windows. Use -CoreOnl
 
 $script:UndoStackMaxDepth = 100
 
-$script:DiagRingSize = 200
-
-$script:DiagRing     = New-Object System.Collections.Generic.Queue[string]
-
 $script:SnipITAppVersion = '0.2.0'
 
 $script:UtilityContext = $null
@@ -5827,35 +7743,53 @@ $script:SnipMonitorNameCache = $null
 
 $script:SingleInstanceMutex = $null
 
+# Work that makes a first capture, editor or Settings window open faster but
+# that nothing needs at launch: add a scriptblock here and Start-SnipIdleWarmup
+# runs it once the tray is up, one action per idle moment of the UI thread.
+$script:SnipIdleWarmupActions = [System.Collections.Generic.List[scriptblock]]::new()
+
+# True once the capture coordinator has finished a capture of any kind.
+function Test-SnipCaptureHasRun {
+    $null -ne $script:CaptureCoordinator -and $null -ne $script:CaptureCoordinator.LastResult
+}
+
+# The capture path first: right after launch a capture is the likeliest thing
+# a user does. Then the native overlay, then the imaging a capture is handed
+# to the editor with and the theme the editor and Settings are built on (the
+# overlay uses neither), and last the WMI monitor names, which only the tray's
+# Display menu and the widget show. Each step holds the UI thread for well
+# under 250 ms. The overlay steps are skipped once a capture has run, since
+# that paid for them. Nothing here ever reads the screen: a capture happens
+# only when the user asks for one.
+$script:SnipIdleWarmupActions.AddRange([scriptblock[]]@(
+    { [void](Initialize-SnipCaptureWarmup -Step Native) }
+    { [void](Initialize-SnipCaptureWarmup -Step Layout) }
+    { [void](Initialize-SnipCaptureWarmup -Step RemoteSession) }
+    { if (-not (Test-SnipCaptureHasRun)) { [void](Initialize-SnipOverlayWarmup -Step Class) } }
+    { if (-not (Test-SnipCaptureHasRun)) { [void](Initialize-SnipOverlayWarmup -Step Session) } }
+    { [void](Initialize-SnipCaptureWarmup -Step Imaging) }
+    { Initialize-SnipWpfAnchor }
+    { Initialize-SnipThemeWarmup -Step Icon }
+    { Initialize-SnipThemeWarmup -Step Fluent }
+    { Initialize-SnipThemeWarmup -Step Dictionary }
+    { [void](Initialize-SnipCaptureWarmup -Step Names) }
+))
+
 $script:SnipBootstrapInitializer = {
 
     param([ValidateSet('Bootstrap', 'Settings')][string]$Phase)
 
     if ($Phase -eq 'Bootstrap') {
 
-if ([System.Threading.Thread]::CurrentThread.GetApartmentState() -ne 'STA') {
-    $pwsh = (Get-Process -Id $PID).Path
-    Start-Process -FilePath $pwsh `
-        -ArgumentList @('-Sta','-NoProfile','-WindowStyle','Hidden','-File',$script:SnipEntryPath) `
-        -WindowStyle Hidden
-    return
+# The native types were compiled at the top of the file, before the DPI request.
+if ($script:SnipNativeLoadResult -eq 'Failed') {
+    throw "SnipIT could not compile its native helpers: $script:SnipNativeCompileError"
 }
 
-if (-not ('ConsoleHider' -as [type])) {
-    Add-Type -TypeDefinition @'
-using System;
-using System.Runtime.InteropServices;
-public static class ConsoleHider {
-    [DllImport("kernel32.dll")] public static extern IntPtr GetConsoleWindow();
-    [DllImport("user32.dll")]   public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
-}
-'@
-}
-
-$h = [ConsoleHider]::GetConsoleWindow()
+$h = [Native]::GetConsoleWindow()
 
 if ($h -ne [IntPtr]::Zero) {
-    [ConsoleHider]::ShowWindow($h, 0) | Out-Null
+    [Native]::ShowWindow($h, 0) | Out-Null
     # Track even though hidden — a future ShowWindow we don't control could
     # bring it back, and the capture-target guard wants it in the self set.
     $script:ConsoleHwnd = $h
@@ -5891,7 +7825,7 @@ $desktopDir = [Environment]::GetFolderPath('Desktop')
 $startupDir = [Environment]::GetFolderPath('Startup')
 
 $script:InstallPaths = Get-InstallPaths -LocalAppData $env:LOCALAPPDATA `
-    -DesktopDir $desktopDir -StartupDir $startupDir
+    -DesktopDir $desktopDir -StartupDir $startupDir -ScriptPath $script:SnipInstallSourcePath
 
 $script:AppHomeDir = $script:InstallPaths.AppDir
 
@@ -5929,19 +7863,27 @@ function Get-SnipXamlText {
         [string]$Name
     )
 
-    if ($null -ne $script:SnipEmbeddedXaml -and
-        $script:SnipEmbeddedXaml.Contains($Name)) {
-        return [string]$script:SnipEmbeddedXaml[$Name]
+    if (-not $script:SnipEmbeddedXaml.Contains($Name)) {
+        throw "Embedded XAML '$Name' is unavailable."
     }
+    [string]$script:SnipEmbeddedXaml[$Name]
+}
 
-    $resolver = Get-Variable -Name SnipDevelopmentXamlResolver -Scope Script `
-        -ValueOnly -ErrorAction Ignore
-    if ($resolver -is [scriptblock]) {
-        return & $resolver $Name
-    }
+# Loads one of the embedded windows and themes it straight away, so the Fluent
+# keys (AccentButtonStyle and the rest) resolve while its content is built.
+function New-SnipXamlWindow {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)] [string]$Name,
+        [ValidateSet('Chrome', 'Panel')] [string]$Surface = 'Chrome'
+    )
 
-    throw ("Embedded XAML '$Name' is unavailable and no development XAML " +
-        'resolver is configured.')
+    [xml]$xaml = [xml](Get-SnipXamlText -Name $Name)
+    $reader = [System.Xml.XmlNodeReader]::new($xaml)
+    try { $window = [System.Windows.Markup.XamlReader]::Load($reader) }
+    finally { $reader.Dispose() }
+    [void](Initialize-SnipWindowTheme -Window $window -Surface $Surface)
+    $window
 }
 
 function Get-SnipSettingsPath {
@@ -5964,8 +7906,6 @@ function Write-SnipDiag {
     $ts = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss.fff')
     $line = if ($ErrorRecord) { "[$ts] $Message :: $($ErrorRecord.Exception.Message)" }
             else              { "[$ts] $Message" }
-    $script:DiagRing.Enqueue($line)
-    while ($script:DiagRing.Count -gt $script:DiagRingSize) { [void]$script:DiagRing.Dequeue() }
 
     try {
         if ([string]::IsNullOrWhiteSpace($Path)) {
@@ -5986,8 +7926,6 @@ function Write-SnipDiag {
         # Diagnostics must never become a second application failure.
     }
 }
-
-function Get-SnipDiag { $script:DiagRing.ToArray() }
 
 function Read-SnipSettings {
     [CmdletBinding()]
@@ -6117,7 +8055,7 @@ function Save-SnipSettings {
 # drives the large ICO entry and the 48 px downscale; the simplified 32 px
 # variant drives the 32 / 24 / 16 px slots, where the master's fine detail
 # would collapse into mush. Both are the single source of the artwork:
-# Get-SnipITLogoBitmap / Get-SnipITLogoSmallBitmap decode them and the ICO
+# Get-SnipITLogoSource decodes them and the ICO
 # writer never touches the encoding.
 $script:SnipLogoPng256 = @'
 iVBORw0KGgoAAAANSUhEUgAAAQAAAAEACAYAAABccqhmAABPUUlEQVR42uyYu24TQRSG5+xys3FiSEOBRA8VDUpBweUBQOIJeAaECB0UiIqOmiJCVAiJCjoQ
@@ -6376,7 +8314,7 @@ rbcZvz0SVqEblUnG7Md550XjQLKMW8dnM+Ik09Us6Sb3wP8BG8nIb2IlAvwAAAAASUVORK5CYII=
 '@
 
 # Decodes one of the embedded base64 PNG constants. Returns $null when the
-# constant is empty (which is what selects the procedural fallback).
+# constant is empty.
 function Get-SnipLogoPngBytes {
     [CmdletBinding()]
     param([ValidateSet('Master', 'Small')] [string]$Variant = 'Master')
@@ -6420,12 +8358,9 @@ function ConvertFrom-SnipLogoPng {
 
 # Resolves everything the ICO writer needs from the embedded artwork:
 #
-#   Master    - a 256x256 Bitmap, always present; the procedural mark when
-#               the embedded asset is absent or fails to decode.
+#   Master    - the 256x256 Bitmap decoded from the embedded master PNG.
 #   MasterPng - the master's original encoded PNG bytes, so the 256 entry can
-#               travel into the .ico byte-for-byte. $null when the procedural
-#               fallback was used, which is what stops the writer from
-#               pairing a fallback bitmap with unrelated PNG bytes.
+#               travel into the .ico byte-for-byte.
 #   Small     - the simplified 32x32 Bitmap for the small entries, or $null.
 #
 # Caller owns and must dispose Master and Small.
@@ -6433,21 +8368,8 @@ function Get-SnipITLogoSource {
     [CmdletBinding()]
     param()
 
-    $masterPng = $null
-    $master = $null
-    try {
-        $masterPng = Get-SnipLogoPngBytes -Variant Master
-        if ($null -ne $masterPng) {
-            $master = ConvertFrom-SnipLogoPng -Bytes $masterPng -Size 256
-        }
-    } catch {
-        Write-SnipDiag -Message 'Embedded 256 px logo could not be decoded; using the procedural mark' -ErrorRecord $_
-        $master = $null
-    }
-    if ($null -eq $master) {
-        $masterPng = $null
-        $master = New-SnipITProceduralLogoBitmap
-    }
+    $masterPng = Get-SnipLogoPngBytes -Variant Master
+    $master = ConvertFrom-SnipLogoPng -Bytes $masterPng -Size 256
 
     $small = $null
     try {
@@ -6461,71 +8383,6 @@ function Get-SnipITLogoSource {
     }
 
     [pscustomobject]@{ Master = $master; MasterPng = $masterPng; Small = $small }
-}
-
-# Returns the 256x256 master bitmap. Caller owns it and must dispose it.
-function Get-SnipITLogoBitmap {
-    [CmdletBinding()]
-    [OutputType([System.Drawing.Bitmap])]
-    param()
-
-    $source = Get-SnipITLogoSource
-    if ($null -ne $source.Small) { $source.Small.Dispose() }
-    return $source.Master
-}
-
-# Returns the simplified 32x32 artwork used for the small ICO entries, or
-# $null when there is none (the master then covers every size).
-function Get-SnipITLogoSmallBitmap {
-    [CmdletBinding()]
-    [OutputType([System.Drawing.Bitmap])]
-    param()
-
-    $source = Get-SnipITLogoSource
-    $source.Master.Dispose()
-    return $source.Small
-}
-
-# Fallback mark, drawn at 256x256 so every downscaled ICO entry still has
-# real detail to work from.
-function New-SnipITProceduralLogoBitmap {
-    [CmdletBinding()]
-    [OutputType([System.Drawing.Bitmap])]
-    param()
-
-    $size = 256
-    $bmp = New-Object System.Drawing.Bitmap $size, $size, `
-        ([System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
-    $g = [System.Drawing.Graphics]::FromImage($bmp)
-    $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
-    $g.Clear([System.Drawing.Color]::Transparent)
-    $toDrawingColor = {
-        param([string]$Hex)
-        $channels = Get-SnipColorChannels -Color $Hex
-        [System.Drawing.Color]::FromArgb($channels.A, $channels.R, $channels.G, $channels.B)
-    }
-    # Rounded square background in the Darkroom chrome
-    $bg = New-Object System.Drawing.SolidBrush (& $toDrawingColor $script:SnipDarkroomTokens.Chrome)
-    $rect = New-Object System.Drawing.Rectangle 24, 24, 208, 208
-    $gp = New-Object System.Drawing.Drawing2D.GraphicsPath
-    $r = 36
-    $gp.AddArc($rect.X, $rect.Y, $r, $r, 180, 90)
-    $gp.AddArc($rect.Right - $r, $rect.Y, $r, $r, 270, 90)
-    $gp.AddArc($rect.Right - $r, $rect.Bottom - $r, $r, $r, 0, 90)
-    $gp.AddArc($rect.X, $rect.Bottom - $r, $r, $r, 90, 90)
-    $gp.CloseFigure()
-    $g.FillPath($bg, $gp)
-    $bg.Dispose(); $gp.Dispose()
-    # Selection-corner brackets in the accent cyan
-    $pen = New-Object System.Drawing.Pen (& $toDrawingColor $script:SnipDarkroomTokens.Accent), 18
-    $pen.StartCap = 'Round'; $pen.EndCap = 'Round'
-    $g.DrawLine($pen, 70,  70,  70,  110); $g.DrawLine($pen, 70,  70,  110, 70)
-    $g.DrawLine($pen, 186, 70,  146, 70);  $g.DrawLine($pen, 186, 70,  186, 110)
-    $g.DrawLine($pen, 70,  186, 70,  146); $g.DrawLine($pen, 70,  186, 110, 186)
-    $g.DrawLine($pen, 186, 186, 186, 146); $g.DrawLine($pen, 186, 186, 146, 186)
-    $pen.Dispose(); $g.Dispose()
-
-    return $bmp
 }
 
 # Renders one 32-bpp BGRA ICONDIRENTRY payload: a BITMAPINFOHEADER whose
@@ -6781,13 +8638,45 @@ $script:SnipIconEnsuredPath = $null
 # path needs an explicit shell notification before anyone sees it.
 $script:SnipIconContentChanged = $false
 
+# Fingerprints what SnipIT.ico is rendered from: the embedded PNGs and the code
+# that decodes, draws and encodes them. Equal fingerprints render equal bytes.
+function Get-SnipITIconSourceStamp {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param()
+
+    $material = @(
+        $script:SnipLogoPng256, $script:SnipLogoPng32,
+        ${function:New-SnipITIcon}, ${function:Get-SnipITLogoSource},
+        ${function:Get-SnipLogoPngBytes}, ${function:ConvertFrom-SnipLogoPng},
+        ${function:ConvertTo-SnipIcoBytes},
+        ${function:ConvertTo-SnipIconDibBytes}, ${function:Save-SnipIconFile}) -join "`n"
+    [Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData(
+        [System.Text.Encoding]::UTF8.GetBytes($material)))
+}
+
 function Get-SnipITIconPath {
     $p = Join-Path $script:AppHomeDir 'SnipIT.ico'
     # Called twice per launch (Install-SnipIT, then the tray). The second call
-    # is a no-op, and even a cold call only touches the disk when the rendered
-    # bytes differ from the hash recorded beside the .ico.
+    # is a no-op. The first renders and hashes the artwork only when the .ico,
+    # its hash or the stamp (SnipIT.ico.source: the fingerprint of what it was
+    # rendered from, and the hash it got) is missing or out of date, so an
+    # ordinary launch reads two small files. The hash catches another build
+    # rewriting the .ico and its hash but not the stamp.
     if ($script:SnipIconEnsuredPath -eq $p) { return $p }
-    if (New-SnipITIcon -Path $p) { $script:SnipIconContentChanged = $true }
+    $sourcePath = "$p.source"
+    $sourceStamp = Get-SnipITIconSourceStamp
+    $readStamp = { "$sourceStamp $([System.IO.File]::ReadAllText("$p.sha256").Trim())" }
+    $current = $false
+    try {
+        $current = [System.IO.File]::Exists($p) -and [System.IO.File]::Exists($sourcePath) -and
+            [System.IO.File]::ReadAllText($sourcePath) -ceq (& $readStamp)
+    } catch { $current = $false }
+    if (-not $current) {
+        if (New-SnipITIcon -Path $p) { $script:SnipIconContentChanged = $true }
+        try { [System.IO.File]::WriteAllText($sourcePath, (& $readStamp)) }
+        catch { Write-SnipDiag -Message 'Icon source stamp could not be written' -ErrorRecord $_ }
+    }
     $script:SnipIconEnsuredPath = $p
     return $p
 }
@@ -6850,7 +8739,8 @@ function Write-SnipITShortcuts {
         [string]$IconPath
     )
 
-    if ([string]::IsNullOrWhiteSpace([string]$Paths.DesktopShortcut)) { return }
+    if ([string]::IsNullOrWhiteSpace([string]$Paths.DesktopShortcut) -or
+        [string]::IsNullOrWhiteSpace([string]$Paths.ScriptPath)) { return }
     Write-SnipITShortcut -Path $Paths.DesktopShortcut -AppDir $Paths.AppDir `
         -ScriptTarget $Paths.ScriptPath -IconPath $IconPath | Out-Null
 }
@@ -6880,12 +8770,37 @@ function Write-SnipITShortcut {
         $desiredIcon = "$IconPath,0"
     }
     $desired = [pscustomobject]@{
-        TargetPath   = (Get-Process -Id $PID).Path
+        TargetPath   = Get-SnipHostPath
         Arguments    = Get-ShortcutArguments -ScriptPath $ScriptTarget
         IconLocation = $desiredIcon
         # Carries the icon's content hash, so redrawn artwork counts as drift.
         Description  = Get-SnipShortcutDescription -IconStamp (Get-SnipIconStamp -IconPath $IconPath)
     }
+
+    # Reading the .lnk back through WScript.Shell is the slow part of this check.
+    # A stamp in the app folder records what was last written or confirmed,
+    # together with the .lnk's size and time, so a shortcut nobody touched since
+    # is confirmed without COM. Any edit to the .lnk changes its time and falls
+    # through to the full comparison below.
+    $stampPath = Join-Path $AppDir ('shortcut-{0}.stamp' -f [Convert]::ToHexString(
+        [System.Security.Cryptography.SHA256]::HashData(
+            [System.Text.Encoding]::UTF8.GetBytes($Path.ToLowerInvariant()))).Substring(0, 12))
+    $lnkFile = [System.IO.FileInfo]::new($Path)
+    $getStamp = {
+        $lnkFile.Refresh()
+        @($desired.TargetPath, $desired.Arguments, $desired.IconLocation, $desired.Description,
+            $AppDir, $lnkFile.Length, $lnkFile.LastWriteTimeUtc.Ticks) -join '|'
+    }
+    $writeStamp = {
+        try { [System.IO.File]::WriteAllText($stampPath, (& $getStamp)) }
+        catch { Write-SnipDiag -Message "Shortcut stamp could not be written: $stampPath" -ErrorRecord $_ }
+    }
+    try {
+        if ($lnkFile.Exists -and [System.IO.File]::Exists($stampPath) -and
+            [System.IO.File]::ReadAllText($stampPath) -ceq (& $getStamp)) {
+            return $false
+        }
+    } catch {}
 
     $shell = $null
     $shortcut = $null
@@ -6905,6 +8820,7 @@ function Write-SnipITShortcut {
             }
         }
         if (Test-SnipShortcutCurrent -Existing $existing -Desired $desired) {
+            & $writeStamp
             return $false
         }
 
@@ -6917,6 +8833,7 @@ function Write-SnipITShortcut {
         $shortcut.WindowStyle = 7
         $shortcut.Description = $desired.Description
         $shortcut.Save()
+        & $writeStamp
         # The bytes on disk are right, but Explorer is still holding the bitmap
         # it drew the first time it saw this .lnk. Ask it to re-read the item.
         Update-SnipShellItem -Path $Path | Out-Null
@@ -6938,8 +8855,10 @@ function Sync-SnipStartupShortcut {
         [Parameter(Mandatory)] [object]$Paths
     )
 
+    # No script file on disk means nothing for a shortcut to launch.
     if ($env:SNIPIT_TEST_MODE -or
-        [string]::IsNullOrWhiteSpace([string]$Paths.StartupShortcut)) {
+        [string]::IsNullOrWhiteSpace([string]$Paths.StartupShortcut) -or
+        [string]::IsNullOrWhiteSpace([string]$Paths.ScriptPath)) {
         return
     }
 
@@ -6959,21 +8878,20 @@ function Install-SnipIT {
 
     $appDir = $Paths.AppDir
     $marker = $Paths.Marker
-    $target = $Paths.ScriptPath
 
     $fresh = -not (Test-Path $marker)
     New-Item -ItemType Directory -Force -Path $appDir | Out-Null
 
-    # Copy the running script into the per-user app directory unless it is
-    # already the executing copy.
-    $runningFull = [System.IO.Path]::GetFullPath($script:SnipInstallSourcePath)
-    $targetFull  = [System.IO.Path]::GetFullPath($target)
-    if ($runningFull -ne $targetFull) {
-        Copy-Item -LiteralPath $script:SnipInstallSourcePath -Destination $target -Force
-    }
-
+    # The script is never copied: it runs where it is stored and the shortcuts
+    # point there. Only data lives in the app folder.
     $iconPath = Get-SnipITIconPath
-    Write-SnipITShortcuts -Paths $Paths -IconPath $iconPath
+    if ([string]::IsNullOrWhiteSpace([string]$Paths.ScriptPath)) {
+        Write-SnipDiag -Message 'No script file on disk: shortcuts were not written'
+    } else {
+        Write-SnipITShortcuts -Paths $Paths -IconPath $iconPath
+        # After the shortcuts are repointed, so none is left on the old copy.
+        [void](Remove-SnipLegacyScriptCopy -Paths $Paths -RunningScriptPath $Paths.ScriptPath)
+    }
 
     # Rewriting the .lnk above is not enough on its own: the shell caches icon
     # bitmaps per source module, and only SHCNE_ASSOCCHANGED drops the one it
@@ -6988,10 +8906,15 @@ function Uninstall-SnipIT {
     Remove-Item -Force -ErrorAction SilentlyContinue `
         $script:InstallPaths.DesktopShortcut,
         $script:InstallPaths.StartupShortcut
-    # Remove the app's user-scoped LocalAppData contents.
+    # Remove the app's user-scoped LocalAppData contents, but never the script
+    # itself (nor a folder holding it): it may be running from in here.
     if (Test-Path $script:AppHomeDir) {
-        Get-ChildItem -LiteralPath $script:AppHomeDir -Force |
-            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+        $running = [string]$script:InstallPaths.ScriptPath
+        Get-ChildItem -LiteralPath $script:AppHomeDir -Force | Where-Object {
+            -not $running -or ($running -ine $_.FullName -and
+                -not $running.StartsWith($_.FullName + [System.IO.Path]::DirectorySeparatorChar,
+                    [System.StringComparison]::OrdinalIgnoreCase))
+        } | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
     }
 }
 
@@ -7010,17 +8933,11 @@ function Test-SnipHighContrast {
 
 # Opts WinForms into the dark colour mode, so the one piece of chrome SnipIT
 # does not draw in WPF -- the tray context menu -- matches the fixed theme.
-#
-# That menu is a stock ContextMenuStrip on the stock ToolStripProfessionalRenderer
-# and it stays that way: no custom renderer, no colour table of ours. What it
-# needed was the opt-in, because WinForms renders its light palette whatever the
-# system theme says until an app asks otherwise, which is why the menu came up
-# white on a Dark desktop. SetColorMode is that vanilla opt-in and it has to run
-# before the first Form, NotifyIcon or ContextMenuStrip exists.
-#
-# It arrived in .NET 9 and is still marked experimental, so it is reached by
-# reflection: an absent type, an absent method or a host that refuses all land on
-# $false and the menu simply looks the way it did before.
+# WinForms renders its light palette until an app asks otherwise, and it latches
+# the choice, so this has to run before the first Form, NotifyIcon or
+# ContextMenuStrip exists. SetColorMode exists on every supported runtime
+# (.NET 9 and later); a host that refuses it lands on $false and the menu
+# keeps the light palette.
 function Enable-SnipWinFormsColorMode {
     [CmdletBinding()]
     param(
@@ -7028,127 +8945,14 @@ function Enable-SnipWinFormsColorMode {
         [string]$ColorMode = 'Dark'
     )
 
-    $modeType = 'System.Windows.Forms.SystemColorMode' -as [type]
-    $applicationType = 'System.Windows.Forms.Application' -as [type]
-    if ($null -eq $modeType -or $null -eq $applicationType) { return $false }
     try {
-        $method = $applicationType.GetMethod('SetColorMode', [type[]]@($modeType))
-        if ($null -eq $method) { return $false }
-        [void]$method.Invoke($null, @([Enum]::Parse($modeType, $ColorMode)))
+        [System.Windows.Forms.Application]::SetColorMode(
+            [System.Windows.Forms.SystemColorMode]$ColorMode)
         $true
     } catch {
         Write-SnipDiag -Message 'WinForms colour mode opt-in failed' -ErrorRecord $_
         $false
     }
-}
-
-# Per-process memo of Get-SnipDarkroomSurfaceColor answers, keyed
-# '<resource key>|#AARRGGBB' and holding the replacement Color or $null. Every
-# window walks the same ~650 Fluent keys twice (at theme time and again after
-# Show() rebuilds the dictionaries) and the answer for a key and a value never
-# changes, so only the first walk in a process pays for the decisions.
-$script:SnipDarkroomSurfaceMemo =
-    [System.Collections.Generic.Dictionary[string, object]]::new()
-
-# Rewrites every Fluent key that paints a surface, a bar, a card, a border or
-# text -- i.e. everything but an accent -- onto the Darkroom token it reads as
-# (Get-SnipDarkroomSurfaceColor decides), in whichever merged dictionary owns
-# it, across the window's resources and the application's.
-#
-# Discovery is by value and role, not by a list of keys: Fluent ships ~650
-# colour keys, most of them control-specific copies (ButtonBackground,
-# ComboBoxForeground, ToggleSwitchStrokeOff...) of a dozen neutral values, and
-# resolving the value catches all of them, including whatever a future Fluent
-# release adds. Every replacement is opaque, so no translucent wash is left to
-# composite over a surface Citrix then has to encode.
-#
-# No key holding 'Accent' is read or written; the accent keys are
-# Set-SnipAccentColors' business, and it runs after this pass.
-function Set-SnipDarkroomSurfaces {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory)]
-        [System.Windows.Window]$Window
-    )
-
-    $palette = Get-SnipDarkroomPalette
-    $memo = $script:SnipDarkroomSurfaceMemo
-    $resolve = {
-        param([string]$Name, [System.Windows.Media.Color]$Source)
-        $memoKey = $Name + '|' + $Source.ToString()
-        $answer = $null
-        if (-not $memo.TryGetValue($memoKey, [ref]$answer)) {
-            $hex = Get-SnipDarkroomSurfaceColor $Name $Source -Palette $palette
-            $answer = if ($null -eq $hex) { $null } else {
-                $channels = Get-SnipColorChannels -Color $hex
-                [System.Windows.Media.Color]::FromArgb(
-                    [byte]$channels.A, [byte]$channels.R, [byte]$channels.G, [byte]$channels.B)
-            }
-            $memo[$memoKey] = $answer
-        }
-        $answer
-    }
-
-    $visited = [System.Collections.Generic.HashSet[int]]::new()
-    $pending = [System.Collections.Generic.Queue[System.Windows.ResourceDictionary]]::new()
-    $pending.Enqueue($Window.Resources)
-    $application = [System.Windows.Application]::Current
-    if ($null -ne $application -and $null -ne $application.Resources) {
-        $pending.Enqueue($application.Resources)
-    }
-
-    $changed = 0
-    while ($pending.Count -gt 0) {
-        $dictionary = $pending.Dequeue()
-        if ($null -eq $dictionary) { continue }
-        # Fluent merges the same dictionary instance into several parents;
-        # reference identity, not Equals, is what stops the walk looping.
-        $identity = [System.Runtime.CompilerServices.RuntimeHelpers]::GetHashCode($dictionary)
-        if (-not $visited.Add($identity)) { continue }
-        foreach ($merged in @($dictionary.MergedDictionaries)) { $pending.Enqueue($merged) }
-
-        foreach ($key in @($dictionary.Keys)) {
-            $name = [string]$key
-            if ($name -like '*Accent*' -or $name.StartsWith('Snip', [StringComparison]::Ordinal)) {
-                continue
-            }
-            $current = $null
-            try { $current = $dictionary[$key] } catch { continue }
-            try {
-                if ($current -is [System.Windows.Media.Color]) {
-                    $target = & $resolve $name $current
-                    if ($null -eq $target) { continue }
-                    $dictionary[$key] = $target
-                    $changed++
-                } elseif ($current -is [System.Windows.Media.SolidColorBrush]) {
-                    $target = & $resolve $name $current.Color
-                    if ($null -eq $target) { continue }
-                    $brush = [System.Windows.Media.SolidColorBrush]::new($target)
-                    $brush.Freeze()
-                    $dictionary[$key] = $brush
-                    $changed++
-                } elseif ($current -is [System.Windows.Media.GradientBrush]) {
-                    # The elevation borders under buttons and text boxes are
-                    # two-stop gradients; each stop resolves on its own.
-                    $stops = @($current.GradientStops)
-                    $targets = @($stops | ForEach-Object { & $resolve $name $_.Color })
-                    if (-not ($targets | Where-Object { $null -ne $_ })) { continue }
-                    $rebuilt = $current.Clone()
-                    for ($index = 0; $index -lt $stops.Count; $index++) {
-                        if ($null -eq $targets[$index]) { continue }
-                        $rebuilt.GradientStops[$index].Color = $targets[$index]
-                    }
-                    $rebuilt.Freeze()
-                    $dictionary[$key] = $rebuilt
-                    $changed++
-                }
-            } catch {
-                Write-SnipDiag -Message "Darkroom surface rewrite failed for '$name'" -ErrorRecord $_
-            }
-        }
-    }
-
-    $changed
 }
 
 # High Contrast stand-ins for the Darkroom tokens: the system colour each role
@@ -7171,9 +8975,8 @@ $script:SnipDarkroomHighContrastColors = @{
 #   Background="{DynamicResource SnipPanelBrush}"
 #   $element.SetResourceReference($property, 'SnipInk2Brush')
 #
-# The entries are written straight into the dictionary handed in, never into a
-# merged one, so the Fluent rebuild Show() performs on its theme dictionaries
-# leaves them in place. Returns the number of tokens published.
+# -Resources is the shared theme dictionary (Get-SnipThemeDictionary), or in
+# High Contrast the window's own. Returns the number of tokens published.
 function Register-SnipDarkroomResources {
     [CmdletBinding()]
     param(
@@ -7202,293 +9005,235 @@ function Register-SnipDarkroomResources {
     $count
 }
 
-# Reports the Windows accent family -- variant name -> '#AARRGGBB' -- as the
-# stock Fluent dictionaries were built from it. This is the set of colours the
-# cyan swap has to find, so it is read from the same place Fluent read it rather
-# than from the dictionary, whose SystemAccentColor* entries are unresolved
-# dynamic references until something asks a control for them.
-#
-# The read goes through -Reader so the suite can pin a synthetic family, and a
-# reader that cannot answer yields an empty family, which makes the swap a no-op
-# instead of an error on a host with no accent to speak of.
-function Get-SnipSystemAccentFamily {
-    [CmdletBinding()]
-    param(
-        [scriptblock]$Reader = {
-            param([string]$Property)
-            [System.Windows.SystemColors]::$Property
-        }
-    )
-
-    $family = [ordered]@{}
-    foreach ($name in $script:SnipAccentVariantOrder) {
-        $property = if ($name -eq 'Base') { 'AccentColor' } else { "AccentColor$name" }
-        try {
-            $value = & $Reader $property
-            if ($null -eq $value) { continue }
-            $family[$name] = (Get-SnipColorChannels -Color $value).Hex
-        } catch {
-            Write-SnipDiag -Message "system accent read failed for '$property'" -ErrorRecord $_
-        }
-    }
-    $family
-}
-
-# Repaints every accent the Fluent dictionaries carry in SnipIT's cyan.
-#
-# Discovery is by value, not by key name. Fluent bakes the Windows accent and
-# its six tints into ~70 keys per theme -- AccentFillColor*, AccentButton*,
-# ToggleButtonBackgroundChecked*, CheckBoxCheckBackgroundFill*, SliderThumb*,
-# ProgressBar/Ring, ToggleSwitchFillOn*, RadioButton*, Hyperlink*, ComboBox and
-# TextControl focus borders, ListBox/ListView/TreeView/DataGrid selection,
-# CalendarView, SystemFillColorAttention, TextControlSelectionHighlightColor --
-# and only about half of them are spelled with 'Accent' in the name. Matching
-# the colour instead of the name catches all of them, including whatever a
-# future Fluent release adds, and touches nothing else: a key is rewritten only
-# when its value is a member of the accent family.
-#
-# Three shapes are handled. A Color or SolidColorBrush is swapped outright. A
-# GradientBrush is rebuilt when any of its stops is an accent colour, which is
-# what carries the ComboBox / TextBox focus underline. And the SystemAccentColor*
-# seeds are written by name, because their entries hold dynamic references to
-# the Windows values rather than colours -- left alone, anything resolving a seed
-# at runtime would still come back in the Windows hue.
-#
-# Frozen brushes are immutable, so every replacement is a new frozen brush
-# assigned over the entry, never a mutation of the one already there.
-function Set-SnipAccentColors {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory)]
-        [System.Windows.Window]$Window,
-        $Palette = (Get-SnipAccentPalette),
-        $SystemAccent = (Get-SnipSystemAccentFamily)
-    )
-
-    if ($null -eq $SystemAccent -or $SystemAccent.Count -eq 0) { return 0 }
-
-    # Which family member the theme currently spends as its primary fill decides
-    # how the ladder is shifted; see Get-SnipAccentMap. Read it off the live
-    # window so the answer is the mode's, not a mode name this function guesses.
-    $anchor = $null
-    $primary = $Window.TryFindResource('AccentFillColorDefaultBrush')
-    if ($primary -is [System.Windows.Media.SolidColorBrush]) {
-        $primaryRgb = (Get-SnipColorChannels -Color $primary.Color).Rgb
-        foreach ($entry in $SystemAccent.GetEnumerator()) {
-            if ((Get-SnipColorChannels -Color $entry.Value).Rgb -eq $primaryRgb) {
-                $anchor = $entry.Key
-                break
-            }
-        }
-        if ($null -eq $anchor) {
-            # Already one of ours: Show() has not rebuilt the dictionaries since
-            # the last pass. Re-deriving the shift from a cyan primary would only
-            # scramble a ladder that is already where it belongs, so stop here --
-            # this is what makes the second pass a genuine no-op.
-            foreach ($name in $script:SnipAccentVariantOrder) {
-                if ($Palette.$name.Rgb -eq $primaryRgb) { return 0 }
-            }
-        }
-    }
-    if ($null -eq $anchor) { $anchor = 'Base' }
-    $map = Get-SnipAccentMap -Source $SystemAccent -Palette $Palette -Anchor $anchor
-
-    $seeds = [ordered]@{}
-    foreach ($name in $script:SnipAccentVariantOrder) {
-        if (-not $map.Variants.Contains($name)) { continue }
-        $seed = if ($name -eq 'Base') { 'SystemAccentColor' } else { "SystemAccentColor$name" }
-        $seeds[$seed] = $map.Variants[$name]
-    }
-    # Aliases some dictionaries carry for the primary fill and the two steps
-    # below it. Written only where they already exist, like every other key.
-    foreach ($alias in @(@('SystemAccentColorPrimary', 'Base'),
-            @('SystemAccentColorSecondary', 'Dark1'),
-            @('SystemAccentColorTertiary', 'Dark2'))) {
-        if ($map.Variants.Contains($alias[1])) { $seeds[$alias[0]] = $map.Variants[$alias[1]] }
-    }
-
-    $toColor = {
-        param($Channels)
-        [System.Windows.Media.Color]::FromArgb(
-            [byte]$Channels.A, [byte]$Channels.R, [byte]$Channels.G, [byte]$Channels.B)
-    }
-
-    $visited = [System.Collections.Generic.HashSet[int]]::new()
-    $pending = [System.Collections.Generic.Queue[System.Windows.ResourceDictionary]]::new()
-    $pending.Enqueue($Window.Resources)
-    $application = [System.Windows.Application]::Current
-    if ($null -ne $application -and $null -ne $application.Resources) {
-        $pending.Enqueue($application.Resources)
-    }
-
-    $changed = 0
-    while ($pending.Count -gt 0) {
-        $dictionary = $pending.Dequeue()
-        if ($null -eq $dictionary) { continue }
-        # Fluent merges the same dictionary instance into several parents;
-        # reference identity, not Equals, is what stops the walk looping.
-        $identity = [System.Runtime.CompilerServices.RuntimeHelpers]::GetHashCode($dictionary)
-        if (-not $visited.Add($identity)) { continue }
-        foreach ($merged in @($dictionary.MergedDictionaries)) { $pending.Enqueue($merged) }
-
-        foreach ($key in @($dictionary.Keys)) {
-            $name = [string]$key
-            $current = $null
-            try { $current = $dictionary[$key] } catch { continue }
-            try {
-                if ($seeds.Contains($name)) {
-                    # Seeds hold an unresolved dynamic reference the first time
-                    # round and a concrete Color afterwards, so 'already cyan' is
-                    # the only case worth skipping -- and skipping it is what
-                    # makes a second pass over a swapped dictionary a no-op.
-                    $seed = & $toColor $seeds[$name]
-                    if ($current -is [System.Windows.Media.Color] -and $current -eq $seed) {
-                        continue
-                    }
-                    $dictionary[$key] = $seed
-                    $changed++
-                    continue
-                }
-                if ($current -is [System.Windows.Media.Color]) {
-                    $replacement = Get-SnipAccentReplacement $name $current -Map $map
-                    if ($null -eq $replacement) { continue }
-                    $dictionary[$key] = & $toColor (Get-SnipColorChannels -Color $replacement)
-                    $changed++
-                } elseif ($current -is [System.Windows.Media.SolidColorBrush]) {
-                    $replacement = Get-SnipAccentReplacement $name $current.Color -Map $map
-                    if ($null -eq $replacement) { continue }
-                    $brush = [System.Windows.Media.SolidColorBrush]::new(
-                        (& $toColor (Get-SnipColorChannels -Color $replacement)))
-                    $brush.Freeze()
-                    $dictionary[$key] = $brush
-                    $changed++
-                } elseif ($current -is [System.Windows.Media.GradientBrush]) {
-                    $stops = @($current.GradientStops)
-                    $replacements = @($stops | ForEach-Object {
-                        Get-SnipAccentReplacement $name $_.Color -Map $map
-                    })
-                    if (-not ($replacements | Where-Object { $null -ne $_ })) { continue }
-                    $rebuilt = $current.Clone()
-                    for ($index = 0; $index -lt $stops.Count; $index++) {
-                        if ($null -eq $replacements[$index]) { continue }
-                        $rebuilt.GradientStops[$index].Color =
-                            & $toColor (Get-SnipColorChannels -Color $replacements[$index])
-                    }
-                    $rebuilt.Freeze()
-                    $dictionary[$key] = $rebuilt
-                    $changed++
-                }
-            } catch {
-                Write-SnipDiag -Message "accent swap failed for '$name'" -ErrorRecord $_
-            }
-        }
-    }
-
-    $changed
-}
-
-# The text controls whose Fluent styles paint the selection from
-# TextControlSelectionHighlightColor (as .NET 10 ships them). Names, not type
-# literals, so the script still loads where WPF does not exist.
-$script:SnipTextSelectionTypes = @(
-    'System.Windows.Controls.TextBox',
-    'System.Windows.Controls.PasswordBox',
-    'System.Windows.Controls.RichTextBox')
-
 # Makes the text selection cyan on every Fluent release.
 #
-# .NET 10's Fluent dictionaries carry TextControlSelectionHighlightColor and
-# their TextBox / PasswordBox / RichTextBox styles bind SelectionBrush to it,
-# so the accent pass turns it cyan with everything else. .NET 9's (PowerShell
-# 7.4 / 7.5) carry neither: the key is absent and the styles never set
-# SelectionBrush, so a selection falls back to SystemColors.HighlightBrush --
-# the Windows highlight blue, on the Darkroom ground.
-#
-# This backfills the .NET 10 contract where it is missing, inside the Fluent
-# dictionary that owns the style (never on the window, whose own dictionary
-# holds only the Snip* tokens): the key is added when nothing resolves it, and
-# a style with no SelectionBrush setter anywhere in its BasedOn chain is
-# replaced by one BasedOn it that adds the setter. On .NET 10 both checks find
-# Fluent's own entries and nothing is written. Like the other passes it runs
-# again after Show() rebuilds the dictionaries, and is a no-op on a second run.
-function Set-SnipTextSelectionBrush {
+# .NET 10's Fluent styles for TextBox, PasswordBox and RichTextBox bind
+# SelectionBrush to TextControlSelectionHighlightColor, which the theme
+# dictionary already paints cyan. .NET 9's (PowerShell 7.5) never set
+# SelectionBrush, so a selection falls back to the Windows highlight blue.
+# For a style with no SelectionBrush setter anywhere in its BasedOn chain this
+# adds one BasedOn it, binding the same key, to -Dictionary; on .NET 10 every
+# chain already has the setter and nothing is added. -Window is any window
+# Fluent has themed: the stock styles are read through it. Returns the number
+# of styles added.
+function Add-SnipTextSelectionStyles {
     [CmdletBinding()]
     param(
-        [Parameter(Mandatory)]
-        [System.Windows.Window]$Window,
-        [string]$Accent = $script:SnipDarkroomTokens.Accent
+        [Parameter(Mandatory)] [System.Windows.ResourceDictionary]$Dictionary,
+        [Parameter(Mandatory)] [System.Windows.Window]$Window
     )
 
-    $selectionKey = 'TextControlSelectionHighlightColor'
-    $selectionProperty = [System.Windows.Controls.Primitives.TextBoxBase]::SelectionBrushProperty
-    $passwordProperty = [System.Windows.Controls.PasswordBox]::SelectionBrushProperty
-    $types = @($script:SnipTextSelectionTypes | ForEach-Object { $_ -as [type] } |
-        Where-Object { $null -ne $_ })
-
-    $owners = [System.Collections.Generic.List[object]]::new()
-    $visited = [System.Collections.Generic.HashSet[int]]::new()
-    $pending = [System.Collections.Generic.Queue[System.Windows.ResourceDictionary]]::new()
-    $pending.Enqueue($Window.Resources)
-    $application = [System.Windows.Application]::Current
-    if ($null -ne $application -and $null -ne $application.Resources) {
-        $pending.Enqueue($application.Resources)
-    }
-    while ($pending.Count -gt 0) {
-        $dictionary = $pending.Dequeue()
-        if ($null -eq $dictionary) { continue }
-        $identity = [System.Runtime.CompilerServices.RuntimeHelpers]::GetHashCode($dictionary)
-        if (-not $visited.Add($identity)) { continue }
-        foreach ($merged in @($dictionary.MergedDictionaries)) { $pending.Enqueue($merged) }
-        # Own keys only: Contains() also answers for the merged dictionaries,
-        # which would write the backfill onto the window instead of into Fluent.
-        $ownKeys = [System.Collections.Generic.HashSet[object]]::new()
-        foreach ($key in $dictionary.Keys) { [void]$ownKeys.Add($key) }
-        foreach ($type in $types) {
-            if ($ownKeys.Contains($type)) {
-                $owners.Add([pscustomobject]@{ Dictionary = $dictionary; Type = $type })
+    $added = 0
+    foreach ($type in [System.Windows.Controls.TextBox], [System.Windows.Controls.PasswordBox],
+            [System.Windows.Controls.RichTextBox]) {
+        $style = $Window.TryFindResource($type)
+        if ($style -isnot [System.Windows.Style]) { continue }
+        $property = if ($type -eq [System.Windows.Controls.PasswordBox]) {
+            [System.Windows.Controls.PasswordBox]::SelectionBrushProperty
+        } else { [System.Windows.Controls.Primitives.TextBoxBase]::SelectionBrushProperty }
+        $hasSetter = $false
+        for ($link = $style; $null -ne $link -and -not $hasSetter; $link = $link.BasedOn) {
+            foreach ($setter in $link.Setters) {
+                if ($setter -is [System.Windows.Setter] -and $setter.Property -eq $property) {
+                    $hasSetter = $true
+                    break
+                }
             }
         }
+        if ($hasSetter) { continue }
+        $wrapped = [System.Windows.Style]::new($type, $style)
+        $wrapped.Setters.Add([System.Windows.Setter]::new($property,
+            [System.Windows.DynamicResourceExtension]::new('TextControlSelectionHighlightColor')))
+        $wrapped.Seal()
+        $Dictionary[$type] = $wrapped
+        $added++
     }
-    if ($owners.Count -eq 0) { return 0 }
+    $added
+}
 
-    $changed = 0
-    try {
-        if ($null -eq $Window.TryFindResource($selectionKey)) {
-            $channels = Get-SnipColorChannels -Color $Accent
-            $brush = [System.Windows.Media.SolidColorBrush]::new(
-                [System.Windows.Media.Color]::FromArgb(
-                    [byte]$channels.A, [byte]$channels.R, [byte]$channels.G, [byte]$channels.B))
-            $brush.Freeze()
-            $owners[0].Dictionary[$selectionKey] = $brush
-            $changed++
+# The one Darkroom theme dictionary, built on the first themed window and
+# shared by every window after it.
+$script:SnipThemeDictionary = $null
+
+# Returns the process-wide Darkroom dictionary: every Darkroom token as
+# Snip<Token>Brush / Snip<Token>Color, every Fluent key in the tables above on
+# its token, and on .NET 9 the cyan text selection. Every brush is frozen and
+# nothing in it is ever written again, so one instance serves every window.
+#
+# -Window is a window whose ThemeMode is already set and which does not merge
+# this dictionary yet: the gradients are copies of Fluent's own brushes, and the
+# text selection wraps Fluent's own styles, both read through it.
+function Get-SnipThemeDictionary {
+    [CmdletBinding()]
+    [OutputType([System.Windows.ResourceDictionary])]
+    param([Parameter(Mandatory)] [System.Windows.Window]$Window)
+
+    if ($null -ne $script:SnipThemeDictionary) { return $script:SnipThemeDictionary }
+
+    $dictionary = [System.Windows.ResourceDictionary]::new()
+    [void](Register-SnipDarkroomResources -Resources $dictionary)
+    $accent = Get-SnipAccentPalette
+    $toColor = {
+        param([string]$Spec)
+        $token, $alpha = $Spec -split '@'
+        $hex = if ($script:SnipDarkroomTokens.Contains($token)) {
+            $script:SnipDarkroomTokens[$token]
+        } else { $accent.($token -replace '^Accent', '').Hex }
+        $channels = Get-SnipColorChannels -Color $hex
+        $a = if ($alpha) { [Convert]::ToByte($alpha, 16) } else { [byte]$channels.A }
+        [System.Windows.Media.Color]::FromArgb($a, [byte]$channels.R, [byte]$channels.G,
+            [byte]$channels.B)
+    }
+
+    foreach ($group in $script:SnipFluentColorTokens.GetEnumerator()) {
+        $color = & $toColor $group.Key
+        foreach ($key in -split $group.Value) { $dictionary[$key] = $color }
+    }
+    foreach ($group in $script:SnipFluentBrushTokens.GetEnumerator()) {
+        $brush = [System.Windows.Media.SolidColorBrush]::new((& $toColor $group.Key))
+        $brush.Freeze()
+        foreach ($key in -split $group.Value) { $dictionary[$key] = $brush }
+    }
+    foreach ($entry in $script:SnipFluentGradientTokens.GetEnumerator()) {
+        $stock = $Window.TryFindResource($entry.Key)
+        if ($stock -isnot [System.Windows.Media.GradientBrush]) { continue }
+        $stops = @(-split $entry.Value)
+        $brush = $stock.Clone()
+        for ($index = 0; $index -lt [math]::Min($stops.Count, $brush.GradientStops.Count); $index++) {
+            $brush.GradientStops[$index].Color = if ($stops[$index] -ne '-') {
+                & $toColor $stops[$index]
+            } else { $stock.GradientStops[$index].Color }
         }
-        foreach ($owner in $owners) {
-            $style = $owner.Dictionary[$owner.Type]
-            if ($style -isnot [System.Windows.Style]) { continue }
-            $hasSetter = $false
-            for ($link = $style; $null -ne $link -and -not $hasSetter; $link = $link.BasedOn) {
-                foreach ($setter in $link.Setters) {
-                    if ($setter -is [System.Windows.Setter] -and
-                            ($setter.Property -eq $selectionProperty -or
-                             $setter.Property -eq $passwordProperty)) {
-                        $hasSetter = $true
-                        break
+        if (-not $brush.CanFreeze) {
+            Write-SnipDiag -Message "theme gradient '$($entry.Key)' still holds a resource reference"
+            continue
+        }
+        $brush.Freeze()
+        $dictionary[$entry.Key] = $brush
+    }
+    [void](Add-SnipTextSelectionStyles -Dictionary $dictionary -Window $Window)
+
+    $script:SnipThemeDictionary = $dictionary
+    $dictionary
+}
+
+# Opts one window into Fluent's dictionaries. ThemeMode is the experimental
+# .NET 9 API, so it is set through reflection and this is a no-op on a runtime
+# where the type is absent.
+function Set-SnipWindowThemeMode {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)] [System.Windows.Window]$Window,
+        [string]$Mode = 'Dark'
+    )
+
+    $themeModeType = 'System.Windows.ThemeMode' -as [type]
+    if ($null -eq $themeModeType) { return }
+    try {
+        $Window.GetType().GetProperty('ThemeMode').SetValue($Window,
+            [Activator]::CreateInstance($themeModeType, @($Mode)))
+    } catch {
+        Write-SnipDiag -Message 'ThemeMode apply failed' -ErrorRecord $_
+    }
+}
+
+# The one WPF object kept alive for the whole process. With no other WPF window
+# or HwndSource alive, every Window.Show() waits about 200 ms on this class of
+# machine while WPF's render thread builds its composition target, and SnipIT
+# keeps no WPF window open between windows. A message-only HwndSource (parent
+# HWND_MESSAGE) is never visible, never in the z-order, the taskbar or Alt+Tab,
+# and the capture path never lists it, yet it keeps that render thread and
+# target alive so Settings, About, the widget and the editor open in a few
+# milliseconds instead.
+$script:SnipWpfAnchor = $null
+$script:SnipWpfAnchorTried = $false
+
+# Creates the anchor once and does nothing afterwards. The idle warm-up runs it,
+# and Initialize-SnipWindowTheme runs it before any window is shown, so a window
+# opened before the warm-up got there pays the cost once, not twice. A failure
+# is logged and not retried: the windows then open as they always did.
+#
+# Where WPF renders in software (render tier 0, as on a remote desktop without
+# a GPU) there is no such wait: measured there the anchor opens windows no
+# faster and only costs about 20 MB and 130 ms of warm-up, so none is made.
+function Initialize-SnipWpfAnchor {
+    [CmdletBinding()]
+    param([int]$RenderTier = ([System.Windows.Media.RenderCapability]::Tier -shr 16))
+
+    if ($script:SnipWpfAnchorTried) { return }
+    $script:SnipWpfAnchorTried = $true
+    if ($RenderTier -eq 0) { return }
+    try {
+        $parameters = [System.Windows.Interop.HwndSourceParameters]::new('SnipITWpfAnchor')
+        $parameters.ParentWindow = [IntPtr]::new(-3)    # HWND_MESSAGE
+        $parameters.WindowStyle = [int]0x80000000       # WS_POPUP, never WS_VISIBLE
+        $parameters.ExtendedWindowStyle = 0x80          # WS_EX_TOOLWINDOW
+        $parameters.Width = 0
+        $parameters.Height = 0
+        $script:SnipWpfAnchor = [System.Windows.Interop.HwndSource]::new($parameters)
+    } catch {
+        Write-SnipDiag -Message 'WPF anchor could not be created' -ErrorRecord $_
+    }
+}
+
+# Disposes the anchor on the way out. Safe to call twice, or with none created.
+function Remove-SnipWpfAnchor {
+    [CmdletBinding()]
+    param()
+
+    $anchor = $script:SnipWpfAnchor
+    $script:SnipWpfAnchor = $null
+    $script:SnipWpfAnchorTried = $false
+    if ($null -eq $anchor) { return }
+    try { $anchor.Dispose() }
+    catch { Write-SnipDiag -Message 'WPF anchor could not be disposed' -ErrorRecord $_ }
+}
+
+# The never-shown window the Fluent step leaves for the Dictionary step.
+$script:SnipThemeWarmupWindow = $null
+
+# Pays the theme's one-time costs ahead of the first window a user opens, in
+# three steps of roughly equal size: decoding the window icon (Icon), loading
+# the Fluent assembly and its Dark dictionary (Fluent), and building the
+# Darkroom dictionary (Dictionary). With no -Step all three run; the idle
+# warm-up runs one per idle moment so none holds the UI thread for long. Once
+# a window has built the dictionary, Fluent and Dictionary do nothing. Shows
+# nothing, never throws, and is safe to call again.
+function Initialize-SnipThemeWarmup {
+    [CmdletBinding()]
+    param(
+        [ValidateSet('Icon', 'Fluent', 'Dictionary')]
+        [string[]]$Step = @('Icon', 'Fluent', 'Dictionary')
+    )
+
+    foreach ($name in $Step) {
+        try {
+            switch ($name) {
+                'Icon' { [void](Get-SnipWindowIconSource) }
+                'Fluent' {
+                    if ($null -ne $script:SnipThemeDictionary -or
+                        $null -ne $script:SnipThemeWarmupWindow) { break }
+                    $script:SnipThemeWarmupWindow = [System.Windows.Window]::new()
+                    Set-SnipWindowThemeMode -Window $script:SnipThemeWarmupWindow
+                    [void]$script:SnipThemeWarmupWindow.TryFindResource('ApplicationBackgroundBrush')
+                }
+                'Dictionary' {
+                    $window = $script:SnipThemeWarmupWindow
+                    $script:SnipThemeWarmupWindow = $null
+                    try {
+                        if ($null -eq $script:SnipThemeDictionary) {
+                            if ($null -eq $window) { $window = [System.Windows.Window]::new() }
+                            [void](Initialize-SnipWindowTheme -Window $window)
+                        }
+                    } finally {
+                        if ($null -ne $window) { $window.Close() }
                     }
                 }
             }
-            if ($hasSetter) { continue }
-            $property = if ($owner.Type -eq [System.Windows.Controls.PasswordBox]) {
-                $passwordProperty } else { $selectionProperty }
-            $wrapped = [System.Windows.Style]::new($owner.Type, $style)
-            $wrapped.Setters.Add([System.Windows.Setter]::new($property,
-                [System.Windows.DynamicResourceExtension]::new($selectionKey)))
-            $owner.Dictionary[$owner.Type] = $wrapped
-            $changed++
+        } catch {
+            Write-SnipDiag -Message "Theme warm-up step '$name' failed" -ErrorRecord $_
         }
-    } catch {
-        Write-SnipDiag -Message 'text selection backfill failed' -ErrorRecord $_
     }
-    $changed
 }
 
 # Windows 11 21H2 is where the caption, border and backdrop attributes below
@@ -7574,23 +9319,60 @@ function Set-SnipWindowChrome {
     $applied
 }
 
+# The SnipIT mark as a WPF window icon: decoded once from the embedded PNG
+# (the 32 px artwork drawn for small sizes, else the master), frozen so any
+# thread's window can share it, and cached. A failed decode is cached too, so
+# a broken logo costs one diagnostic line rather than a retry per window, and
+# the window simply keeps its default icon.
+$script:SnipWindowIconSource = $null
+
+function Get-SnipWindowIconSource {
+    [CmdletBinding()]
+    param()
+
+    if ($null -ne $script:SnipWindowIconSource) {
+        if ($script:SnipWindowIconSource -is [System.Windows.Media.ImageSource]) {
+            return $script:SnipWindowIconSource
+        }
+        return $null
+    }
+    $script:SnipWindowIconSource = $false
+    try {
+        $iconBytes = Get-SnipLogoPngBytes -Variant Small
+        if ($null -eq $iconBytes) { $iconBytes = Get-SnipLogoPngBytes -Variant Master }
+        if ($null -eq $iconBytes) { return $null }
+        $iconStream = [System.IO.MemoryStream]::new([byte[]]$iconBytes)
+        try {
+            $iconImage = [System.Windows.Media.Imaging.BitmapImage]::new()
+            $iconImage.BeginInit()
+            $iconImage.StreamSource = $iconStream
+            $iconImage.CacheOption = [System.Windows.Media.Imaging.BitmapCacheOption]::OnLoad
+            $iconImage.EndInit()
+            $iconImage.Freeze()
+        } finally { $iconStream.Dispose() }
+        $script:SnipWindowIconSource = $iconImage
+        return $iconImage
+    } catch {
+        Write-SnipDiag -Message 'Window icon could not be decoded; keeping the default icon' -ErrorRecord $_
+        return $null
+    }
+}
+
 # Applies the Darkroom theme to one window and returns the mode used.
 #
 # This is the whole theme layer. SnipIT owns no styles and no control
 # templates: setting ThemeMode installs Microsoft's own Fluent dictionaries and
-# the UI reads those keys by name. Four steps then make them Darkroom:
-#
-#   Register-SnipDarkroomResources  publishes every token as Snip<Token>Brush /
-#                                   Snip<Token>Color on the window, for the
-#                                   surfaces Fluent has no key for (the mat).
-#   Set-SnipDarkroomSurfaces        rewrites every neutral Fluent key onto the
-#                                   opaque token it reads as.
-#   Set-SnipAccentColors            moves every accent to the fixed cyan.
-#   Set-SnipTextSelectionBrush      backfills the cyan text selection .NET 9's
-#                                   Fluent styles leave on the Windows blue.
+# the UI reads those keys by name. The Darkroom dictionary (Get-SnipThemeDictionary)
+# is then merged after Fluent's, so it wins every lookup: the Darkroom tokens as
+# Snip<Token>Brush / Snip<Token>Color for the surfaces Fluent has no key for
+# (the mat), and every Fluent key the tables above repaint.
 #
 # Colour in the app therefore means one of two things: cyan, the app is
 # pointing at something; coral and the other swatches, the user drew it.
+#
+# Show() rebuilds the Fluent dictionary it installed, but it replaces that one
+# entry in place: the Darkroom dictionary stays merged after it and needs no
+# second pass.
 #
 # -Surface picks the window's ground: Chrome for the editor, the overlay and
 # the small tool windows, Panel for dialogs (Settings, About), which sit a
@@ -7598,12 +9380,12 @@ function Set-SnipWindowChrome {
 #
 # High Contrast is the one theme SnipIT must not touch: those palettes are
 # deliberately coloured and the user chose them to be legible, so -HighContrast
-# turns both passes off, publishes the Snip* keys as the matching system
+# leaves Fluent's keys alone, publishes the Snip* keys as the matching system
 # colours and grounds the window by resource reference. The value is a
 # parameter so the suite can exercise both paths.
 #
 # ThemeMode is the experimental .NET 9 API, so it is set through reflection and
-# the whole call is a no-op on a runtime where the type is absent.
+# that step is a no-op on a runtime where the type is absent.
 function Initialize-SnipWindowTheme {
     [CmdletBinding()]
     param(
@@ -7613,39 +9395,27 @@ function Initialize-SnipWindowTheme {
         [ValidateSet('Chrome', 'Panel')] [string]$Surface = 'Chrome'
     )
 
+    # Every window is themed before it is shown, so this is the one place that
+    # makes sure the anchor is up ahead of the first Show().
+    Initialize-SnipWpfAnchor
+
     # One theme. The Fluent Dark dictionaries are the starting point because
-    # their ink is light, and the passes below move every surface onto the
-    # Darkroom tokens; the Windows app theme is never consulted.
+    # their ink is light, and the Darkroom dictionary moves every surface onto
+    # its tokens; the Windows app theme is never consulted.
     $Mode = 'Dark'
 
-    $themeModeType = 'System.Windows.ThemeMode' -as [type]
-    if ($null -ne $themeModeType) {
-        try {
-            $themeMode = [Activator]::CreateInstance($themeModeType, @($Mode))
-            $app = [System.Windows.Application]::Current
-            if ($null -ne $app) {
-                $app.GetType().GetProperty('ThemeMode').SetValue($app, $themeMode)
-            }
-            $Window.GetType().GetProperty('ThemeMode').SetValue($Window, $themeMode)
-        } catch {
-            Write-SnipDiag -Message 'ThemeMode apply failed' -ErrorRecord $_
-        }
-    }
+    # Every SnipIT window comes through here, so this is where it gets the
+    # SnipIT mark for its caption, taskbar button and Alt+Tab entry instead of
+    # the host's pwsh.exe icon.
+    $windowIcon = Get-SnipWindowIconSource
+    if ($null -ne $windowIcon -and $null -eq $Window.Icon) { $Window.Icon = $windowIcon }
 
-    # The Snip* keys go on first, so anything resolving one -- XAML already
-    # loaded, a menu built later -- finds it on the window whatever the mode.
-    [void](Register-SnipDarkroomResources -Resources $Window.Resources `
-        -HighContrast $HighContrast)
+    Set-SnipWindowThemeMode -Window $Window -Mode $Mode
 
-    # Applying ThemeMode leaves Window.Background transparent so a DWM backdrop
-    # can show through, and several Fluent bar fills are themselves translucent.
-    # Ungrounded, those composite over whatever is behind the window. Ground the
-    # window on an opaque Darkroom brush instead, frozen so it is cheap and
-    # thread-safe. AllowsTransparency surfaces (the Smart overlay) must stay
-    # transparent.
     if ($HighContrast) {
         # Leave the High Contrast palette exactly as Windows built it, ground
         # included -- by reference, so a dictionary rebuild still resolves.
+        [void](Register-SnipDarkroomResources -Resources $Window.Resources -HighContrast $true)
         if (-not $Window.AllowsTransparency) {
             $Window.SetResourceReference(
                 [System.Windows.Controls.Control]::BackgroundProperty,
@@ -7653,61 +9423,45 @@ function Initialize-SnipWindowTheme {
         }
         return $Mode
     }
-    $groundChannels = Get-SnipColorChannels -Color $script:SnipDarkroomTokens[$Surface]
-    $groundBrush = [System.Windows.Media.SolidColorBrush]::new(
-        [System.Windows.Media.Color]::FromRgb(
-            [byte]$groundChannels.R, [byte]$groundChannels.G, [byte]$groundChannels.B))
-    $groundBrush.Freeze()
-    if (-not $Window.AllowsTransparency) { $Window.Background = $groundBrush }
-    [void](Set-SnipDarkroomSurfaces -Window $Window)
-    # Accent second: the surface pass skips every key holding 'Accent', but half
-    # the accent-valued keys are not spelled that way, so the cyan goes on after
-    # the surfaces rather than under them.
-    [void](Set-SnipAccentColors -Window $Window)
-    [void](Set-SnipTextSelectionBrush -Window $Window)
 
-    # Show() rebuilds the Fluent dictionaries from scratch (the same rebuild that
-    # invalidates brushes cached before the window is up), which restores the
-    # stock entries this function just rewrote. Re-run once the tree is loaded,
-    # then unhook: the handler is a fixup for that one rebuild, not a live theme
-    # watcher.
-    #
-    # GetNewClosure() runs the handler inside a dynamic module, whose command
-    # lookup does not always reach the scope this script was dot-sourced into, so
-    # the functions it needs are captured as scriptblocks rather than called by
-    # name -- the same idiom Connect-SnipWindowLifecycle uses for its seams.
-    #
-    # The caption bar rides along on the same hook. It is DWM's surface, not
-    # WPF's, so it needs an HWND, and Loaded is the first moment one exists --
-    # SourceInitialized would be earlier but the window is not on screen until
-    # Loaded anyway, so nothing is visible in between.
-    $themeState = [pscustomobject]@{
-        Mode = $Mode
-        Ground = $groundBrush
+    $theme = Get-SnipThemeDictionary -Window $Window
+    if (-not $Window.Resources.MergedDictionaries.Contains($theme)) {
+        $Window.Resources.MergedDictionaries.Add($theme)
+    }
+
+    # Applying ThemeMode leaves Window.Background transparent so a DWM backdrop
+    # can show through, and several Fluent bar fills are themselves translucent.
+    # Ungrounded, those composite over whatever is behind the window. Ground the
+    # window on the opaque, frozen token brush instead. AllowsTransparency
+    # surfaces (the Smart overlay) must stay transparent.
+    if (-not $Window.AllowsTransparency) {
+        $Window.Background = $theme[(Get-SnipDarkroomResourceKey $Surface)]
+    }
+
+    # The caption bar is DWM's surface, not WPF's, so it needs an HWND, and
+    # Loaded is the first moment one exists with the window about to appear.
+    # The handler runs once and unhooks. GetNewClosure() runs it inside a
+    # dynamic module whose command lookup does not always reach the scope this
+    # script was dot-sourced into, so the functions it needs are captured as
+    # scriptblocks -- the same idiom Connect-SnipWindowLifecycle uses.
+    $chromeState = [pscustomobject]@{
         Handler = $null
-        Surfaces = ${function:Set-SnipDarkroomSurfaces}
-        Accent = ${function:Set-SnipAccentColors}
-        Selection = ${function:Set-SnipTextSelectionBrush}
         Chrome = ${function:Set-SnipWindowChrome}
         Diagnose = ${function:Write-SnipDiag}
     }
-    $reapply = [System.Windows.RoutedEventHandler]{
+    $paintChrome = [System.Windows.RoutedEventHandler]{
         param($sender, $eventArgs)
         try {
-            if (-not $sender.AllowsTransparency) { $sender.Background = $themeState.Ground }
-            [void](& $themeState.Surfaces -Window $sender)
-            [void](& $themeState.Accent -Window $sender)
-            [void](& $themeState.Selection -Window $sender)
-            [void](& $themeState.Chrome `
+            [void](& $chromeState.Chrome `
                 -Hwnd ([System.Windows.Interop.WindowInteropHelper]::new($sender).Handle))
         } catch {
-            & $themeState.Diagnose -Message 'theme reapply failed' -ErrorRecord $_
+            & $chromeState.Diagnose -Message 'window chrome failed' -ErrorRecord $_
         } finally {
-            if ($null -ne $themeState.Handler) { $sender.Remove_Loaded($themeState.Handler) }
+            $sender.Remove_Loaded($chromeState.Handler)
         }
     }.GetNewClosure()
-    $themeState.Handler = $reapply
-    $Window.Add_Loaded($reapply)
+    $chromeState.Handler = $paintChrome
+    $Window.Add_Loaded($paintChrome)
     # A window that is already up -- a re-theme rather than a first paint --
     # never raises Loaded again, so take the handle now if there is one.
     [void](Set-SnipWindowChrome `
@@ -7722,9 +9476,16 @@ function Connect-SnipWindowLifecycle {
     param(
         [Parameter(Mandatory)] [System.Windows.Window]$Window,
         [scriptblock]$Register = { param($hwnd) Register-SelfWindowHandle -Hwnd $hwnd },
-        [scriptblock]$Unregister = { param($hwnd) Unregister-SelfWindowHandle -Hwnd $hwnd }
+        [scriptblock]$Unregister = { param($hwnd) Unregister-SelfWindowHandle -Hwnd $hwnd },
+        # A utility context whose RegisterWindow / UnregisterWindow, when it
+        # offers them, replace the two above.
+        $Context
     )
 
+    if ($null -ne $Context) {
+        $Register = Get-SnipContextService -Context $Context -Name RegisterWindow -Default $Register
+        $Unregister = Get-SnipContextService -Context $Context -Name UnregisterWindow -Default $Unregister
+    }
     $helper = [System.Windows.Interop.WindowInteropHelper]::new($Window)
     $state = [pscustomobject]@{
         Window = $Window
@@ -7760,6 +9521,126 @@ function Connect-SnipWindowLifecycle {
     $Window.Add_SourceInitialized($sourceInitialized)
     $Window.Add_Closed($closed)
     $state
+}
+
+# The scriptblock a utility context offers as -Name, or -Default when it
+# offers none.
+function Get-SnipContextService {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)] $Context,
+        [Parameter(Mandatory)] [string]$Name,
+        [scriptblock]$Default
+    )
+
+    $property = $Context.PSObject.Properties[$Name]
+    if ($null -ne $property -and $property.Value -is [scriptblock]) { return $property.Value }
+    $Default
+}
+
+# The half Settings and About share: the window's HWND counts as SnipIT's own
+# while it lives, the context's OnSurfaceReady hears of it once it has a handle,
+# and Esc or the close button closes it as cancelled. Its Surface.Close is how
+# the coordinator closes it with another result.
+function New-SnipUtilityWindow {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)] [string]$Name,
+        [Parameter(Mandatory)] $Context,
+        [Parameter(Mandatory)] [string]$CloseButtonName
+    )
+
+    $window = New-SnipXamlWindow -Name $Name -Surface Panel
+    $closeButton = $window.FindName($CloseButtonName)
+    $state = [pscustomobject]@{ Result = 'UserCancelled'; Published = $false }
+    $surface = [pscustomobject]@{ Window = $window; RequestedResult = 'UserCancelled'; Close = $null }
+    $surface.Close = {
+        param([string]$Result = 'Preempted')
+        $state.Result = $Result
+        $surface.RequestedResult = $Result
+        if ($window.IsVisible) { $window.Close() }
+    }.GetNewClosure()
+    $lifecycle = Connect-SnipWindowLifecycle -Window $window -Context $Context
+    $onSurfaceReady = Get-SnipContextService -Context $Context -Name OnSurfaceReady
+    $readyHandler = [EventHandler]{
+        param($sender, $eventArgs)
+        if (-not $state.Published -and $null -ne $onSurfaceReady) {
+            $state.Published = $true
+            & $onSurfaceReady $surface | Out-Null
+        }
+    }.GetNewClosure()
+    $keyHandler = [System.Windows.Input.KeyEventHandler]{
+        param($sender, $eventArgs)
+        if ($eventArgs.Key -eq [System.Windows.Input.Key]::Escape) {
+            $state.Result = 'UserCancelled'
+            $window.Close()
+            $eventArgs.Handled = $true
+        }
+    }.GetNewClosure()
+    $closeHandler = [System.Windows.RoutedEventHandler]{
+        param($sender, $eventArgs)
+        $state.Result = 'UserCancelled'
+        $window.Close()
+    }.GetNewClosure()
+    $window.Add_SourceInitialized($readyHandler)
+    $window.Add_KeyDown($keyHandler)
+    $closeButton.Add_Click($closeHandler)
+    [pscustomobject]@{
+        Window = $window
+        Context = $Context
+        Lifecycle = $lifecycle
+        State = $state
+        Surface = $surface
+        Detach = {
+            $window.Remove_SourceInitialized($readyHandler)
+            $window.Remove_KeyDown($keyHandler)
+            $closeButton.Remove_Click($closeHandler)
+        }.GetNewClosure()
+    }
+}
+
+# Shows a New-SnipUtilityWindow modally -- or, with -TestAction, off-screen
+# while the action runs -- then unhooks it (-Detach is the caller's own
+# handlers), tells the context's OnSurfaceClosed how it ended, and returns that.
+function Show-SnipUtilityWindow {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)] $Utility,
+        [Parameter(Mandatory)] $Kit,
+        [scriptblock]$TestAction,
+        [scriptblock]$Detach = {}
+    )
+
+    $window = $Utility.Window
+    try {
+        if ($TestAction) {
+            $window.WindowStartupLocation = 'Manual'
+            $window.Left = -10000
+            $window.Top = -10000
+            $window.ShowActivated = $false
+            $window.Show()
+            $window.UpdateLayout()
+            & $TestAction $Kit | Out-Null
+            if ($window.IsVisible) { $window.Close() }
+        } else {
+            $window.ShowDialog() | Out-Null
+        }
+    } catch {
+        $Utility.State.Result = 'Failed'
+        throw
+    } finally {
+        try {
+            if ($window.IsVisible) { $window.Close() }
+            & $Utility.Detach
+            & $Detach
+        } finally {
+            $onSurfaceClosed = Get-SnipContextService -Context $Utility.Context -Name OnSurfaceClosed
+            if ($null -ne $onSurfaceClosed) {
+                & $onSurfaceClosed $Utility.State.Result $Utility.Surface | Out-Null
+            }
+        }
+    }
+    $Utility.State.Result
 }
 
 $script:SnipDispatcherCrashRegistration = $null
@@ -7831,19 +9712,24 @@ function Register-SnipDispatcherCrashHandler {
 }
 
 function Convert-BitmapToBitmapSource {
+    # One copy: WPF reads the locked GDI+ pixels straight into a frozen Bgra32
+    # source. Going through GetHbitmap and CreateBitmapSourceFromHBitmap made
+    # two more full copies, and the InteropBitmap it returned was never freed.
+    # Unlike GetHbitmap, translucent pixels keep their own colour instead of
+    # being blended with light grey; opaque pixels are identical.
     param([System.Drawing.Bitmap]$Bitmap)
-    # DeleteObject lives on the main [Native] class defined at startup — no per-call JIT.
-    $hbmp = [IntPtr]::Zero
+    $rect = [System.Drawing.Rectangle]::new(0, 0, $Bitmap.Width, $Bitmap.Height)
+    $data = $Bitmap.LockBits($rect, [System.Drawing.Imaging.ImageLockMode]::ReadOnly,
+        [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
     try {
-        $hbmp = $Bitmap.GetHbitmap()
-        $src = [System.Windows.Interop.Imaging]::CreateBitmapSourceFromHBitmap(
-            $hbmp, [IntPtr]::Zero,
-            [System.Windows.Int32Rect]::Empty,
-            [System.Windows.Media.Imaging.BitmapSizeOptions]::FromEmptyOptions())
+        $src = [System.Windows.Media.Imaging.BitmapSource]::Create(
+            $data.Width, $data.Height, 96.0, 96.0,
+            [System.Windows.Media.PixelFormats]::Bgra32, $null,
+            $data.Scan0, $data.Stride * $data.Height, $data.Stride)
         $src.Freeze()
         return $src
     } finally {
-        if ($hbmp -ne [IntPtr]::Zero) { [Native]::DeleteObject($hbmp) | Out-Null }
+        $Bitmap.UnlockBits($data)
     }
 }
 
@@ -7898,365 +9784,10 @@ function Save-CaptureToFile {
 
 $script:SnipNativeInitializer = {
 
-$pinvoke = @'
-using System;
-using System.Runtime.InteropServices;
-using System.Drawing;
-
-public static class Native {
-    // DPI awareness
-    [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr value);
-    public static readonly IntPtr DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = new IntPtr(-4);
-
-    // Hotkey
-    [DllImport("user32.dll")] public static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
-    [DllImport("user32.dll")] public static extern bool UnregisterHotKey(IntPtr hWnd, int id);
-
-    // Window discovery
-    [StructLayout(LayoutKind.Sequential)]
-    public struct POINT { public int X; public int Y; }
-    [StructLayout(LayoutKind.Sequential)]
-    public struct RECT { public int Left, Top, Right, Bottom; }
-
-    [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(POINT p);
-    [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr hWnd, uint flags);
-    [DllImport("user32.dll")] public static extern IntPtr GetWindow(IntPtr hWnd, uint command);
-    [DllImport("user32.dll")] public static extern IntPtr MonitorFromPoint(POINT point, uint flags);
-    public const uint GA_ROOT = 2;
-    public const uint GW_HWNDNEXT = 2;
-    public const uint MONITOR_DEFAULTTONEAREST = 2;
-
-    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
-    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
-
-    // Visibility + show/hide for SnipIT-owned windows. We hide our chrome
-    // around CopyFromScreen so widget / preview UI doesn't get baked into
-    // captures, then SW_SHOWNA back without stealing focus.
-    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
-    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
-    [DllImport("user32.dll", SetLastError = true)]
-    public static extern bool SetWindowPos(IntPtr hWnd, IntPtr insertAfter,
-        int x, int y, int width, int height, uint flags);
-    public const int SW_HIDE   = 0;
-    public const int SW_SHOWNA = 8;   // show without activating (don't steal focus)
-    public static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
-    public const uint SWP_NOZORDER = 0x0004;
-    public const uint SWP_NOACTIVATE = 0x0010;
-    public const uint SWP_SHOWWINDOW = 0x0040;
-
-    [DllImport("shcore.dll")]
-    public static extern int GetDpiForMonitor(IntPtr monitor, int dpiType,
-        out uint dpiX, out uint dpiY);
-    public const int MDT_EFFECTIVE_DPI = 0;
-
-    // Monitor identity. EDD_GET_DEVICE_INTERFACE_NAME swaps DeviceID from a
-    // MONITOR\... key to the \\?\DISPLAY#... interface path, which is the form
-    // that lines up with WmiMonitorID's InstanceName.
-    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-    public struct DISPLAY_DEVICE {
-        public int cb;
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)]  public string DeviceName;
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DeviceString;
-        public int StateFlags;
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DeviceID;
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DeviceKey;
-    }
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-    public static extern bool EnumDisplayDevices(string device, uint deviceIndex,
-        ref DISPLAY_DEVICE displayDevice, uint flags);
-    public const uint EDD_GET_DEVICE_INTERFACE_NAME = 0x00000001;
-
-    // DWM extended frame bounds (no drop shadow)
-    [DllImport("dwmapi.dll")]
-    public static extern int DwmGetWindowAttribute(IntPtr hWnd, int attr, out RECT rect, int size);
-    public const int DWMWA_EXTENDED_FRAME_BOUNDS = 9;
-
-    // Window chrome the app does not draw: the caption bar, its text, the
-    // window border and the system backdrop behind them all. Win11 21H2+.
-    [DllImport("dwmapi.dll")]
-    public static extern int DwmSetWindowAttribute(IntPtr hWnd, int attr, ref int value, int size);
-    [DllImport("dwmapi.dll")]
-    public static extern int DwmGetWindowAttribute(IntPtr hWnd, int attr, out int value, int size);
-    public const int DWMWA_SYSTEMBACKDROP_TYPE = 38;
-    public const int DWMSBT_NONE = 1;           // no backdrop: the caption is opaque
-    public const int DWMWA_USE_IMMERSIVE_DARK_MODE = 20;
-    public const int DWMWA_BORDER_COLOR = 34;
-    public const int DWMWA_CAPTION_COLOR = 35;
-    public const int DWMWA_TEXT_COLOR = 36;
-
-    // Cursor pos in screen pixels
-    [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT p);
-
-    // GDI cleanup for handles returned by Bitmap.GetHbitmap()
-    [DllImport("gdi32.dll")] public static extern bool DeleteObject(IntPtr hObject);
-
-    // Shell change notification. Explorer caches the bitmap it drew for a
-    // shortcut and does not re-read the icon source just because that file's
-    // bytes changed under an unchanged path, so a regenerated SnipIT.ico stays
-    // invisible on the Desktop until the shell is told about it.
-    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
-    public static extern void SHChangeNotify(int wEventId, uint uFlags, IntPtr dwItem1, IntPtr dwItem2);
-    public const int SHCNE_UPDATEITEM = 0x00002000;
-    public const int SHCNE_ASSOCCHANGED = 0x08000000;
-    public const uint SHCNF_IDLIST = 0x0000;
-    public const uint SHCNF_PATHW = 0x0005;
-}
-'@
-
-if (-not ('Native' -as [type])) {
-    Add-Type -TypeDefinition $pinvoke -ReferencedAssemblies ([System.Drawing.Bitmap].Assembly.Location)
-}
-
-# Active-window capture needs the window the user was on *before* SnipIT took
-# the foreground: clicking the widget's Window button activates the widget, and
-# the tray menu activates the shell and then SnipIT's own notify-icon window.
-# An out-of-context foreground WinEvent hook (delivered on this thread's message
-# loop) remembers the last top-level window owned by another process that is
-# not shell chrome. The crash dialog lives here too because it needs
-# MB_TOPMOST, which the managed MessageBox wrappers do not expose: without it
-# the report opens behind the topmost capture overlays.
-$foregroundTracker = @'
-using System;
-using System.Runtime.InteropServices;
-using System.Text;
-
-public static class SnipForegroundTracker {
-    private delegate void WinEventProc(IntPtr hook, uint eventType, IntPtr hwnd,
-        int idObject, int idChild, uint eventThread, uint eventTime);
-
-    [DllImport("user32.dll")]
-    private static extern IntPtr SetWinEventHook(uint eventMin, uint eventMax,
-        IntPtr module, WinEventProc callback, uint processId, uint threadId, uint flags);
-    [DllImport("user32.dll")] private static extern bool UnhookWinEvent(IntPtr hook);
-    [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
-    [DllImport("user32.dll")] private static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
-    [DllImport("user32.dll")] private static extern bool IsWindow(IntPtr hwnd);
-    [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hwnd);
-    [DllImport("user32.dll")] private static extern bool IsIconic(IntPtr hwnd);
-    [DllImport("user32.dll")]
-    private static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint processId);
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-    private static extern int GetClassName(IntPtr hwnd, StringBuilder name, int capacity);
-
-    private const uint EVENT_SYSTEM_FOREGROUND = 0x0003;
-    private const uint WINEVENT_OUTOFCONTEXT = 0x0000;
-    private const uint WINEVENT_SKIPOWNPROCESS = 0x0002;
-    private const uint GA_ROOT = 2;
-    private static readonly uint SelfProcessId = (uint)Environment.ProcessId;
-    private static readonly string[] ShellClasses = new string[] {
-        "Shell_TrayWnd", "Shell_SecondaryTrayWnd", "NotifyIconOverflowWindow",
-        "TopLevelWindowForOverflowXamlIsland", "XamlExplorerHostIslandWindow",
-        "Windows.UI.Core.CoreWindow", "Progman", "WorkerW"
-    };
-
-    // Rooted for the hook's lifetime so the GC never collects the callback.
-    private static WinEventProc callback;
-    private static IntPtr hook = IntPtr.Zero;
-    private static IntPtr lastExternal = IntPtr.Zero;
-
-    public static bool IsRunning { get { return hook != IntPtr.Zero; } }
-
-    public static bool Start() {
-        if (hook != IntPtr.Zero) { return true; }
-        callback = OnForegroundChanged;
-        hook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND,
-            IntPtr.Zero, callback, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
-        Record(GetForegroundWindow());
-        return hook != IntPtr.Zero;
-    }
-
-    public static void Stop() {
-        if (hook != IntPtr.Zero) {
-            UnhookWinEvent(hook);
-            hook = IntPtr.Zero;
-        }
-        callback = null;
-    }
-
-    private static void OnForegroundChanged(IntPtr hookHandle, uint eventType, IntPtr hwnd,
-        int idObject, int idChild, uint eventThread, uint eventTime) {
-        if (idObject != 0) { return; }
-        Record(hwnd);
-    }
-
-    public static bool IsOwnProcessWindow(IntPtr hwnd) {
-        if (hwnd == IntPtr.Zero) { return false; }
-        uint processId;
-        GetWindowThreadProcessId(hwnd, out processId);
-        return processId == SelfProcessId;
-    }
-
-    public static bool IsCandidate(IntPtr hwnd) {
-        if (hwnd == IntPtr.Zero || !IsWindow(hwnd)) { return false; }
-        if (IsOwnProcessWindow(hwnd)) { return false; }
-        StringBuilder name = new StringBuilder(256);
-        GetClassName(hwnd, name, name.Capacity);
-        return Array.IndexOf(ShellClasses, name.ToString()) < 0;
-    }
-
-    public static void Record(IntPtr hwnd) {
-        if (hwnd == IntPtr.Zero) { return; }
-        IntPtr root = GetAncestor(hwnd, GA_ROOT);
-        if (root == IntPtr.Zero) { root = hwnd; }
-        if (IsCandidate(root)) { lastExternal = root; }
-    }
-
-    public static IntPtr GetLastExternalWindow() {
-        IntPtr hwnd = lastExternal;
-        if (hwnd == IntPtr.Zero || !IsWindow(hwnd) || !IsWindowVisible(hwnd) ||
-            IsIconic(hwnd) || IsOwnProcessWindow(hwnd)) {
-            return IntPtr.Zero;
-        }
-        return hwnd;
-    }
-
-    public static void Reset() { lastExternal = IntPtr.Zero; }
-}
-
-public static class SnipTopmostMessage {
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-    private static extern int MessageBoxW(IntPtr owner, string text, string caption, uint type);
-    private const uint MB_OK = 0x0;
-    private const uint MB_ICONERROR = 0x10;
-    private const uint MB_SETFOREGROUND = 0x10000;
-    private const uint MB_TOPMOST = 0x40000;
-
-    public static int ShowError(string text, string caption) {
-        return MessageBoxW(IntPtr.Zero, text, caption,
-            MB_OK | MB_ICONERROR | MB_SETFOREGROUND | MB_TOPMOST);
-    }
-}
-'@
-
-if (-not ('SnipForegroundTracker' -as [type])) {
-    Add-Type -TypeDefinition $foregroundTracker
-}
-
-# Blur and Pixelate rewrite every pixel under their region. A PowerShell loop
-# over a 600x400 selection is seconds of dead UI, so the two kernels live in
-# compiled code and operate on the raw BGRA buffer LockBits hands back.
-$pixelKernels = @'
-using System;
-
-public static class SnipPixels {
-    // Separable box blur. Two passes over a summed row/column window give an
-    // O(pixels) approximation of a gaussian that is visually indistinguishable
-    // from WPF's BlurEffect at the radii the editor offers.
-    public static void BoxBlur(byte[] buffer, int width, int height, int stride, int radius) {
-        if (buffer == null || width <= 0 || height <= 0 || radius <= 0) { return; }
-        byte[] scratch = new byte[buffer.Length];
-        Array.Copy(buffer, scratch, buffer.Length);
-        BlurHorizontal(scratch, buffer, width, height, stride, radius);
-        Array.Copy(buffer, scratch, buffer.Length);
-        BlurVertical(scratch, buffer, width, height, stride, radius);
-    }
-
-    private static void BlurHorizontal(byte[] source, byte[] target,
-        int width, int height, int stride, int radius) {
-        for (int y = 0; y < height; y++) {
-            int row = y * stride;
-            for (int x = 0; x < width; x++) {
-                int from = x - radius; if (from < 0) { from = 0; }
-                int to = x + radius; if (to > width - 1) { to = width - 1; }
-                int blue = 0, green = 0, red = 0, count = 0;
-                for (int sample = from; sample <= to; sample++) {
-                    int offset = row + (sample * 4);
-                    blue += source[offset];
-                    green += source[offset + 1];
-                    red += source[offset + 2];
-                    count++;
-                }
-                int write = row + (x * 4);
-                target[write] = (byte)(blue / count);
-                target[write + 1] = (byte)(green / count);
-                target[write + 2] = (byte)(red / count);
-            }
-        }
-    }
-
-    private static void BlurVertical(byte[] source, byte[] target,
-        int width, int height, int stride, int radius) {
-        for (int x = 0; x < width; x++) {
-            int column = x * 4;
-            for (int y = 0; y < height; y++) {
-                int from = y - radius; if (from < 0) { from = 0; }
-                int to = y + radius; if (to > height - 1) { to = height - 1; }
-                int blue = 0, green = 0, red = 0, count = 0;
-                for (int sample = from; sample <= to; sample++) {
-                    int offset = (sample * stride) + column;
-                    blue += source[offset];
-                    green += source[offset + 1];
-                    red += source[offset + 2];
-                    count++;
-                }
-                int write = (y * stride) + column;
-                target[write] = (byte)(blue / count);
-                target[write + 1] = (byte)(green / count);
-                target[write + 2] = (byte)(red / count);
-            }
-        }
-    }
-
-    // Mosaic: every block takes the mean colour of the source pixels it covers,
-    // the same rule Get-SnipBlockAverage states portably.
-    public static void Pixelate(byte[] buffer, int width, int height, int stride, int block) {
-        if (buffer == null || width <= 0 || height <= 0 || block <= 1) { return; }
-        for (int blockTop = 0; blockTop < height; blockTop += block) {
-            int blockBottom = blockTop + block; if (blockBottom > height) { blockBottom = height; }
-            for (int blockLeft = 0; blockLeft < width; blockLeft += block) {
-                int blockRight = blockLeft + block; if (blockRight > width) { blockRight = width; }
-                int blue = 0, green = 0, red = 0, count = 0;
-                for (int y = blockTop; y < blockBottom; y++) {
-                    int row = y * stride;
-                    for (int x = blockLeft; x < blockRight; x++) {
-                        int offset = row + (x * 4);
-                        blue += buffer[offset];
-                        green += buffer[offset + 1];
-                        red += buffer[offset + 2];
-                        count++;
-                    }
-                }
-                if (count == 0) { continue; }
-                byte averageBlue = (byte)((blue + (count / 2)) / count);
-                byte averageGreen = (byte)((green + (count / 2)) / count);
-                byte averageRed = (byte)((red + (count / 2)) / count);
-                for (int y = blockTop; y < blockBottom; y++) {
-                    int row = y * stride;
-                    for (int x = blockLeft; x < blockRight; x++) {
-                        int offset = row + (x * 4);
-                        buffer[offset] = averageBlue;
-                        buffer[offset + 1] = averageGreen;
-                        buffer[offset + 2] = averageRed;
-                    }
-                }
-            }
-        }
-    }
-}
-'@
-
-if (-not ('SnipPixels' -as [type])) {
-    Add-Type -TypeDefinition $pixelKernels
-}
-
-# Harmless second attempt. The request that matters is the one at the very top
-# of this file, before any UI assembly is loaded; by the time we get here the
-# awareness mode has been latched for a long while and this call can only be
-# refused. It stays as a belt-and-braces retry for the one case where it could
-# still succeed — a host that somehow loaded nothing at all before us — and its
-# result is deliberately not recorded, because $script:SnipDpiPerMonitorAware
-# was already resolved from what Windows reported back then.
-[Native]::SetProcessDpiAwarenessContext([Native]::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) | Out-Null
-
 $script:SelfWindowHandles = New-Object System.Collections.Generic.List[IntPtr]
 
 $script:ActivePreviewContext = $null
 
-}
-
-function Get-VirtualScreenBounds {
-    $vs = [System.Windows.Forms.SystemInformation]::VirtualScreen
-    [pscustomobject]@{ X=$vs.X; Y=$vs.Y; Width=$vs.Width; Height=$vs.Height }
 }
 
 function Get-SnipPhysicalCursorPosition {
@@ -8292,8 +9823,13 @@ function Get-SnipMonitorFriendlyNameMap {
     #
     # Results are cached against the set of device paths they were built from, so
     # reopening the tray menu is free but plugging a monitor in rebuilds the map.
+    # -CachedOnly returns an empty map instead of querying WMI when the cache
+    # does not cover these devices.
     [CmdletBinding()]
-    param([Parameter(Mandatory)] [AllowEmptyCollection()] [string[]]$DeviceNames)
+    param(
+        [Parameter(Mandatory)] [AllowEmptyCollection()] [string[]]$DeviceNames,
+        [switch]$CachedOnly
+    )
 
     $devicePaths = [ordered]@{}
     foreach ($deviceName in $DeviceNames) {
@@ -8314,6 +9850,7 @@ function Get-SnipMonitorFriendlyNameMap {
         [string]$script:SnipMonitorNameCache.Key -ceq $cacheKey) {
         return $script:SnipMonitorNameCache.Map
     }
+    if ($CachedOnly) { return @{} }
 
     $edidNames = @{}
     try {
@@ -8349,48 +9886,51 @@ function Get-SnipMonitorFriendlyNameMap {
     $map
 }
 
-function Get-SnipMonitorDescriptors {
-    [CmdletBinding()]
-    param()
+$script:SnipCaptureNativeReady = $false
 
-    $screens = @([System.Windows.Forms.Screen]::AllScreens)
+# SnipCaptureNative is compiled with the other native types at the top of the
+# file; this only starts its display-change counter, once.
+function Initialize-SnipCaptureNative {
+    if ($script:SnipCaptureNativeReady) { return }
+    if ($null -eq ('SnipCaptureNative' -as [type])) {
+        throw "SnipIT's native helpers are not compiled: $script:SnipNativeCompileError"
+    }
+    [SnipCaptureNative]::WatchDisplayChanges()
+    $script:SnipCaptureNativeReady = $true
+}
+
+function Get-SnipMonitorDescriptors {
+    # One descriptor per monitor, primary first then left to right. -Monitors
+    # reuses an enumeration the caller already holds. -SkipNameLookup never
+    # waits on WMI for friendly names (the capture path): names already
+    # cached are still used.
+    [CmdletBinding()]
+    param(
+        [object[]]$Monitors,
+        [switch]$SkipNameLookup
+    )
+
+    if ($null -eq $Monitors) {
+        Initialize-SnipCaptureNative
+        $Monitors = [SnipCaptureNative]::GetMonitors()
+    }
     $perMonitorAware = [bool]$script:SnipDpiPerMonitorAware
     $friendlyNames = @{}
     try {
-        $friendlyNames = Get-SnipMonitorFriendlyNameMap -DeviceNames (
-            [string[]]@($screens | ForEach-Object { [string]$_.DeviceName }))
+        $friendlyNames = Get-SnipMonitorFriendlyNameMap -CachedOnly:$SkipNameLookup -DeviceNames (
+            [string[]]@($Monitors | ForEach-Object { [string]$_.DeviceName }))
     } catch {}
 
-    $descriptors = foreach ($screen in $screens) {
-        $bounds = $screen.Bounds
-        $workingArea = $screen.WorkingArea
-        $point = [Native+POINT]::new()
-        $point.X = [int]($bounds.Left + [math]::Floor($bounds.Width / 2))
-        $point.Y = [int]($bounds.Top + [math]::Floor($bounds.Height / 2))
-        $monitor = [Native]::MonitorFromPoint(
-            $point, [Native]::MONITOR_DEFAULTTONEAREST)
-        [uint32]$dpiX = 96
-        [uint32]$dpiY = 96
-        if ($monitor -ne [IntPtr]::Zero) {
-            try {
-                if ([Native]::GetDpiForMonitor(
-                        $monitor, [Native]::MDT_EFFECTIVE_DPI,
-                        [ref]$dpiX, [ref]$dpiY) -ne 0) {
-                    $dpiX = 96
-                    $dpiY = 96
-                }
-            } catch {
-                $dpiX = 96
-                $dpiY = 96
-            }
-        }
-        # $bounds came from Screen.AllScreens, which is virtualized unless the
-        # process is per-monitor aware; $dpiX/$dpiY came from GetDpiForMonitor,
-        # which never is. Resolve-SnipMonitorDpi keeps the pair in one space.
-        $resolvedDpi = Resolve-SnipMonitorDpi -RawDpiX ([double]$dpiX) `
-            -RawDpiY ([double]$dpiY) -PerMonitorAware $perMonitorAware
+    $descriptors = foreach ($monitor in $Monitors) {
+        $dpiX = [double]$monitor.DpiX
+        $dpiY = [double]$monitor.DpiY
+        # Monitor bounds are virtualized unless the process is per-monitor
+        # aware; GetDpiForMonitor never is. Resolve-SnipMonitorDpi keeps the
+        # pair in one space.
+        $resolvedDpi = Resolve-SnipMonitorDpi -RawDpiX $dpiX -RawDpiY $dpiY `
+            -PerMonitorAware $perMonitorAware
         if ($resolvedDpi.Normalized -and -not $script:SnipDpiFallbackLogged -and
-            ([double]$dpiX -ne 96 -or [double]$dpiY -ne 96)) {
+            ($dpiX -ne 96 -or $dpiY -ne 96)) {
             $script:SnipDpiFallbackLogged = $true
             Write-SnipDiag -Message (
                 ('Process DPI awareness is {0} (thread {1}; Per-Monitor v2 request ' +
@@ -8399,7 +9939,7 @@ function Get-SnipMonitorDescriptors {
                 $script:SnipProcessDpiAwareness, $script:SnipThreadDpiAwareness,
                 $script:SnipDpiAwarenessGranted, [int]$dpiX, [int]$dpiY)
         }
-        $deviceName = [string]$screen.DeviceName
+        $deviceName = [string]$monitor.DeviceName
         $friendlyName = if ($friendlyNames.ContainsKey($deviceName)) {
             [string]$friendlyNames[$deviceName]
         } else { '' }
@@ -8408,17 +9948,17 @@ function Get-SnipMonitorDescriptors {
             # display by matching on it, and a friendly name is not unique.
             Id = $deviceName
             DisplayName = $friendlyName
-            X = [int]$bounds.X
-            Y = [int]$bounds.Y
-            Width = [int]$bounds.Width
-            Height = [int]$bounds.Height
-            WorkX = [int]$workingArea.X
-            WorkY = [int]$workingArea.Y
-            WorkWidth = [int]$workingArea.Width
-            WorkHeight = [int]$workingArea.Height
+            X = [int]$monitor.X
+            Y = [int]$monitor.Y
+            Width = [int]$monitor.Width
+            Height = [int]$monitor.Height
+            WorkX = [int]$monitor.WorkX
+            WorkY = [int]$monitor.WorkY
+            WorkWidth = [int]$monitor.WorkWidth
+            WorkHeight = [int]$monitor.WorkHeight
             DpiX = [double]$resolvedDpi.DpiX
             DpiY = [double]$resolvedDpi.DpiY
-            IsPrimary = [bool]$screen.Primary
+            IsPrimary = [bool]$monitor.IsPrimary
         }
     }
 
@@ -8427,63 +9967,67 @@ function Get-SnipMonitorDescriptors {
     Sort-SnipMonitorDescriptors -Descriptors ([object[]]@($descriptors))
 }
 
-function Get-SnipWindowAtPhysicalPoint {
+$script:SnipDisplayTopologyCache = $null
+
+function Get-SnipDisplayTopology {
+    # The topology captures, the tray's Display menu and the widget read.
+    # Building one is milliseconds of PowerShell, plus a WMI query for monitor
+    # names, so it is built once and reused while the monitors' device names,
+    # bounds, work areas and DPI stay the same. That is checked against a fresh
+    # native enumeration on every call (microseconds), so a display change can
+    # never leave a capture placed on a stale layout.
+    # -SkipNameLookup is for the capture path: it never waits on WMI. A later
+    # call without it rebuilds once to add the names.
+    # No monitors at all (a disconnected or locked session, a display driver
+    # mid-reset) is not an error: the last good topology is reused, or else
+    # the primary screen alone stands in, and neither is cached.
     [CmdletBinding()]
     param(
-        [Parameter(Mandatory)] $Point,
-        [object[]]$OwnHandles = @()
+        [switch]$SkipNameLookup,
+        [scriptblock]$EnumerateMonitors = { [SnipCaptureNative]::GetMonitors() }
     )
 
-    $nativePoint = [Native+POINT]::new()
-    $nativePoint.X = [int]$Point.X
-    $nativePoint.Y = [int]$Point.Y
-    $candidate = [Native]::WindowFromPoint($nativePoint)
-    if ($candidate -eq [IntPtr]::Zero) { return [IntPtr]::Zero }
-    $candidate = [Native]::GetAncestor($candidate, [Native]::GA_ROOT)
-    $own = [System.Collections.Generic.HashSet[Int64]]::new()
-    foreach ($handle in @($OwnHandles)) {
-        if ($null -ne $handle -and [IntPtr]$handle -ne [IntPtr]::Zero) {
-            [void]$own.Add(([IntPtr]$handle).ToInt64())
-        }
+    Initialize-SnipCaptureNative
+    $monitors = [SnipCaptureNative+Monitor[]]@(& $EnumerateMonitors)
+    $cache = $script:SnipDisplayTopologyCache
+    if ($monitors.Count -eq 0) {
+        if ($null -ne $cache) { return $cache.Topology }
+        $screen = [System.Windows.Forms.Screen]::PrimaryScreen
+        $center = [Native+POINT]::new()
+        $center.X = [int]($screen.Bounds.Left + [math]::Floor($screen.Bounds.Width / 2))
+        $center.Y = [int]($screen.Bounds.Top + [math]::Floor($screen.Bounds.Height / 2))
+        [uint32]$dpiX = 96
+        [uint32]$dpiY = 96
+        try {
+            $handle = [Native]::MonitorFromPoint($center, [Native]::MONITOR_DEFAULTTONEAREST)
+            if ([Native]::GetDpiForMonitor($handle, [Native]::MDT_EFFECTIVE_DPI,
+                    [ref]$dpiX, [ref]$dpiY) -ne 0) { $dpiX = 96; $dpiY = 96 }
+        } catch { $dpiX = 96; $dpiY = 96 }
+        $primary = [SnipCaptureNative+Monitor]::new()
+        $primary.DeviceName = [string]$screen.DeviceName
+        $primary.X = $screen.Bounds.X; $primary.Y = $screen.Bounds.Y
+        $primary.Width = $screen.Bounds.Width; $primary.Height = $screen.Bounds.Height
+        $primary.WorkX = $screen.WorkingArea.X; $primary.WorkY = $screen.WorkingArea.Y
+        $primary.WorkWidth = $screen.WorkingArea.Width
+        $primary.WorkHeight = $screen.WorkingArea.Height
+        $primary.DpiX = $dpiX; $primary.DpiY = $dpiY
+        $primary.IsPrimary = $true
+        return New-SnipDisplayTopology -MonitorDescriptors @(
+            Get-SnipMonitorDescriptors -Monitors @($primary) -SkipNameLookup)
     }
-
-    for ($attempt = 0; $attempt -lt 256 -and
-        $candidate -ne [IntPtr]::Zero; $attempt++) {
-        if (-not $own.Contains($candidate.ToInt64())) { return $candidate }
-        $candidate = [Native]::GetWindow($candidate, [Native]::GW_HWNDNEXT)
-        while ($candidate -ne [IntPtr]::Zero) {
-            if ([Native]::IsWindowVisible($candidate)) {
-                $bounds = [Native+RECT]::new()
-                if ([Native]::GetWindowRect($candidate, [ref]$bounds) -and
-                    $nativePoint.X -ge $bounds.Left -and $nativePoint.X -lt $bounds.Right -and
-                    $nativePoint.Y -ge $bounds.Top -and $nativePoint.Y -lt $bounds.Bottom) {
-                    break
-                }
-            }
-            $candidate = [Native]::GetWindow($candidate, [Native]::GW_HWNDNEXT)
-        }
+    $key = [SnipCaptureNative]::GetLayoutKey($monitors)
+    if ($null -ne $cache -and [string]$cache.Key -ceq $key -and
+        ($SkipNameLookup -or $cache.NamesResolved)) {
+        return $cache.Topology
     }
-    [IntPtr]::Zero
-}
-
-function Get-SnipWindowBounds {
-    [CmdletBinding()]
-    param([Parameter(Mandatory)] [IntPtr]$Hwnd)
-
-    if ($Hwnd -eq [IntPtr]::Zero) { return $null }
-    $bounds = [Native+RECT]::new()
-    $ok = ([Native]::DwmGetWindowAttribute(
-        $Hwnd, [Native]::DWMWA_EXTENDED_FRAME_BOUNDS, [ref]$bounds, 16) -eq 0)
-    if (-not $ok) { $ok = [Native]::GetWindowRect($Hwnd, [ref]$bounds) }
-    $width = $bounds.Right - $bounds.Left
-    $height = $bounds.Bottom - $bounds.Top
-    if (-not $ok -or $width -le 0 -or $height -le 0) { return $null }
-    [pscustomobject][ordered]@{
-        X = [int]$bounds.Left
-        Y = [int]$bounds.Top
-        Width = [int]$width
-        Height = [int]$height
+    $topology = New-SnipDisplayTopology -MonitorDescriptors @(
+        Get-SnipMonitorDescriptors -Monitors $monitors -SkipNameLookup:$SkipNameLookup)
+    $script:SnipDisplayTopologyCache = [pscustomobject]@{
+        Key = $key
+        Topology = $topology
+        NamesResolved = -not $SkipNameLookup
     }
+    $topology
 }
 
 function Register-SelfWindowHandle {
@@ -8509,7 +10053,10 @@ function Hide-OwnSnipITWindowsForCapture {
     # Show-OwnSnipITWindowsForCapture to restore them without stealing focus.
     [OutputType([System.Collections.Generic.List[IntPtr]])]
     [CmdletBinding()]
-    param()
+    param(
+        [scriptblock]$IsRemote = { Test-SnipRemoteSession },
+        [scriptblock]$Flush = { Initialize-SnipCaptureNative; [SnipCaptureNative]::DwmFlush() }
+    )
 
     if ($null -ne $script:ActivePreviewContext -and
         $null -ne $script:ActivePreviewContext.CommandRouter) {
@@ -8523,10 +10070,16 @@ function Hide-OwnSnipITWindowsForCapture {
         if ([Native]::ShowWindow($h, [Native]::SW_HIDE)) { $hidden.Add($h) }
     }
     if ($hidden.Count -gt 0) {
-        # Pump pending UI work and yield briefly so DWM composes a frame
-        # without our chrome before CopyFromScreen samples the desktop.
-        try { [System.Windows.Forms.Application]::DoEvents() } catch {}
-        Start-Sleep -Milliseconds 80
+        # The grab reads the desktop DWM composed, so wait for a frame
+        # presented without our windows (about one refresh, not a fixed
+        # sleep); two in a remote session, where nobody can watch one be
+        # enough. Only if DWM cannot be asked, fall back to a short sleep.
+        $frames = if (& $IsRemote) { 2 } else { 1 }
+        $flushed = $false
+        try {
+            for ($frame = 0; $frame -lt $frames; $frame++) { $flushed = (& $Flush) -eq 0 }
+        } catch { $flushed = $false }
+        if (-not $flushed) { Start-Sleep -Milliseconds 80 }
     }
     # Wrap in a single-element array so PowerShell does not unroll the List
     # across the output stream.
@@ -8599,36 +10152,149 @@ function New-ScreenBitmap {
     return $bmp
 }
 
-function New-SnipSnapshotCrop {
-    # Copies one rectangle (snapshot-local pixels) out of the frozen overlay
-    # snapshot into a new bitmap the caller owns. Nearest-neighbour, half-pixel
-    # offset and SourceCopy keep the blit pixel-exact.
+function Initialize-SnipCaptureWarmup {
+    # Pays the one-time costs of the capture path ahead of the first capture,
+    # so it is as fast as the fifth, in steps: the display-change watch and
+    # the first DWM wait (Native), the display layout a capture reads
+    # (Layout), the remote-session probes (RemoteSession), the WPF imaging a
+    # capture is handed to the editor with (Imaging), and the WMI monitor
+    # names only the tray's Display menu and the widget show (Names). None of
+    # them reads a pixel of the screen: grabbing it unasked, even to throw the
+    # copy away, is something a security tool can see. -Step runs the ones
+    # named, in that order; the idle warm-up runs one per idle moment. Never
+    # throws; returns the time each step took.
     [CmdletBinding()]
     param(
-        [Parameter(Mandatory)] [System.Drawing.Bitmap]$Snapshot,
-        [Parameter(Mandatory)] $Rectangle
+        [ValidateSet('Native', 'Layout', 'RemoteSession', 'Imaging', 'Names')]
+        [string[]]$Step = @('Native', 'Layout', 'RemoteSession', 'Imaging', 'Names')
     )
-    $crop = $null
-    $graphics = $null
-    $succeeded = $false
-    try {
-        $crop = [System.Drawing.Bitmap]::new([int]$Rectangle.Width, [int]$Rectangle.Height,
-            [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
-        $graphics = [System.Drawing.Graphics]::FromImage($crop)
-        $graphics.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::NearestNeighbor
-        $graphics.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::Half
-        $graphics.CompositingMode = [System.Drawing.Drawing2D.CompositingMode]::SourceCopy
-        $graphics.DrawImage($Snapshot,
-            [System.Drawing.Rectangle]::new(0, 0, [int]$Rectangle.Width, [int]$Rectangle.Height),
-            [System.Drawing.Rectangle]::new([int]$Rectangle.X, [int]$Rectangle.Y,
-                [int]$Rectangle.Width, [int]$Rectangle.Height),
-            [System.Drawing.GraphicsUnit]::Pixel)
-        $succeeded = $true
-    } finally {
-        if ($null -ne $graphics) { try { $graphics.Dispose() } catch {} }
-        if (-not $succeeded -and $null -ne $crop) { try { $crop.Dispose() } catch {} }
+
+    $steps = [ordered]@{
+        Native = {
+            Initialize-SnipCaptureNative
+            [void][SnipCaptureNative]::DwmFlush()
+            Show-OwnSnipITWindowsForCapture -Hidden @()
+        }
+        Layout = { [void](Get-SnipDisplayTopology -SkipNameLookup) }
+        RemoteSession = { [void](Test-SnipRemoteSession) }
+        # The overlay no longer needs a BitmapSource; only the editor does, so
+        # a small bitmap pays the one-time cost without a second full-size copy.
+        Imaging = {
+            $bitmap = [System.Drawing.Bitmap]::new(64, 64,
+                [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+            try { [void](Convert-BitmapToBitmapSource $bitmap) }
+            finally { $bitmap.Dispose() }
+        }
+        Names = { [void](Get-SnipDisplayTopology) }
     }
-    $crop
+    $timings = [ordered]@{}
+    $stopwatch = [Diagnostics.Stopwatch]::new()
+    foreach ($name in $steps.Keys) {
+        if ($Step -notcontains $name) { continue }
+        $stopwatch.Restart()
+        try { & $steps[$name] }
+        catch { Write-SnipDiag -Message "Capture warm-up step '$name' failed" -ErrorRecord $_ }
+        $timings[$name] = [math]::Round($stopwatch.Elapsed.TotalMilliseconds, 1)
+    }
+    [pscustomobject]$timings
+}
+
+function Initialize-SnipOverlayWarmup {
+    # Pays the native Smart overlay's one-time costs ahead of the first
+    # capture without reading the screen (the session works on an in-memory
+    # bitmap and the window walk reads only window rectangles), in steps: the window class and the first z-order walk the hover
+    # targets come from (Class), and a hidden, window-less session that copies,
+    # darkens, drags and renders a small snapshot, which loads GDI+'s text and
+    # imaging paths and the parallel row loops (Session). -Step runs the ones
+    # named, in that order; the idle warm-up runs one per idle moment. Shows
+    # nothing, creates no window, never throws, and is safe to call again;
+    # returns the time each step took.
+    [CmdletBinding()]
+    param(
+        [ValidateSet('Class', 'Session')]
+        [string[]]$Step = @('Class', 'Session')
+    )
+
+    $steps = [ordered]@{
+        Class = {
+            [SnipOverlayNative]::EnsureClass()
+            [void][SnipOverlaySession]::SnapshotWindows([IntPtr[]]@())
+        }
+        Session = {
+            $area = [System.Drawing.Rectangle]::new(0, 0, 400, 300)
+            $snapshot = [System.Drawing.Bitmap]::new(400, 300,
+                [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+            $session = $null
+            try {
+                $session = [SnipOverlaySession]::new($snapshot, $area, [string[]]@('warmup'),
+                    [System.Drawing.Rectangle[]]@($area), [double[]]@(1.0), $false, $false,
+                    (Get-SnipOverlayPalette))
+                $session.PointerSource = [Func[System.Drawing.Point]]{ [System.Drawing.Point]::new(10, 10) }
+                $session.Start([System.Drawing.Point]::new(10, 10))
+                [void]$session.BeginDrag([System.Drawing.Point]::new(10, 10))
+                $session.Render(0).Dispose()
+                $session.Crop([System.Drawing.Rectangle]::new(0, 0, 8, 8)).Dispose()
+            } finally {
+                if ($null -ne $session) { $session.Dispose() }
+                $snapshot.Dispose()
+            }
+        }
+    }
+    $timings = [ordered]@{}
+    $stopwatch = [Diagnostics.Stopwatch]::new()
+    foreach ($name in $steps.Keys) {
+        if ($Step -notcontains $name) { continue }
+        $stopwatch.Restart()
+        try { & $steps[$name] }
+        catch { Write-SnipDiag -Message "Overlay warm-up step '$name' failed" -ErrorRecord $_ }
+        $timings[$name] = [math]::Round($stopwatch.Elapsed.TotalMilliseconds, 1)
+    }
+    [pscustomobject]$timings
+}
+
+function Get-SnipOverlayPalette {
+    # The overlay's colours as ARGB ints, in the order SnipOverlaySession reads
+    # them: Accent, OnAccent, Chrome, Line, Ink, Ink2, Ink3, Raised, Mat, then
+    # the High Contrast window and highlight fills. In High Contrast each
+    # token takes the system colour the Darkroom resources map it to.
+    [CmdletBinding()]
+    [OutputType([int[]])]
+    param([bool]$HighContrast = $false)
+
+    $resolve = {
+        param([string]$Token)
+        if ($HighContrast -and $script:SnipDarkroomHighContrastColors.ContainsKey($Token)) {
+            $name = $script:SnipDarkroomHighContrastColors[$Token] -replace 'Color$', ''
+            return [System.Drawing.SystemColors]::$name.ToArgb()
+        }
+        $channels = Get-SnipColorChannels -Color $script:SnipDarkroomTokens[$Token]
+        [System.Drawing.Color]::FromArgb(255, $channels.R, $channels.G, $channels.B).ToArgb()
+    }
+    $palette = foreach ($token in 'Accent', 'OnAccent', 'Chrome', 'Line', 'Ink', 'Ink2', 'Ink3', 'Raised', 'Mat') {
+        & $resolve $token
+    }
+    [int[]]@($palette + [System.Drawing.SystemColors]::Window.ToArgb() +
+        [System.Drawing.SystemColors]::Highlight.ToArgb())
+}
+
+function ConvertTo-SnipOverlayWindowEntries {
+    # The hover targets, front to back, as SnipOverlayWindowEntry objects.
+    # Accepts the native snapshot as is, or objects with Hwnd, X, Y, Width and
+    # Height (the suite's seam).
+    [CmdletBinding()]
+    param([AllowNull()] [object[]]$Entries)
+
+    $list = [System.Collections.Generic.List[SnipOverlayWindowEntry]]::new()
+    foreach ($entry in @($Entries)) {
+        if ($null -eq $entry) { continue }
+        if ($entry -is [SnipOverlayWindowEntry]) { $list.Add($entry); continue }
+        $converted = [SnipOverlayWindowEntry]::new()
+        $converted.Hwnd = [IntPtr]$entry.Hwnd
+        $converted.Bounds = [System.Drawing.Rectangle]::new([int]$entry.X, [int]$entry.Y,
+            [int]$entry.Width, [int]$entry.Height)
+        $list.Add($converted)
+    }
+    , $list.ToArray()
 }
 
 function Get-SnipOverlayService {
@@ -8647,10 +10313,12 @@ function Get-SnipOverlayService {
 }
 
 function New-SnipOverlayContext {
+    # The PowerShell half of one Smart overlay: the decisions that end it
+    # (click or drag, valid or not) and the close path. The native session
+    # owns pointer, hover, drawing and the per-move work.
     [CmdletBinding()]
     param(
-        [Parameter(Mandatory)] $Snapshot,
-        $SnapshotSource,
+        [Parameter(Mandatory)] $Session,
         [Parameter(Mandatory)] $VirtualBounds,
         [Parameter(Mandatory)] [object[]]$MonitorLayouts,
         [Parameter(Mandatory)] $Services,
@@ -8660,53 +10328,27 @@ function New-SnipOverlayContext {
     )
 
     $context = [pscustomobject][ordered]@{
-        Snapshot = $Snapshot
-        SnapshotSource = $SnapshotSource
+        Session = $Session
         VirtualBounds = $VirtualBounds
         MonitorLayouts = @($MonitorLayouts)
         Services = $Services
         HighContrast = $HighContrast
-        # Remote-session mode (see Get-SnipOverlayRedrawDecision): no guides,
-        # throttled redraws, and the dimmer is left whole during a drag.
         RemoteSession = $RemoteSession
-        LastRenderUtc = [datetime]::MinValue
-        LastRenderedPoint = $null
-        LastRenderedDragging = $false
-        Overlays = [System.Collections.ArrayList]::new()
         # Watchdog state. See Test-SnipOverlayIdleTimeout for why both halves
         # are needed before the overlay gives up on itself.
         IdleTimeout = $IdleTimeout
-        LastInputUtc = [datetime]::UtcNow
         IdleCancelled = $false
-        Dragging = $false
-        AnchorPhysical = $null
-        PointerPhysical = $null
-        Selection = $null
-        HoverHwnd = [IntPtr]::Zero
-        HoverBounds = $null
         ClickCandidateBounds = $null
-        PendingOverlay = $null
-        PointerDirty = $false
-        RenderCount = 0
-        CaptureOverlay = $null
+        Selection = $null
         SurfaceResult = 'UserCancelled'
         ErrorRecord = $null
         Closing = $false
-        RenderingHandler = $null
-        RenderingAttached = $false
+        Frame = $null
         Actions = $null
     }
 
     $readCursor = {
-        $getCursor = Get-SnipOverlayService -Services $context.Services `
-            -Name GetCursorPosition
-        $output = @(& $getCursor)
-        $point = if ($output.Count -gt 0) { $output[-1] } else { $null }
-        if ($null -eq $point -or $null -eq $point.PSObject.Properties['X'] -or
-            $null -eq $point.PSObject.Properties['Y']) {
-            throw [InvalidOperationException]::new(
-                'GetCursorPosition returned no physical point.')
-        }
+        $point = $context.Session.ReadPointer()
         [pscustomobject][ordered]@{ X=[int]$point.X; Y=[int]$point.Y }
     }.GetNewClosure()
     $close = {
@@ -8718,76 +10360,56 @@ function New-SnipOverlayContext {
         $context.Closing = $true
         $context.SurfaceResult = $Result
         if ($Result -ne 'Completed') { $context.Selection = $null }
-        if ($null -ne $context.CaptureOverlay) {
-            try { $context.CaptureOverlay.Window.ReleaseMouseCapture() } catch {}
-        }
-        $context.Dragging = $false
-        foreach ($overlay in @($context.Overlays)) {
-            if ($null -ne $overlay.Window -and -not $overlay.Closed) {
-                try { $overlay.Window.Close() } catch {}
-            }
-        }
+        try { $context.Session.Close() } catch {}
+        if ($null -ne $context.Frame) { $context.Frame.Continue = $false }
     }.GetNewClosure()
     $queuePointer = {
         param($Overlay)
         if ($context.Closing) { return }
-        $context.LastInputUtc = [datetime]::UtcNow
-        $context.PendingOverlay = $Overlay
-        $context.PointerDirty = $true
+        $context.Session.QueueInput()
     }.GetNewClosure()
     $beginDrag = {
         param($Overlay)
         if ($context.Closing) { return }
-        $context.LastInputUtc = [datetime]::UtcNow
         $point = & $readCursor
-        # Flush the newest queued hover against this exact physical point so
-        # a fast move/down/up cannot commit the previous frame's target.
-        $context.PendingOverlay = $Overlay
-        $context.PointerDirty = $true
-        Invoke-SnipOverlayRenderTick -Context $context -PhysicalPoint $point
-        $context.PointerPhysical = $point
-        $context.AnchorPhysical = $point
-        $context.Selection = [pscustomobject][ordered]@{
-            X=$point.X; Y=$point.Y; Width=0; Height=0
+        # The session settles the hover at this exact point before anchoring,
+        # so a fast move-down-up commits the window actually under the press.
+        $candidate = $context.Session.BeginDrag([System.Drawing.Point]::new($point.X, $point.Y))
+        $context.ClickCandidateBounds = if ($candidate.IsEmpty) { $null } else {
+            [pscustomobject][ordered]@{
+                X=$candidate.X; Y=$candidate.Y; Width=$candidate.Width; Height=$candidate.Height
+            }
         }
-        $context.ClickCandidateBounds = $context.HoverBounds
-        $context.Dragging = $true
-        $context.HoverHwnd = [IntPtr]::Zero
-        $context.HoverBounds = $null
-        $context.CaptureOverlay = $Overlay
-        $context.PointerDirty = $true
-        # The instruction banner has served its purpose once a drag starts; the
-        # render tick takes over and shows the live size chip instead. Hiding it
-        # here (rather than leaving it to the tick) keeps the banner from
-        # flashing on the frame between mouse-down and the next render.
-        foreach ($item in @($context.Overlays)) {
-            $item.HintBorder.Visibility = 'Collapsed'
-        }
-        try { $Overlay.Window.CaptureMouse() | Out-Null } catch {}
     }.GetNewClosure()
     $completeDrag = {
-        if (-not $context.Dragging -or $context.Closing) { return }
-        $context.LastInputUtc = [datetime]::UtcNow
+        if (-not $context.Session.Dragging -or $context.Closing) { return }
+        $context.Session.LastInputUtc = [datetime]::UtcNow
         $point = & $readCursor
-        $context.PointerPhysical = $point
-        $kind = Test-IsClickVsDrag `
-            -AnchorX $context.AnchorPhysical.X -AnchorY $context.AnchorPhysical.Y `
+        $anchor = $context.Session.Anchor
+        $kind = Test-IsClickVsDrag -AnchorX $anchor.X -AnchorY $anchor.Y `
             -CurrentX $point.X -CurrentY $point.Y
         if ($kind -eq 'click') {
             $context.Selection = $context.ClickCandidateBounds
         } else {
-            $context.Selection = Get-DragRectangle `
-                -AnchorX $context.AnchorPhysical.X -AnchorY $context.AnchorPhysical.Y `
+            $context.Selection = Get-DragRectangle -AnchorX $anchor.X -AnchorY $anchor.Y `
                 -CurrentX $point.X -CurrentY $point.Y
         }
-        try { $context.CaptureOverlay.Window.ReleaseMouseCapture() } catch {}
-        $context.Dragging = $false
+        $context.Session.EndDrag()
         $valid = $null -ne $context.Selection -and
             (Test-CaptureRectValid -Width ([int]$context.Selection.Width) `
                 -Height ([int]$context.Selection.Height))
         & $close $(if ($valid) { 'Completed' } else { 'UserCancelled' })
     }.GetNewClosure()
     $cancel = { & $close 'UserCancelled' }.GetNewClosure()
+    $fail = {
+        param([Exception]$Exception)
+        if ($null -eq $context.ErrorRecord) {
+            $context.ErrorRecord = [System.Management.Automation.ErrorRecord]::new(
+                $Exception, 'SnipOverlayFault',
+                [System.Management.Automation.ErrorCategory]::NotSpecified, $null)
+        }
+        & $close 'Failed'
+    }.GetNewClosure()
     $context.Actions = [pscustomobject][ordered]@{
         ReadCursor = $readCursor
         Close = $close
@@ -8795,374 +10417,29 @@ function New-SnipOverlayContext {
         BeginDrag = $beginDrag
         CompleteDrag = $completeDrag
         Cancel = $cancel
+        Fail = $fail
     }
+
+    # The native windows call back into the actions above on press, release,
+    # Esc or right-click, a window being closed, and any fault.
+    $Session.MouseDown = [Action[int]]{ param($index) & $beginDrag }.GetNewClosure()
+    $Session.MouseUp = [Action]{ & $completeDrag }.GetNewClosure()
+    $Session.Cancel = [Action]{ & $cancel }.GetNewClosure()
+    $Session.CloseRequested = [Action]{ & $cancel }.GetNewClosure()
+    $Session.Faulted = [Action[Exception]]{ param($exception) & $fail $exception }.GetNewClosure()
     $context
 }
 
-function Remove-SnipOverlayWindowEvents {
-    [CmdletBinding()]
-    param([Parameter(Mandatory)] $Overlay)
-
-    if (-not $Overlay.EventsAttached) { return }
-    $Overlay.EventsAttached = $false
-    try { $Overlay.Window.Remove_MouseMove($Overlay.MouseMoveHandler) } catch {}
-    try { $Overlay.Window.Remove_MouseLeftButtonDown($Overlay.MouseDownHandler) } catch {}
-    try { $Overlay.Window.Remove_MouseLeftButtonUp($Overlay.MouseUpHandler) } catch {}
-    try { $Overlay.Window.Remove_MouseRightButtonDown($Overlay.RightDownHandler) } catch {}
-    try { $Overlay.Window.Remove_KeyDown($Overlay.KeyDownHandler) } catch {}
-    try { $Overlay.Window.Remove_SourceInitialized($Overlay.PositionHandler) } catch {}
-    try { $Overlay.Window.Remove_Closed($Overlay.ClosedHandler) } catch {}
-}
-
-function New-SnipOverlayWindow {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory)] $Context,
-        [Parameter(Mandatory)] $MonitorLayout
-    )
-
-    [xml]$xaml = [xml](Get-SnipXamlText -Name 'SmartOverlay')
-    $reader = [System.Xml.XmlNodeReader]::new($xaml)
-    $window = [System.Windows.Markup.XamlReader]::Load($reader)
-    # Publishes the Snip* tokens so the hint, size chip, loupe, guides and
-    # marquees resolve their DynamicResource keys. The AllowsTransparency guard
-    # inside keeps the window itself transparent.
-    [void](Initialize-SnipWindowTheme -Window $window)
-    $window.Left = [double]$MonitorLayout.DipX
-    $window.Top = [double]$MonitorLayout.DipY
-    $window.Width = [double]$MonitorLayout.DipWidth
-    $window.Height = [double]$MonitorLayout.DipHeight
-
-    $bgImage = $window.FindName('BgImage')
-    $bgImage.Width = [double]$MonitorLayout.DipWidth
-    $bgImage.Height = [double]$MonitorLayout.DipHeight
-    if ($Context.SnapshotSource -is [System.Windows.Media.Imaging.BitmapSource]) {
-        $sourceX = [int][math]::Round(
-            [double]$MonitorLayout.PhysicalX - [double]$Context.VirtualBounds.X,
-            0, [MidpointRounding]::AwayFromZero)
-        $sourceY = [int][math]::Round(
-            [double]$MonitorLayout.PhysicalY - [double]$Context.VirtualBounds.Y,
-            0, [MidpointRounding]::AwayFromZero)
-        $sourceWidth = [int][math]::Round(
-            [double]$MonitorLayout.PhysicalWidth,
-            0, [MidpointRounding]::AwayFromZero)
-        $sourceHeight = [int][math]::Round(
-            [double]$MonitorLayout.PhysicalHeight,
-            0, [MidpointRounding]::AwayFromZero)
-        $monitorSource = [System.Windows.Media.Imaging.CroppedBitmap]::new(
-            $Context.SnapshotSource,
-            [System.Windows.Int32Rect]::new(
-                $sourceX, $sourceY, $sourceWidth, $sourceHeight))
-        $monitorSource.Freeze()
-        $bgImage.Source = $monitorSource
-    }
-
-    $overlay = [pscustomobject][ordered]@{
-        Context = $Context
-        Layout = $MonitorLayout
-        Window = $window
-        Lifecycle = $null
-        BackgroundImage = $bgImage
-        Dimmer = $window.FindName('Dimmer')
-        HoverRect = $window.FindName('HoverRect')
-        HoverOutline = $window.FindName('HoverOutline')
-        DragOutline = $window.FindName('DragOutline')
-        DragRect = $window.FindName('DragRect')
-        HintBorder = $window.FindName('HintBorder')
-        HintText = $window.FindName('HintText')
-        HintCancelKey = $window.FindName('HintCancelKey')
-        HintCancelKeyText = $window.FindName('HintCancelKeyText')
-        HintCancelText = $window.FindName('HintCancelText')
-        GuideH = $window.FindName('GuideH')
-        GuideV = $window.FindName('GuideV')
-        SizeChip = $window.FindName('SizeChip')
-        SizeChipText = $window.FindName('SizeChipText')
-        DimBrushFocused = $null
-        DimBrushUnfocused = $null
-        LoupeBorder = $window.FindName('LoupeBorder')
-        LoupeImage = $window.FindName('LoupeImage')
-        LoupeGrid = $window.FindName('LoupeGrid')
-        LoupeText = $window.FindName('LoupeText')
-        LoupeSwatch = $window.FindName('LoupeSwatch')
-        LoupeHexText = $window.FindName('LoupeHexText')
-        LoupeBounds = $null
-        LoupePixel = $null
-        RenderedSelection = $null
-        RenderedHover = $null
-        RenderedCutout = $null
-        RenderedChipPlacement = $null
-        Closed = $false
-        EventsAttached = $false
-        MouseMoveHandler = $null
-        MouseDownHandler = $null
-        MouseUpHandler = $null
-        RightDownHandler = $null
-        KeyDownHandler = $null
-        PositionHandler = $null
-        ClosedHandler = $null
-    }
-    # The marquees, guides, chip and loupe take their colours from the Darkroom
-    # keys in the XAML (High Contrast republishes those as system colours); the
-    # grid is generated from the loupe constants so it can never drift from them.
-    $overlay.LoupeGrid.Data = [System.Windows.Media.Geometry]::Parse(
-        (Get-SnipLoupeGridData))
-    # Two dim levels: the monitor the pointer is on stays lighter so it reads as
-    # the one being worked on, and the rest recede. High contrast opts out — the
-    # system brush is the accessibility contract there, and darkening it would
-    # break it.
-    if ([bool]$Context.HighContrast) {
-        $overlay.Dimmer.Fill = [System.Windows.SystemColors]::WindowBrush
-        $overlay.DragRect.Fill = [System.Windows.SystemColors]::HighlightBrush
-        $overlay.DimBrushFocused = $overlay.Dimmer.Fill
-        $overlay.DimBrushUnfocused = $overlay.Dimmer.Fill
-    } else {
-        $overlay.DimBrushFocused = [System.Windows.Media.SolidColorBrush]::new(
-            [System.Windows.Media.Color]::FromArgb(0x66, 0, 0, 0))
-        $overlay.DimBrushUnfocused = [System.Windows.Media.SolidColorBrush]::new(
-            [System.Windows.Media.Color]::FromArgb(0x80, 0, 0, 0))
-        $overlay.DimBrushFocused.Freeze()
-        $overlay.DimBrushUnfocused.Freeze()
-        $overlay.Dimmer.Fill = $overlay.DimBrushFocused
-    }
-    [System.Windows.Automation.AutomationProperties]::SetName(
-        $window, "Smart capture overlay on $($MonitorLayout.Id)")
-
-    $register = Get-SnipOverlayService -Services $Context.Services -Name RegisterWindow
-    $unregister = Get-SnipOverlayService -Services $Context.Services -Name UnregisterWindow
-    $overlay.Lifecycle = Connect-SnipWindowLifecycle -Window $window `
-        -Register $register -Unregister $unregister
-    $positionState = [pscustomobject]@{ Overlay=$overlay }
-    $position = [EventHandler]{
-        param($sender,$eventArgs)
-        $item = $positionState.Overlay
-        $handle = [System.Windows.Interop.WindowInteropHelper]::new($item.Window).Handle
-        if ($handle -eq [IntPtr]::Zero) { return }
-        try {
-            $positionWindow = Get-SnipOverlayService `
-                -Services $item.Context.Services -Name PositionWindow
-            $positionOutput = @(& $positionWindow $handle $item.Layout)
-            $positioned = $positionOutput.Count -gt 0 -and
-                $positionOutput[-1] -is [bool] -and [bool]$positionOutput[-1]
-            if (-not $positioned) {
-                throw [ComponentModel.Win32Exception]::new(
-                    "SetWindowPos returned false for monitor '$($item.Layout.Id)'.")
-            }
-        } catch {
-            throw [InvalidOperationException]::new(
-                "SetWindowPos failed for monitor '$($item.Layout.Id)'.",
-                $_.Exception)
-        }
-    }.GetNewClosure()
-    $mouseMove = [System.Windows.Input.MouseEventHandler]{
-        param($sender,$eventArgs)
-        & $overlay.Context.Actions.QueuePointer $overlay | Out-Null
-    }.GetNewClosure()
-    $mouseDown = [System.Windows.Input.MouseButtonEventHandler]{
-        param($sender,$eventArgs)
-        if ($eventArgs.ChangedButton -eq [System.Windows.Input.MouseButton]::Left) {
-            & $overlay.Context.Actions.BeginDrag $overlay | Out-Null
-            $eventArgs.Handled = $true
-        }
-    }.GetNewClosure()
-    $mouseUp = [System.Windows.Input.MouseButtonEventHandler]{
-        param($sender,$eventArgs)
-        if ($eventArgs.ChangedButton -eq [System.Windows.Input.MouseButton]::Left) {
-            & $overlay.Context.Actions.CompleteDrag | Out-Null
-            $eventArgs.Handled = $true
-        }
-    }.GetNewClosure()
-    $rightDown = [System.Windows.Input.MouseButtonEventHandler]{
-        param($sender,$eventArgs)
-        & $overlay.Context.Actions.Cancel | Out-Null
-        $eventArgs.Handled = $true
-    }.GetNewClosure()
-    $keyDown = [System.Windows.Input.KeyEventHandler]{
-        param($sender,$eventArgs)
-        $overlay.Context.LastInputUtc = [datetime]::UtcNow
-        if ($eventArgs.Key -eq [System.Windows.Input.Key]::Escape) {
-            & $overlay.Context.Actions.Cancel | Out-Null
-            $eventArgs.Handled = $true
-        }
-    }.GetNewClosure()
-    $closedState = [pscustomobject]@{ Overlay=$overlay }
-    $closed = [EventHandler]{
-        param($sender,$eventArgs)
-        $closedState.Overlay.Closed = $true
-        Remove-SnipOverlayWindowEvents -Overlay $closedState.Overlay
-        # Any one overlay closing (Alt+F4 on a secondary monitor included)
-        # cancels the whole capture. Actions.Close is a no-op once the session
-        # is already closing, so a close it started does not re-enter here.
-        $closingContext = $closedState.Overlay.Context
-        if (-not $closingContext.Closing) {
-            & $closingContext.Actions.Close 'UserCancelled' | Out-Null
-        }
-    }.GetNewClosure()
-    $overlay.PositionHandler = $position
-    $overlay.MouseMoveHandler = $mouseMove
-    $overlay.MouseDownHandler = $mouseDown
-    $overlay.MouseUpHandler = $mouseUp
-    $overlay.RightDownHandler = $rightDown
-    $overlay.KeyDownHandler = $keyDown
-    $overlay.ClosedHandler = $closed
-    $window.Add_SourceInitialized($position)
-    $window.Add_MouseMove($mouseMove)
-    $window.Add_MouseLeftButtonDown($mouseDown)
-    $window.Add_MouseLeftButtonUp($mouseUp)
-    $window.Add_MouseRightButtonDown($rightDown)
-    $window.Add_KeyDown($keyDown)
-    $window.Add_Closed($closed)
-    $overlay.EventsAttached = $true
-    [void]$Context.Overlays.Add($overlay)
-    $overlay
-}
-
-function Set-SnipOverlayRectangleVisual {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory)] $RectangleControl,
-        $Intersection,
-        [double]$Outset = 0
-    )
-
-    if ($null -eq $Intersection) {
-        $RectangleControl.Visibility = 'Collapsed'
-        return
-    }
-    [System.Windows.Controls.Canvas]::SetLeft(
-        $RectangleControl, [double]$Intersection.DipX - $Outset)
-    [System.Windows.Controls.Canvas]::SetTop(
-        $RectangleControl, [double]$Intersection.DipY - $Outset)
-    $RectangleControl.Width = [double]$Intersection.DipWidth + (2.0 * $Outset)
-    $RectangleControl.Height = [double]$Intersection.DipHeight + (2.0 * $Outset)
-    $RectangleControl.Visibility = 'Visible'
-}
-
-function Set-SnipOverlayDimmerCutout {
-    # Punches the hovered / dragged region out of this overlay's scrim so the
-    # user sees the real pixels they are about to capture instead of a dimmed
-    # approximation of them. Clip does the work: the dimmer paints the whole
-    # monitor minus the hole, on every overlay the region crosses, so a
-    # selection spanning a seam is undimmed on both sides of it.
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory)] $Dimmer,
-        [Parameter(Mandatory)] [double]$MonitorDipWidth,
-        [Parameter(Mandatory)] [double]$MonitorDipHeight,
-        $Cutout
-    )
-
-    if ($null -eq $Cutout -or
-        [double]$Cutout.DipWidth -le 0 -or [double]$Cutout.DipHeight -le 0) {
-        if ($null -ne $Dimmer.Clip) { $Dimmer.Clip = $null }
-        return $null
-    }
-    $fullRect = [System.Windows.Rect]::new(0, 0, $MonitorDipWidth, $MonitorDipHeight)
-    $holeRect = [System.Windows.Rect]::new(
-        [double]$Cutout.DipX, [double]$Cutout.DipY,
-        [double]$Cutout.DipWidth, [double]$Cutout.DipHeight)
-    # The same hole as last frame: keep the clip, so the full-screen scrim is
-    # not invalidated by a pointer move that did not change it.
-    $current = $Dimmer.Clip
-    if ($current -is [System.Windows.Media.CombinedGeometry] -and
-        $current.Geometry1 -is [System.Windows.Media.RectangleGeometry] -and
-        $current.Geometry2 -is [System.Windows.Media.RectangleGeometry] -and
-        $current.Geometry1.Rect -eq $fullRect -and $current.Geometry2.Rect -eq $holeRect) {
-        return $current
-    }
-    $full = [System.Windows.Media.RectangleGeometry]::new($fullRect)
-    $hole = [System.Windows.Media.RectangleGeometry]::new($holeRect)
-    $combined = [System.Windows.Media.CombinedGeometry]::new(
-        [System.Windows.Media.GeometryCombineMode]::Exclude, $full, $hole)
-    $combined.Freeze()
-    $Dimmer.Clip = $combined
-    $combined
-}
-
-function Set-SnipOverlayGuides {
-    # Positions this overlay's guide hairlines through a physical pointer. Each
-    # line spans its own monitor and shows only on overlays the pointer's row
-    # or column actually crosses, so on side-by-side displays the horizontal
-    # guide carries on across the seam. -Hidden turns both off (remote mode).
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory)] $Overlay,
-        $PhysicalPoint,
-        [bool]$Hidden = $false
-    )
-
-    $layout = $Overlay.Layout
-    $showH = $false
-    $showV = $false
-    if (-not $Hidden -and $null -ne $PhysicalPoint) {
-        $showH = $PhysicalPoint.Y -ge $layout.PhysicalY -and
-            $PhysicalPoint.Y -lt ($layout.PhysicalY + $layout.PhysicalHeight)
-        $showV = $PhysicalPoint.X -ge $layout.PhysicalX -and
-            $PhysicalPoint.X -lt ($layout.PhysicalX + $layout.PhysicalWidth)
-    }
-    if ($showH -or $showV) {
-        $dip = ConvertTo-SnipDipPoint -PhysicalX ([double]$PhysicalPoint.X) `
-            -PhysicalY ([double]$PhysicalPoint.Y) `
-            -MonitorPhysicalX ([double]$layout.PhysicalX) `
-            -MonitorPhysicalY ([double]$layout.PhysicalY) `
-            -ScaleX ([double]$layout.ScaleX) -ScaleY ([double]$layout.ScaleY)
-    }
-    if ($showH) {
-        $Overlay.GuideH.Width = [double]$layout.DipWidth
-        [System.Windows.Controls.Canvas]::SetLeft($Overlay.GuideH, 0.0)
-        [System.Windows.Controls.Canvas]::SetTop($Overlay.GuideH, [double]$dip.Y)
-        $Overlay.GuideH.Visibility = 'Visible'
-    } elseif ($Overlay.GuideH.Visibility -ne 'Collapsed') {
-        $Overlay.GuideH.Visibility = 'Collapsed'
-    }
-    if ($showV) {
-        $Overlay.GuideV.Height = [double]$layout.DipHeight
-        [System.Windows.Controls.Canvas]::SetLeft($Overlay.GuideV, [double]$dip.X)
-        [System.Windows.Controls.Canvas]::SetTop($Overlay.GuideV, 0.0)
-        $Overlay.GuideV.Visibility = 'Visible'
-    } elseif ($Overlay.GuideV.Visibility -ne 'Collapsed') {
-        $Overlay.GuideV.Visibility = 'Collapsed'
-    }
-}
-
-function Set-SnipLoupePixelReadout {
-    # Fills the loupe's swatch and hex from a sampled pixel (see
-    # Get-SnipBitmapSourcePixel), or blanks both when there is none. The swatch
-    # is the captured colour itself, not UI chrome; its keyline is a token.
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory)] $Overlay,
-        $Pixel
-    )
-
-    $Overlay.LoupePixel = $Pixel
-    if ($null -eq $Pixel) {
-        $Overlay.LoupeHexText.Text = ''
-        $Overlay.LoupeSwatch.Visibility = 'Collapsed'
-        return
-    }
-    $previous = $Overlay.LoupeSwatch.Background
-    if (-not ($previous -is [System.Windows.Media.SolidColorBrush] -and
-            $previous.Color.R -eq $Pixel.R -and $previous.Color.G -eq $Pixel.G -and
-            $previous.Color.B -eq $Pixel.B)) {
-        $swatch = [System.Windows.Media.SolidColorBrush]::new(
-            [System.Windows.Media.Color]::FromRgb([byte]$Pixel.R, [byte]$Pixel.G, [byte]$Pixel.B))
-        $swatch.Freeze()
-        $Overlay.LoupeSwatch.Background = $swatch
-    }
-    $Overlay.LoupeHexText.Text = $Pixel.Hex
-    $Overlay.LoupeSwatch.Visibility = 'Visible'
-}
-
 function Invoke-SnipOverlayWatchdog {
-    # Runs on every composition tick, including the ones with no pointer work to
-    # do, because "nothing has happened for a while" is exactly the state it
-    # exists to notice. Services are looked up optionally: a caller that cannot
-    # answer "is an overlay in the foreground?" gets no watchdog rather than a
+    # Runs once a second while the overlay is up (and on every test tick),
+    # because "nothing has happened for a while" is exactly the state it exists
+    # to notice. Services are looked up optionally: a caller that cannot answer
+    # "is an overlay in the foreground?" gets no watchdog rather than a
     # watchdog that guesses.
     [CmdletBinding()]
     param([Parameter(Mandatory)] $Context)
 
-    if ($Context.Closing -or $Context.Dragging) { return $false }
+    if ($Context.Closing -or $Context.Session.Dragging) { return $false }
     $foregroundProperty = $Context.Services.PSObject.Properties['GetForegroundWindow']
     if ($null -eq $foregroundProperty -or $null -eq $foregroundProperty.Value) {
         return $false
@@ -9182,15 +10459,15 @@ function Invoke-SnipOverlayWatchdog {
         if ($foregroundOutput.Count) { $foreground = [IntPtr]$foregroundOutput[-1] }
     } catch { return $false }
     $overlayIsForeground = $false
-    foreach ($overlay in @($Context.Overlays)) {
-        $handle = [IntPtr]$overlay.Lifecycle.Handle
-        if ($handle -ne [IntPtr]::Zero -and $handle -eq $foreground) {
+    foreach ($window in @($Context.Session.Windows)) {
+        if ($window.Hwnd -ne [IntPtr]::Zero -and $window.Hwnd -eq $foreground) {
             $overlayIsForeground = $true
             break
         }
     }
 
-    $shouldCancel = Test-SnipOverlayIdleTimeout -LastInputUtc $Context.LastInputUtc `
+    $lastInputUtc = $Context.Session.LastInputUtc
+    $shouldCancel = Test-SnipOverlayIdleTimeout -LastInputUtc $lastInputUtc `
         -NowUtc $nowUtc -Timeout $Context.IdleTimeout `
         -OverlayIsForeground $overlayIsForeground
     if (-not $shouldCancel) { return $false }
@@ -9198,7 +10475,7 @@ function Invoke-SnipOverlayWatchdog {
     $Context.IdleCancelled = $true
     $message = ('Smart overlay self-cancelled: no pointer or key input for {0:n1}s ' +
         'and no overlay window held the foreground.') -f
-        ($nowUtc - $Context.LastInputUtc).TotalSeconds
+        ($nowUtc - $lastInputUtc).TotalSeconds
     $diagProperty = $Context.Services.PSObject.Properties['WriteDiagnostic']
     if ($null -ne $diagProperty -and $null -ne $diagProperty.Value) {
         try { & $diagProperty.Value $message | Out-Null } catch {}
@@ -9209,462 +10486,47 @@ function Invoke-SnipOverlayWatchdog {
     $true
 }
 
-function Invoke-SnipOverlayRenderTick {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory)] $Context,
-        $PhysicalPoint
-    )
-
-    if ($Context.Closing) { return }
-    # Ahead of the dirty check on purpose: an idle overlay produces no pointer
-    # events, so a watchdog behind that check could never fire.
-    [void](Invoke-SnipOverlayWatchdog -Context $Context)
-    if ($Context.Closing -or -not $Context.PointerDirty) { return }
-    $forced = $PSBoundParameters.ContainsKey('PhysicalPoint')
-    $point = if ($forced) {
-        [pscustomobject][ordered]@{
-            X = [int]$PhysicalPoint.X
-            Y = [int]$PhysicalPoint.Y
-        }
-    } else {
-        & $Context.Actions.ReadCursor
-    }
-    # An explicit point is BeginDrag flushing the hover it is about to commit;
-    # that frame is never throttled.
-    if (-not $forced) {
-        $nowUtc = [datetime]::UtcNow
-        $decision = Get-SnipOverlayRedrawDecision -RemoteSession ([bool]$Context.RemoteSession) `
-            -Point $point -LastPoint $Context.LastRenderedPoint `
-            -StateChanged ([bool]$Context.Dragging -ne [bool]$Context.LastRenderedDragging) `
-            -NowUtc $nowUtc -LastRenderUtc $Context.LastRenderUtc
-        if ($decision -eq 'Skip') {
-            $Context.PointerDirty = $false
-            return
-        }
-        if ($decision -eq 'Defer') { return }
-    }
-    $Context.PointerDirty = $false
-    $Context.PointerPhysical = $point
-    $Context.LastRenderedPoint = $point
-    $Context.LastRenderedDragging = [bool]$Context.Dragging
-    $Context.LastRenderUtc = [datetime]::UtcNow
-
-    if ($Context.Dragging) {
-        $Context.Selection = Get-DragRectangle `
-            -AnchorX $Context.AnchorPhysical.X -AnchorY $Context.AnchorPhysical.Y `
-            -CurrentX $point.X -CurrentY $point.Y
-        $Context.HoverHwnd = [IntPtr]::Zero
-        $Context.HoverBounds = $null
-    } else {
-        $ownHandles = [System.Collections.Generic.List[IntPtr]]::new()
-        $ownValues = [System.Collections.Generic.HashSet[Int64]]::new()
-        foreach ($handle in @(
-                $Context.Overlays | ForEach-Object { $_.Lifecycle.Handle })) {
-            $nativeHandle = [IntPtr]$handle
-            if ($nativeHandle -ne [IntPtr]::Zero -and
-                $ownValues.Add($nativeHandle.ToInt64())) {
-                $ownHandles.Add($nativeHandle)
-            }
-        }
-        $getOwnHandles = Get-SnipOverlayService -Services $Context.Services `
-            -Name GetOwnWindowHandles
-        $registeredOutput = @(& $getOwnHandles)
-        foreach ($handle in $registeredOutput) {
-            if ($null -eq $handle) { continue }
-            $nativeHandle = [IntPtr]$handle
-            if ($nativeHandle -ne [IntPtr]::Zero -and
-                $ownValues.Add($nativeHandle.ToInt64())) {
-                $ownHandles.Add($nativeHandle)
-            }
-        }
-        $getWindow = Get-SnipOverlayService -Services $Context.Services -Name GetWindowAtPoint
-        $windowOutput = @(& $getWindow $point ([IntPtr[]]$ownHandles.ToArray()))
-        $hwnd = if ($windowOutput.Count -gt 0) {
-            [IntPtr]$windowOutput[-1]
-        } else {
-            [IntPtr]::Zero
-        }
-        $Context.HoverHwnd = $hwnd
-        $Context.HoverBounds = $null
-        if ($hwnd -ne [IntPtr]::Zero) {
-            $getBounds = Get-SnipOverlayService -Services $Context.Services -Name GetWindowBounds
-            $boundsOutput = @(& $getBounds $hwnd)
-            $bounds = if ($boundsOutput.Count -gt 0) { $boundsOutput[-1] } else { $null }
-            if ($null -ne $bounds -and
-                $null -ne $bounds.PSObject.Properties['X'] -and
-                $null -ne $bounds.PSObject.Properties['Y'] -and
-                $null -ne $bounds.PSObject.Properties['Width'] -and
-                $null -ne $bounds.PSObject.Properties['Height'] -and
-                [double]$bounds.Width -gt 0 -and [double]$bounds.Height -gt 0) {
-                $Context.HoverBounds = [pscustomobject][ordered]@{
-                    X=[double]$bounds.X; Y=[double]$bounds.Y
-                    Width=[double]$bounds.Width; Height=[double]$bounds.Height
-                }
-            }
-        }
-    }
-
-    # The outer @() matters: assigning an empty array out of an if-expression
-    # unrolls it to $null, and these are asked for their .Count below.
-    $selectionParts = @(if ($Context.Dragging -and $null -ne $Context.Selection) {
-        @(Get-SnipOverlayIntersections -Rectangle $Context.Selection `
-            -MonitorLayouts $Context.MonitorLayouts)
-    })
-    $hoverParts = @(if (-not $Context.Dragging -and $null -ne $Context.HoverBounds) {
-        @(Get-SnipOverlayIntersections -Rectangle $Context.HoverBounds `
-            -MonitorLayouts $Context.MonitorLayouts)
-    })
-
-    $pointerOverlay = @($Context.Overlays | Where-Object {
-        $point.X -ge $_.Layout.PhysicalX -and
-        $point.X -lt ($_.Layout.PhysicalX + $_.Layout.PhysicalWidth) -and
-        $point.Y -ge $_.Layout.PhysicalY -and
-        $point.Y -lt ($_.Layout.PhysicalY + $_.Layout.PhysicalHeight)
-    } | Select-Object -First 1)
-    $pointerOverlayItem = if ($pointerOverlay.Count) { $pointerOverlay[0] } else { $null }
-
-    # The size chip belongs to exactly one overlay: the one under the pointer,
-    # which owns the corner of the drag rectangle the user is actually moving.
-    # If the pointer has left the desktop mid-drag, fall back to the overlay
-    # holding the largest piece of the selection so the readout never vanishes.
-    $chipOverlay = $null
-    if ($Context.Dragging -and $selectionParts.Count -gt 0) {
-        if ($null -ne $pointerOverlayItem -and @($selectionParts | Where-Object {
-                $_.MonitorIndex -eq $pointerOverlayItem.Layout.Index
-            }).Count -gt 0) {
-            $chipOverlay = $pointerOverlayItem
-        } else {
-            $largestPart = @($selectionParts | Sort-Object -Property @{
-                Expression = { [double]$_.DipWidth * [double]$_.DipHeight }
-            } -Descending | Select-Object -First 1)
-            if ($largestPart.Count) {
-                $chipOverlay = @($Context.Overlays | Where-Object {
-                    $_.Layout.Index -eq $largestPart[0].MonitorIndex
-                } | Select-Object -First 1)[0]
-            }
-        }
-    }
-
-    foreach ($overlay in @($Context.Overlays)) {
-        $selectionPart = @($selectionParts | Where-Object {
-            $_.MonitorIndex -eq $overlay.Layout.Index
-        } | Select-Object -First 1)
-        $selectionPart = if ($selectionPart.Count) { $selectionPart[0] } else { $null }
-        $overlay.RenderedSelection = $selectionPart
-        Set-SnipOverlayRectangleVisual -RectangleControl $overlay.DragRect `
-            -Intersection $selectionPart
-        Set-SnipOverlayRectangleVisual -RectangleControl $overlay.DragOutline `
-            -Intersection $selectionPart -Outset 1
-
-        $hoverPart = @($hoverParts | Where-Object {
-            $_.MonitorIndex -eq $overlay.Layout.Index
-        } | Select-Object -First 1)
-        $hoverPart = if ($hoverPart.Count) { $hoverPart[0] } else { $null }
-        $overlay.RenderedHover = $hoverPart
-        Set-SnipOverlayRectangleVisual -RectangleControl $overlay.HoverRect `
-            -Intersection $hoverPart
-        Set-SnipOverlayRectangleVisual -RectangleControl $overlay.HoverOutline `
-            -Intersection $hoverPart -Outset 1
-
-        $isPointerOverlay = $null -ne $pointerOverlayItem -and
-            [object]::ReferenceEquals($overlay, $pointerOverlayItem)
-        $dimBrush = if ($isPointerOverlay) {
-            $overlay.DimBrushFocused
-        } else {
-            $overlay.DimBrushUnfocused
-        }
-        if (-not [object]::ReferenceEquals($overlay.Dimmer.Fill, $dimBrush)) {
-            $overlay.Dimmer.Fill = $dimBrush
-        }
-        # In a remote session the scrim stays whole while dragging: a hole that
-        # follows the pointer would repaint the whole monitor on every move. The
-        # marquee, chip and loupe still track the drag; the hover cut-out, which
-        # only changes when the window under the pointer does, is kept.
-        $cutout = if ($Context.Dragging) {
-            if ([bool]$Context.RemoteSession) { $null } else { $selectionPart }
-        } else {
-            $hoverPart
-        }
-        $overlay.RenderedCutout = Set-SnipOverlayDimmerCutout -Dimmer $overlay.Dimmer `
-            -MonitorDipWidth ([double]$overlay.Layout.DipWidth) `
-            -MonitorDipHeight ([double]$overlay.Layout.DipHeight) `
-            -Cutout $cutout
-
-        # Instruction banner before a drag, on the pointer's monitor only; the
-        # live size chip during one, on the chip overlay only. They are never
-        # both up, and neither is ever duplicated across displays.
-        $overlay.HintBorder.Visibility = if (-not $Context.Dragging -and $isPointerOverlay) {
-            'Visible'
-        } else {
-            'Collapsed'
-        }
-
-        Set-SnipOverlayGuides -Overlay $overlay -PhysicalPoint $point `
-            -Hidden ([bool]$Context.RemoteSession)
-
-        if ($null -ne $chipOverlay -and
-            [object]::ReferenceEquals($overlay, $chipOverlay) -and
-            $null -ne $selectionPart) {
-            $overlay.SizeChipText.Text = Get-SnipSizeChipText `
-                -Width $Context.Selection.Width -Height $Context.Selection.Height
-            # Make it visible before measuring: a Collapsed element measures to
-            # zero, which would place the chip as though it had no width and
-            # left-align it against the corner instead of right-aligning it.
-            $overlay.SizeChip.Visibility = 'Visible'
-            $overlay.SizeChip.Measure([System.Windows.Size]::new(
-                [double]::PositiveInfinity, [double]::PositiveInfinity))
-            $chipSize = $overlay.SizeChip.DesiredSize
-            $placement = Get-SnipSizeChipPlacement `
-                -RectX ([double]$selectionPart.DipX) `
-                -RectY ([double]$selectionPart.DipY) `
-                -RectWidth ([double]$selectionPart.DipWidth) `
-                -RectHeight ([double]$selectionPart.DipHeight) `
-                -ChipWidth ([double]$chipSize.Width) `
-                -ChipHeight ([double]$chipSize.Height) `
-                -MonitorWidth ([double]$overlay.Layout.DipWidth) `
-                -MonitorHeight ([double]$overlay.Layout.DipHeight)
-            $overlay.RenderedChipPlacement = $placement
-            [System.Windows.Controls.Canvas]::SetLeft($overlay.SizeChip, $placement.X)
-            [System.Windows.Controls.Canvas]::SetTop($overlay.SizeChip, $placement.Y)
-        } else {
-            $overlay.RenderedChipPlacement = $null
-            $overlay.SizeChip.Visibility = 'Collapsed'
-        }
-    }
-
-    foreach ($overlay in @($Context.Overlays)) {
-        if ($null -eq $pointerOverlayItem -or
-            -not [object]::ReferenceEquals($overlay, $pointerOverlayItem)) {
-            $overlay.LoupeBorder.Visibility = 'Collapsed'
-            $overlay.LoupeBounds = $null
-            continue
-        }
-
-        $loupeWidth = [int][math]::Round(
-            $overlay.LoupeBorder.Width * $overlay.Layout.ScaleX,
-            0, [MidpointRounding]::AwayFromZero)
-        $loupeHeight = [int][math]::Round(
-            $overlay.LoupeBorder.Height * $overlay.Layout.ScaleY,
-            0, [MidpointRounding]::AwayFromZero)
-        $position = Get-LoupePosition -MouseX $point.X -MouseY $point.Y `
-            -VsX ([int]$overlay.Layout.PhysicalX) `
-            -VsY ([int]$overlay.Layout.PhysicalY) `
-            -VsWidth ([int]$overlay.Layout.PhysicalWidth) `
-            -VsHeight ([int]$overlay.Layout.PhysicalHeight) `
-            -LoupeWidth $loupeWidth -LoupeHeight $loupeHeight
-        $pointerLocalX = $point.X - [double]$overlay.Layout.PhysicalX
-        $pointerLocalY = $point.Y - [double]$overlay.Layout.PhysicalY
-        $candidates = @(
-            [pscustomobject]@{ X=$position.X; Y=$position.Y },
-            [pscustomobject]@{
-                X=$pointerLocalX - $loupeWidth - 14
-                Y=$pointerLocalY - $loupeHeight - 10
-            },
-            [pscustomobject]@{
-                X=$pointerLocalX + 24
-                Y=$pointerLocalY - $loupeHeight - 10
-            },
-            [pscustomobject]@{
-                X=$pointerLocalX - $loupeWidth - 14
-                Y=$pointerLocalY + 24
-            },
-            [pscustomobject]@{ X=$pointerLocalX + 24; Y=$pointerLocalY + 24 }
-        )
-        # What the loupe must not sit on top of: the selection it is helping the
-        # user aim, and the size chip, which is anchored to the same corner the
-        # loupe wants to hug and would otherwise be covered by it. Both are in
-        # global physical pixels.
-        $avoidRects = [System.Collections.Generic.List[object]]::new()
-        if ($Context.Dragging -and $null -ne $Context.Selection) {
-            $avoidRects.Add([pscustomobject]@{
-                X = [double]$Context.Selection.X
-                Y = [double]$Context.Selection.Y
-                Width = [double]$Context.Selection.Width
-                Height = [double]$Context.Selection.Height
-            })
-        }
-        if ($null -ne $overlay.RenderedChipPlacement -and
-            $overlay.SizeChip.Visibility -eq 'Visible') {
-            $chipSize = $overlay.SizeChip.DesiredSize
-            $chipOrigin = ConvertTo-SnipPhysicalPoint `
-                -DipX ([double]$overlay.RenderedChipPlacement.X) `
-                -DipY ([double]$overlay.RenderedChipPlacement.Y) `
-                -MonitorPhysicalX ([double]$overlay.Layout.PhysicalX) `
-                -MonitorPhysicalY ([double]$overlay.Layout.PhysicalY) `
-                -ScaleX ([double]$overlay.Layout.ScaleX) `
-                -ScaleY ([double]$overlay.Layout.ScaleY)
-            $avoidRects.Add([pscustomobject]@{
-                X = [double]$chipOrigin.X
-                Y = [double]$chipOrigin.Y
-                Width = [double]$chipSize.Width * [double]$overlay.Layout.ScaleX
-                Height = [double]$chipSize.Height * [double]$overlay.Layout.ScaleY
-            })
-        }
-        # And the hint pill at the bottom centre, while it is up. DesiredSize
-        # includes the pill's bottom margin, so the gap under it is kept clear too.
-        if ($overlay.HintBorder.Visibility -eq 'Visible') {
-            if (-not $overlay.HintBorder.IsMeasureValid -or
-                $overlay.HintBorder.DesiredSize.Width -le 0) {
-                $overlay.HintBorder.Measure([System.Windows.Size]::new(
-                    [double]::PositiveInfinity, [double]::PositiveInfinity))
-            }
-            $hintSize = $overlay.HintBorder.DesiredSize
-            if ($hintSize.Width -gt 0 -and $hintSize.Height -gt 0) {
-                $avoidRects.Add([pscustomobject]@{
-                    X = [double]$overlay.Layout.PhysicalX +
-                        ([double]$overlay.Layout.DipWidth - $hintSize.Width) / 2.0 *
-                        [double]$overlay.Layout.ScaleX
-                    Y = [double]$overlay.Layout.PhysicalY +
-                        ([double]$overlay.Layout.DipHeight - $hintSize.Height) *
-                        [double]$overlay.Layout.ScaleY
-                    Width = [double]$hintSize.Width * [double]$overlay.Layout.ScaleX
-                    Height = [double]$hintSize.Height * [double]$overlay.Layout.ScaleY
-                })
-            }
-        }
-
-        $localX = 0
-        $localY = 0
-        $bestOverlap = [double]::PositiveInfinity
-        foreach ($candidate in $candidates) {
-            $candidateX = [math]::Max(0, [math]::Min(
-                [double]$overlay.Layout.PhysicalWidth - $loupeWidth,
-                [double]$candidate.X))
-            $candidateY = [math]::Max(0, [math]::Min(
-                [double]$overlay.Layout.PhysicalHeight - $loupeHeight,
-                [double]$candidate.Y))
-            $overlap = 0.0
-            $candidateGlobalX = [double]$overlay.Layout.PhysicalX + $candidateX
-            $candidateGlobalY = [double]$overlay.Layout.PhysicalY + $candidateY
-            foreach ($avoid in $avoidRects) {
-                $overlapWidth = [math]::Min(
-                    $candidateGlobalX + $loupeWidth, $avoid.X + $avoid.Width) -
-                    [math]::Max($candidateGlobalX, $avoid.X)
-                $overlapHeight = [math]::Min(
-                    $candidateGlobalY + $loupeHeight, $avoid.Y + $avoid.Height) -
-                    [math]::Max($candidateGlobalY, $avoid.Y)
-                if ($overlapWidth -gt 0 -and $overlapHeight -gt 0) {
-                    $overlap += $overlapWidth * $overlapHeight
-                }
-            }
-            if ($overlap -lt $bestOverlap) {
-                $bestOverlap = $overlap
-                $localX = $candidateX
-                $localY = $candidateY
-                if ($bestOverlap -eq 0) { break }
-            }
-        }
-        # $localX/$localY are monitor-local physical pixels; the Canvas wants
-        # monitor-local DIPs.
-        $loupeDip = ConvertTo-SnipDipPoint `
-            -PhysicalX ([double]$overlay.Layout.PhysicalX + $localX) `
-            -PhysicalY ([double]$overlay.Layout.PhysicalY + $localY) `
-            -MonitorPhysicalX ([double]$overlay.Layout.PhysicalX) `
-            -MonitorPhysicalY ([double]$overlay.Layout.PhysicalY) `
-            -ScaleX ([double]$overlay.Layout.ScaleX) `
-            -ScaleY ([double]$overlay.Layout.ScaleY)
-        [System.Windows.Controls.Canvas]::SetLeft($overlay.LoupeBorder, $loupeDip.X)
-        [System.Windows.Controls.Canvas]::SetTop($overlay.LoupeBorder, $loupeDip.Y)
-        $overlay.LoupeBounds = [pscustomobject][ordered]@{
-            X = [double]$overlay.Layout.PhysicalX + $localX
-            Y = [double]$overlay.Layout.PhysicalY + $localY
-            Width = $loupeWidth
-            Height = $loupeHeight
-        }
-        if ($Context.SnapshotSource -is [System.Windows.Media.Imaging.BitmapSource]) {
-            $source = Get-LoupeSourceRect -MouseX $point.X -MouseY $point.Y `
-                -VsX ([int]$Context.VirtualBounds.X) -VsY ([int]$Context.VirtualBounds.Y) `
-                -VsWidth ([int]$Context.VirtualBounds.Width) `
-                -VsHeight ([int]$Context.VirtualBounds.Height) `
-                -Size $script:SnipLoupeSourceSize
-            $loupeSource = [System.Windows.Media.Imaging.CroppedBitmap]::new(
-                $Context.SnapshotSource,
-                [System.Windows.Int32Rect]::new($source.X, $source.Y, $source.Size, $source.Size))
-            $loupeSource.Freeze()
-            # Stretch="Fill" over an exact multiple: the patch is magnified, and
-            # NearestNeighbor keeps the enlarged pixels square-edged.
-            $overlay.LoupeImage.Width = $script:SnipLoupeViewportSize
-            $overlay.LoupeImage.Height = $script:SnipLoupeViewportSize
-            $overlay.LoupeImage.Source = $loupeSource
-            # The pixel under the pointer, read from the same frozen patch.
-            $pixel = Get-SnipBitmapSourcePixel -Source $loupeSource `
-                -X ($point.X - [int]$Context.VirtualBounds.X - $source.X) `
-                -Y ($point.Y - [int]$Context.VirtualBounds.Y - $source.Y)
-            Set-SnipLoupePixelReadout -Overlay $overlay -Pixel $pixel
-        } else {
-            Set-SnipLoupePixelReadout -Overlay $overlay -Pixel $null
-        }
-        $overlay.LoupeText.Text = ('{0}, {1}' -f $point.X, $point.Y)
-        $overlay.LoupeBorder.Visibility = 'Visible'
-    }
-    $Context.RenderCount++
-}
-
 function Show-SmartOverlaySet {
     [CmdletBinding()]
     param(
         [scriptblock]$OnSurfaceReady,
         $Services,
         [scriptblock]$TestAction,
-        [scriptblock]$HideWindows,
-        [scriptblock]$RestoreWindows,
-        [scriptblock]$CaptureFactory,
-        [scriptblock]$BitmapSourceFactory,
+        [scriptblock]$HideWindows = { Hide-OwnSnipITWindowsForCapture },
+        [scriptblock]$RestoreWindows = {
+            param($hidden)
+            Show-OwnSnipITWindowsForCapture -Hidden $hidden
+        },
+        [scriptblock]$CaptureFactory = {
+            param($bounds)
+            New-ScreenBitmap -X $bounds.X -Y $bounds.Y `
+                -Width $bounds.Width -Height $bounds.Height
+        },
         $DisplayTopology,
         [timespan]$IdleTimeout = ([timespan]::FromSeconds(20))
     )
 
     $snapshot = $null
+    $session = $null
     $context = $null
+    $watchdog = $null
+    $registered = [System.Collections.Generic.List[IntPtr]]::new()
     $overlayServices = $Services
     try {
         if ($null -eq $overlayServices) {
             $overlayServices = [pscustomobject][ordered]@{
-                GetMonitorDescriptors = { @(Get-SnipMonitorDescriptors) }
-                GetVirtualBounds = { Get-VirtualScreenBounds }
+                GetDisplayTopology = { Get-SnipDisplayTopology -SkipNameLookup }
                 HideWindows = $HideWindows
                 RestoreWindows = $RestoreWindows
                 CaptureSnapshot = $CaptureFactory
-                ConvertSnapshotSource = $BitmapSourceFactory
-                GetCursorPosition = {
-                    $point = [Native+POINT]::new()
-                    if (-not [Native]::GetCursorPos([ref]$point)) {
-                        throw [InvalidOperationException]::new('GetCursorPos failed.')
-                    }
-                    [pscustomobject][ordered]@{ X=$point.X; Y=$point.Y }
+                GetWindowSnapshot = {
+                    param($ownHandles)
+                    [SnipOverlaySession]::SnapshotWindows([IntPtr[]]@($ownHandles))
                 }
-                GetWindowAtPoint = {
-                    param($point,$ownHandles)
-                    Get-SnipWindowAtPhysicalPoint -Point $point -OwnHandles $ownHandles
-                }
-                GetWindowBounds = { param($hwnd) Get-SnipWindowBounds -Hwnd $hwnd }
                 GetOwnWindowHandles = { @($script:SelfWindowHandles) }
                 GetForegroundWindow = { [Native]::GetForegroundWindow() }
                 GetUtcNow = { [datetime]::UtcNow }
                 WriteDiagnostic = { param($message) Write-SnipDiag -Message $message }
-                PositionWindow = {
-                    param($hwnd,$layout)
-                    if (-not [Native]::SetWindowPos(
-                            $hwnd, [Native]::HWND_TOPMOST,
-                            [int]$layout.PhysicalX, [int]$layout.PhysicalY,
-                            [int]$layout.PhysicalWidth, [int]$layout.PhysicalHeight,
-                            [Native]::SWP_NOACTIVATE -bor [Native]::SWP_SHOWWINDOW)) {
-                        $nativeError = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
-                        throw [ComponentModel.Win32Exception]::new(
-                            $nativeError,
-                            "SetWindowPos failed for monitor '$($layout.Id)'.")
-                    }
-                    $true
-                }
-                AddRenderingHandler = {
-                    param($handler)
-                    [System.Windows.Media.CompositionTarget]::add_Rendering($handler)
-                }
-                RemoveRenderingHandler = {
-                    param($handler)
-                    [System.Windows.Media.CompositionTarget]::remove_Rendering($handler)
-                }
                 RegisterWindow = { param($hwnd) Register-SelfWindowHandle -Hwnd $hwnd }
                 UnregisterWindow = { param($hwnd) Unregister-SelfWindowHandle -Hwnd $hwnd }
                 HighContrast = [bool][System.Windows.SystemParameters]::HighContrast
@@ -9672,31 +10534,17 @@ function Show-SmartOverlaySet {
             }
         }
 
-        $topologyWasSupplied = $null -ne $DisplayTopology
         $requiredServices = @('HideWindows','RestoreWindows','CaptureSnapshot',
-            'ConvertSnapshotSource','GetCursorPosition',
-            'GetWindowAtPoint','GetWindowBounds','GetOwnWindowHandles','PositionWindow',
-            'AddRenderingHandler',
-            'RemoveRenderingHandler','RegisterWindow','UnregisterWindow','HighContrast')
-        if (-not $topologyWasSupplied) {
-            $requiredServices = @('GetMonitorDescriptors','GetVirtualBounds') + $requiredServices
-        }
+            'GetWindowSnapshot','GetOwnWindowHandles','RegisterWindow','UnregisterWindow','HighContrast')
+        if ($null -eq $DisplayTopology) { $requiredServices += 'GetDisplayTopology' }
         foreach ($name in $requiredServices) {
             [void](Get-SnipOverlayService -Services $overlayServices -Name $name)
         }
-        if ($topologyWasSupplied) {
-            $layouts = @($DisplayTopology.Layouts)
-            $virtualBounds = $DisplayTopology.VirtualPhysicalBounds
-        } else {
-            $getDescriptors = Get-SnipOverlayService -Services $overlayServices `
-                -Name GetMonitorDescriptors
-            $descriptors = @(& $getDescriptors)
-            $layouts = @(Get-SnipMonitorLayouts -MonitorDescriptors $descriptors)
-            $getVirtualBounds = Get-SnipOverlayService -Services $overlayServices `
-                -Name GetVirtualBounds
-            $virtualOutput = @(& $getVirtualBounds)
-            $virtualBounds = if ($virtualOutput.Count) { $virtualOutput[-1] } else { $null }
+        if ($null -eq $DisplayTopology) {
+            $DisplayTopology = & (Get-SnipOverlayService -Services $overlayServices -Name GetDisplayTopology)
         }
+        $layouts = @($DisplayTopology.Layouts)
+        $virtualBounds = $DisplayTopology.VirtualPhysicalBounds
         if ($null -eq $virtualBounds) {
             throw [InvalidOperationException]::new('Virtual screen bounds are unavailable.')
         }
@@ -9704,50 +10552,70 @@ function Show-SmartOverlaySet {
         $hide = Get-SnipOverlayService -Services $overlayServices -Name HideWindows
         $restore = Get-SnipOverlayService -Services $overlayServices -Name RestoreWindows
         $capture = Get-SnipOverlayService -Services $overlayServices -Name CaptureSnapshot
-        $convert = Get-SnipOverlayService -Services $overlayServices -Name ConvertSnapshotSource
+        $snapshotWindows = Get-SnipOverlayService -Services $overlayServices -Name GetWindowSnapshot
+        $ownHandles = Get-SnipOverlayService -Services $overlayServices -Name GetOwnWindowHandles
         $hidden = & $hide
         try {
             $captureOutput = @(& $capture $virtualBounds)
             $snapshot = if ($captureOutput.Count) { $captureOutput[-1] } else { $null }
+            # The hover targets are read with the screen, so the highlight
+            # matches the frozen picture rather than whatever moves later.
+            $windowEntries = if ($null -ne $snapshot) {
+                ConvertTo-SnipOverlayWindowEntries -Entries @(& $snapshotWindows @(& $ownHandles))
+            }
         } finally {
             & $restore $hidden | Out-Null
         }
         if ($null -eq $snapshot) {
             throw [InvalidOperationException]::new('Virtual snapshot creation returned null.')
         }
-        $sourceOutput = @(& $convert $snapshot)
-        $snapshotSource = if ($sourceOutput.Count) { $sourceOutput[-1] } else { $null }
         $highContrast = [bool](Get-SnipOverlayService `
             -Services $overlayServices -Name HighContrast)
         # Optional: injected services that predate remote mode get local mode.
         $remoteProperty = $overlayServices.PSObject.Properties['RemoteSession']
         $remoteSession = $null -ne $remoteProperty -and [bool]$remoteProperty.Value
         [void](Write-SnipOverlaySessionMode -RemoteSession $remoteSession)
-        $context = New-SnipOverlayContext -Snapshot $snapshot `
-            -SnapshotSource $snapshotSource -VirtualBounds $virtualBounds `
+
+        $virtualRectangle = [System.Drawing.Rectangle]::new([int]$virtualBounds.X,
+            [int]$virtualBounds.Y, [int]$virtualBounds.Width, [int]$virtualBounds.Height)
+        $session = [SnipOverlaySession]::new(
+            $(if ($snapshot -is [System.Drawing.Bitmap]) { $snapshot } else { $null }),
+            $virtualRectangle,
+            [string[]]@($layouts | ForEach-Object { [string]$_.Id }),
+            [System.Drawing.Rectangle[]]@($layouts | ForEach-Object {
+                [System.Drawing.Rectangle]::new([int]$_.PhysicalX, [int]$_.PhysicalY,
+                    [int]$_.PhysicalWidth, [int]$_.PhysicalHeight)
+            }),
+            [double[]]@($layouts | ForEach-Object { [double]$_.ScaleY }),
+            $remoteSession, $highContrast, (Get-SnipOverlayPalette -HighContrast $highContrast))
+        $session.SetWindowSnapshot($windowEntries)
+        # The session holds its own copy of the pixels; the capture is done with.
+        $snapshotToDispose = $snapshot
+        $snapshot = $null
+        Invoke-SnipResourceDispose -Resource $snapshotToDispose
+        $cursorProperty = $overlayServices.PSObject.Properties['GetCursorPosition']
+        if ($null -ne $cursorProperty -and $null -ne $cursorProperty.Value) {
+            $getCursor = $cursorProperty.Value
+            $session.PointerSource = [Func[System.Drawing.Point]]{
+                $output = @(& $getCursor)
+                $point = if ($output.Count -gt 0) { $output[-1] } else { $null }
+                if ($null -eq $point -or $null -eq $point.PSObject.Properties['X'] -or
+                    $null -eq $point.PSObject.Properties['Y']) {
+                    throw [InvalidOperationException]::new(
+                        'GetCursorPosition returned no physical point.')
+                }
+                [System.Drawing.Point]::new([int]$point.X, [int]$point.Y)
+            }.GetNewClosure()
+        }
+
+        $context = New-SnipOverlayContext -Session $session -VirtualBounds $virtualBounds `
             -MonitorLayouts $layouts -Services $overlayServices `
             -HighContrast $highContrast -IdleTimeout $IdleTimeout `
             -RemoteSession $remoteSession
-        foreach ($layout in $layouts) {
-            New-SnipOverlayWindow -Context $context -MonitorLayout $layout | Out-Null
-        }
-
-        $renderState = [pscustomobject]@{ Context=$context }
-        $renderHandler = [EventHandler]{
-            param($sender,$eventArgs)
-            try {
-                Invoke-SnipOverlayRenderTick -Context $renderState.Context
-            } catch {
-                $renderState.Context.ErrorRecord = $_
-                & $renderState.Context.Actions.Close 'Failed' | Out-Null
-            }
-        }.GetNewClosure()
-        $context.RenderingHandler = $renderHandler
         $surface = [pscustomobject][ordered]@{
             Kind = 'Selecting'
-            Window = $context.Overlays[0].Window
-            Windows = @($context.Overlays | ForEach-Object Window)
             Context = $context
+            Session = $session
             Close = {
                 param([string]$result)
                 & $context.Actions.Close $result
@@ -9760,109 +10628,92 @@ function Show-SmartOverlaySet {
             if ($readyValue -is [bool] -and -not $readyValue) { $showSurface = $false }
         }
 
-        if ($showSurface) {
-            $addRendering = Get-SnipOverlayService -Services $overlayServices `
-                -Name AddRenderingHandler
-            # Treat subscription as owned before invoking the injected seam so
-            # a service that attaches and then throws is still detached.
-            $context.RenderingAttached = $true
-            & $addRendering $renderHandler | Out-Null
+        if ($showSurface -and -not $context.Closing) {
+            # Created here, under the calling thread's DPI context, so the
+            # physical bounds CreateWindowEx gets mean the same thing they
+            # meant to the topology.
+            $session.CreateWindows()
+            $register = Get-SnipOverlayService -Services $overlayServices -Name RegisterWindow
+            foreach ($window in $session.Windows) {
+                $registered.Add($window.Hwnd)
+                & $register $window.Hwnd | Out-Null
+            }
+            $session.Start($session.ReadPointer())
+
             if ($TestAction) {
-                foreach ($overlay in @($context.Overlays)) {
-                    $overlay.Window.Opacity = 0
-                    $overlay.Window.ShowActivated = $false
-                    $overlay.Window.Show()
-                    $overlay.Window.UpdateLayout()
-                }
+                # The windows exist but stay hidden: the suite drives the
+                # session through the kit and reads what it would draw.
                 $kit = [pscustomobject][ordered]@{
                     Context = $context
-                    Overlays = @($context.Overlays)
+                    Session = $session
+                    Windows = @($session.Windows)
                     QueuePointer = $context.Actions.QueuePointer
                     BeginDrag = $context.Actions.BeginDrag
                     CompleteDrag = $context.Actions.CompleteDrag
                     Cancel = $context.Actions.Cancel
                     Close = $context.Actions.Close
-                    RenderTick = { Invoke-SnipOverlayRenderTick -Context $context }.GetNewClosure()
+                    RenderTick = {
+                        if ($context.Closing) { return }
+                        if (Invoke-SnipOverlayWatchdog -Context $context) { return }
+                        [void]$session.Flush()
+                    }.GetNewClosure()
                 }
                 & $TestAction $kit | Out-Null
                 if (-not $context.Closing) { & $context.Actions.Cancel | Out-Null }
             } else {
                 # Every overlay is shown modelessly and the wait is a nested
-                # dispatcher frame. ShowDialog on the primary overlay looked
-                # equivalent but is not: WPF disables every other top-level
-                # window on the thread while a dialog runs, so the secondary
-                # overlays still painted yet dropped every mouse event, and a
-                # drag could only start on the primary monitor.
-                $frame = [System.Windows.Threading.DispatcherFrame]::new()
-                $frameState = [pscustomobject]@{ Frame = $frame }
-                $endFrame = [EventHandler]{
-                    param($sender,$eventArgs)
-                    $frameState.Frame.Continue = $false
-                }.GetNewClosure()
-                $context.Overlays[0].Window.Add_Closed($endFrame)
+                # dispatcher frame, which also pumps the native windows'
+                # messages. Close ends the frame.
+                $context.Frame = [System.Windows.Threading.DispatcherFrame]::new()
+                $watchdog = [System.Windows.Threading.DispatcherTimer]::new()
+                $watchdog.Interval = [timespan]::FromSeconds(1)
+                $watchdog.Add_Tick({
+                    try { [void](Invoke-SnipOverlayWatchdog -Context $context) }
+                    catch { & $context.Actions.Fail $_.Exception }
+                }.GetNewClosure())
                 # While the frame runs, the session crash handler leaves UI
                 # exceptions unhandled so they unwind into this function's
                 # catch and fail the capture cleanly.
                 $script:SnipOverlaySessionDepth++
                 try {
-                    for ($index = 1; $index -lt $context.Overlays.Count; $index++) {
-                        $context.Overlays[$index].Window.Show()
+                    $focus = [math]::Max(0, $session.FocusIndex)
+                    $session.Show($focus)
+                    $watchdog.Start()
+                    if (-not $context.Closing) {
+                        [System.Windows.Threading.Dispatcher]::PushFrame($context.Frame)
                     }
-                    $context.Overlays[0].Window.Show()
-                    [System.Windows.Threading.Dispatcher]::PushFrame($frame)
                 } finally {
                     $script:SnipOverlaySessionDepth = [math]::Max(0, $script:SnipOverlaySessionDepth - 1)
-                    try { $context.Overlays[0].Window.Remove_Closed($endFrame) } catch {}
+                    $watchdog.Stop()
                 }
             }
         }
+        if ($null -ne $session.Fault -and $null -eq $context.ErrorRecord) {
+            & $context.Actions.Fail $session.Fault
+            $context.SurfaceResult = 'Failed'
+        }
 
+        $selection = $null
         if ($context.SurfaceResult -eq 'Completed') {
-            $validSelection = $null -ne $context.Selection
-            if ($validSelection) {
-                foreach ($propertyName in 'X','Y','Width','Height') {
-                    if ($null -eq $context.Selection.PSObject.Properties[$propertyName]) {
-                        $validSelection = $false
-                        break
-                    }
-                }
-            }
-            if ($validSelection) {
-                try {
-                    $selection = [pscustomobject][ordered]@{
-                        X = [int][math]::Round([double]$context.Selection.X, 0,
-                            [MidpointRounding]::AwayFromZero)
-                        Y = [int][math]::Round([double]$context.Selection.Y, 0,
-                            [MidpointRounding]::AwayFromZero)
-                        Width = [int][math]::Round([double]$context.Selection.Width, 0,
-                            [MidpointRounding]::AwayFromZero)
-                        Height = [int][math]::Round([double]$context.Selection.Height, 0,
-                            [MidpointRounding]::AwayFromZero)
-                    }
-                    $validSelection = Test-CaptureRectValid `
-                        -Width $selection.Width -Height $selection.Height
-                } catch {
-                    $validSelection = $false
-                }
-            }
-            if (-not $validSelection) {
+            $selection = ConvertTo-SnipPixelBounds -Bounds $context.Selection -AwayFromZero
+            if ($null -eq $selection -or -not (Test-CaptureRectValid `
+                    -Width $selection.Width -Height $selection.Height)) {
                 $context.SurfaceResult = 'UserCancelled'
                 $selection = $null
             }
-        } else {
-            $selection = $null
         }
-        # Crop the frozen snapshot the user actually selected on, before the
-        # finally below disposes it. Re-grabbing the live screen after the
-        # overlays close loses menus and tooltips that were open in the
-        # snapshot and can catch the dim layer or marquee mid-teardown.
+        # Crop the frozen snapshot the user actually selected on. Re-grabbing
+        # the live screen after the overlays close loses menus and tooltips
+        # that were open in the snapshot and can catch the overlay mid-teardown.
         $croppedBitmap = $null
-        if ($null -ne $selection -and $snapshot -is [System.Drawing.Bitmap]) {
+        if ($null -ne $selection -and $session.HasPixels) {
             $cropRectangle = Get-SnipSnapshotCropRectangle -Selection $selection `
                 -VirtualBounds $virtualBounds `
-                -SnapshotWidth $snapshot.Width -SnapshotHeight $snapshot.Height
+                -SnapshotWidth $virtualRectangle.Width -SnapshotHeight $virtualRectangle.Height
             if ($null -ne $cropRectangle) {
-                $croppedBitmap = New-SnipSnapshotCrop -Snapshot $snapshot -Rectangle $cropRectangle
+                $croppedBitmap = $session.Crop([System.Drawing.Rectangle]::new(
+                    [int]$cropRectangle.X, [int]$cropRectangle.Y,
+                    [int]$cropRectangle.Width, [int]$cropRectangle.Height))
                 $selection = [pscustomobject][ordered]@{
                     X = $cropRectangle.ScreenX
                     Y = $cropRectangle.ScreenY
@@ -9885,19 +10736,19 @@ function Show-SmartOverlaySet {
             ErrorRecord = $_
         }
     } finally {
-        if ($null -ne $context) {
-            if ($context.RenderingAttached) {
+        if ($null -ne $watchdog) { try { $watchdog.Stop() } catch {} }
+        if ($null -ne $session) {
+            try { $session.Close() } catch {}
+            if ($registered.Count -gt 0) {
                 try {
-                    $removeRendering = Get-SnipOverlayService `
-                        -Services $context.Services -Name RemoveRenderingHandler
-                    & $removeRendering $context.RenderingHandler | Out-Null
+                    $unregister = Get-SnipOverlayService -Services $overlayServices `
+                        -Name UnregisterWindow
+                    foreach ($hwnd in $registered) {
+                        try { & $unregister $hwnd | Out-Null } catch {}
+                    }
                 } catch {}
-                $context.RenderingAttached = $false
             }
-            foreach ($overlay in @($context.Overlays)) {
-                try { $overlay.Window.Close() } catch {}
-                Remove-SnipOverlayWindowEvents -Overlay $overlay
-            }
+            try { $session.Dispose() } catch {}
         }
         if ($null -ne $snapshot) {
             try { Invoke-SnipResourceDispose -Resource $snapshot } catch {}
@@ -9905,48 +10756,16 @@ function Show-SmartOverlaySet {
     }
 }
 
-function Show-SmartOverlay {
-    [CmdletBinding()]
-    param(
-        [scriptblock]$OnSurfaceReady,
-        $Services,
-        [scriptblock]$TestAction,
-        [scriptblock]$HideWindows = { Hide-OwnSnipITWindowsForCapture },
-        [scriptblock]$RestoreWindows = {
-            param($hidden)
-            Show-OwnSnipITWindowsForCapture -Hidden $hidden
-        },
-        [scriptblock]$CaptureFactory = {
-            param($bounds)
-            New-ScreenBitmap -X $bounds.X -Y $bounds.Y `
-                -Width $bounds.Width -Height $bounds.Height
-        },
-        [scriptblock]$BitmapSourceFactory = {
-            param($bitmap)
-            Convert-BitmapToBitmapSource $bitmap
-        },
-        $DisplayTopology,
-        [timespan]$IdleTimeout = ([timespan]::FromSeconds(20))
-    )
-
-    Show-SmartOverlaySet -OnSurfaceReady $OnSurfaceReady `
-        -Services $Services -TestAction $TestAction `
-        -HideWindows $HideWindows -RestoreWindows $RestoreWindows `
-        -CaptureFactory $CaptureFactory -BitmapSourceFactory $BitmapSourceFactory `
-        -DisplayTopology $DisplayTopology -IdleTimeout $IdleTimeout
-}
-
 function New-SnipRuntimeCaptureServices {
     [CmdletBinding()]
     param(
         [scriptblock]$SmartOverlay = {
             param($onSurfaceReady,$coordinator,$request,$displayTopology)
-            Show-SmartOverlay -OnSurfaceReady $onSurfaceReady `
+            Show-SmartOverlaySet -OnSurfaceReady $onSurfaceReady `
                 -DisplayTopology $displayTopology
         },
-        [scriptblock]$GetMonitorDescriptors = { @(Get-SnipMonitorDescriptors) },
-        [scriptblock]$GetVirtualBounds = { Get-VirtualScreenBounds },
         [scriptblock]$GetTopology,
+        [scriptblock]$GetCursorPosition = { Get-SnipPhysicalCursorPosition },
         [scriptblock]$ResolveWindow = {
             $foreground = [Native]::GetForegroundWindow()
             # The widget button or tray menu that asked for this capture owns
@@ -10005,40 +10824,20 @@ function New-SnipRuntimeCaptureServices {
     )
 
     $smartOverlayForCapture = $SmartOverlay
-    $getMonitorDescriptorsForCapture = $GetMonitorDescriptors
-    $getVirtualBoundsForCapture = $GetVirtualBounds
     $getTopologyForCapture = $GetTopology
+    $getCursorForCapture = $GetCursorPosition
+    $allDisplaysIdForCapture = $script:SnipAllDisplaysId
     $resolveWindowForCapture = $ResolveWindow
     $hideWindowsForCapture = $HideWindows
     $restoreWindowsForCapture = $RestoreWindows
     $captureRectangleForCapture = $CaptureRectangle
     $notifyFailureForCapture = $NotifyFailure
-    $useCompatibilityVirtualBounds = $PSBoundParameters.ContainsKey('GetVirtualBounds') -and
-        -not $PSBoundParameters.ContainsKey('GetMonitorDescriptors') -and
-        -not $PSBoundParameters.ContainsKey('GetTopology')
     $resolveTopology = {
         if ($null -ne $getTopologyForCapture) {
             $output = @(& $getTopologyForCapture)
             $topology = if ($output.Count) { $output[-1] } else { $null }
-        } elseif ($useCompatibilityVirtualBounds) {
-            $boundsOutput = @(& $getVirtualBoundsForCapture)
-            $bounds = if ($boundsOutput.Count) { $boundsOutput[-1] } else { $null }
-            if ($null -eq $bounds) {
-                throw [InvalidOperationException]::new('Virtual screen bounds are unavailable.')
-            }
-            $topology = New-SnipDisplayTopology -MonitorDescriptors @(
-                [pscustomobject][ordered]@{
-                    Id='virtual-screen'; X=[int]$bounds.X; Y=[int]$bounds.Y
-                    Width=[int]$bounds.Width; Height=[int]$bounds.Height
-                    WorkX=[int]$bounds.X; WorkY=[int]$bounds.Y
-                    WorkWidth=[int]$bounds.Width; WorkHeight=[int]$bounds.Height
-                    DpiX=96.0; DpiY=96.0; IsPrimary=$true
-                }
-            )
         } else {
-            $descriptorOutput = @(& $getMonitorDescriptorsForCapture)
-            $descriptors = @($descriptorOutput)
-            $topology = New-SnipDisplayTopology -MonitorDescriptors $descriptors
+            $topology = Get-SnipDisplayTopology -SkipNameLookup
         }
         foreach ($propertyName in 'Descriptors','Layouts','VirtualPhysicalBounds','Fingerprint') {
             if ($null -eq $topology -or $null -eq $topology.PSObject.Properties[$propertyName]) {
@@ -10081,7 +10880,20 @@ function New-SnipRuntimeCaptureServices {
     $fullCapture = {
         param($coordinator,$request)
         $topology = & $resolveTopology
-        & $captureBounds $topology.VirtualPhysicalBounds $topology
+        # The pointer is read now, so a delayed Full follows it to wherever it
+        # is when the delay ends. An unreadable pointer falls back to primary.
+        $pointer = try {
+            $output = @(& $getCursorForCapture)
+            if ($output.Count) { $output[-1] } else { $null }
+        } catch { $null }
+        $layout = Select-SnipPointerLayout -Topology $topology -PointerPhysicalPosition $pointer
+        $bounds = if ($null -eq $layout) { $topology.VirtualPhysicalBounds } else {
+            [pscustomobject][ordered]@{
+                X=[int]$layout.PhysicalX; Y=[int]$layout.PhysicalY
+                Width=[int]$layout.PhysicalWidth; Height=[int]$layout.PhysicalHeight
+            }
+        }
+        & $captureBounds $bounds $topology
     }.GetNewClosure()
 
     $windowCapture = {
@@ -10090,40 +10902,18 @@ function New-SnipRuntimeCaptureServices {
         # Foreground HWND and bounds are deliberately resolved for every fresh
         # Window request, immediately before that request's snapshot.
         $descriptor = & $resolveWindowForCapture
-        $validDescriptor = $null -ne $descriptor
-        $captureDescriptor = $null
-        if ($validDescriptor) {
-            foreach ($propertyName in 'X','Y','Width','Height') {
-                if ($null -eq $descriptor.PSObject.Properties[$propertyName]) {
-                    $validDescriptor = $false
-                    break
-                }
-            }
-        }
-        if ($validDescriptor) {
-            try {
-                $x = [int]$descriptor.X
-                $y = [int]$descriptor.Y
-                $width = [int]$descriptor.Width
-                $height = [int]$descriptor.Height
-                $validDescriptor = ($width -gt 0 -and $height -gt 0)
-                if ($validDescriptor) {
-                    $hwndProperty = $descriptor.PSObject.Properties['Hwnd']
-                    $captureDescriptor = [pscustomobject][ordered]@{
-                        Hwnd = if ($null -ne $hwndProperty) { $hwndProperty.Value } else { $null }
-                        X = $x
-                        Y = $y
-                        Width = $width
-                        Height = $height
-                    }
-                }
-            } catch {
-                $validDescriptor = $false
-            }
-        }
-        if (-not $validDescriptor) {
+        $bounds = ConvertTo-SnipPixelBounds -Bounds $descriptor
+        if ($null -eq $bounds -or $bounds.Width -le 0 -or $bounds.Height -le 0) {
             return (& $newCaptureFailure 'No capturable active window' `
                 'SnipIT.NoCapturableActiveWindow')
+        }
+        $hwndProperty = $descriptor.PSObject.Properties['Hwnd']
+        $captureDescriptor = [pscustomobject][ordered]@{
+            Hwnd = if ($null -ne $hwndProperty) { $hwndProperty.Value } else { $null }
+            X = $bounds.X
+            Y = $bounds.Y
+            Width = $bounds.Width
+            Height = $bounds.Height
         }
         & $captureBounds $captureDescriptor $topology
     }.GetNewClosure()
@@ -10132,6 +10922,10 @@ function New-SnipRuntimeCaptureServices {
         param($coordinator,$request)
         $topology = & $resolveTopology
         $monitorId = [string]$request.MonitorId
+        # The "All displays" row: every monitor as one image.
+        if ($monitorId -ceq $allDisplaysIdForCapture) {
+            return (& $captureBounds $topology.VirtualPhysicalBounds $topology)
+        }
         $layout = @($topology.Layouts | Where-Object {
             [string]$_.Id -ceq $monitorId
         } | Select-Object -First 1)
@@ -10151,20 +10945,9 @@ function New-SnipRuntimeCaptureServices {
 
     $smartCapture = {
         param($coordinator,$request)
-        $topology = $null
-        for ($attempt = 0; $attempt -lt 2; $attempt++) {
-            $candidate = & $resolveTopology
-            $verification = & $resolveTopology
-            if ([string]$candidate.Fingerprint -ceq [string]$verification.Fingerprint) {
-                $topology = $candidate
-                break
-            }
-        }
-        if ($null -eq $topology) {
-            return (& $newCaptureFailure `
-                'The display configuration changed during capture. Try again.' `
-                'SnipIT.DisplayTopologyChanged')
-        }
+        # One read: Get-SnipDisplayTopology checks the cached layout against
+        # the live monitors on every call.
+        $topology = & $resolveTopology
         $surfaceContext = [pscustomobject]@{
             Coordinator = $coordinator
             Request = $request
@@ -10226,35 +11009,11 @@ function New-SnipRuntimeCaptureServices {
         }
 
         $selectionProperty = $overlayResult.PSObject.Properties['Selection']
-        $selection = if ($null -ne $selectionProperty) {
-            $selectionProperty.Value
-        } else {
-            $null
-        }
-        $validSelection = $null -ne $selection
-        if ($validSelection) {
-            foreach ($propertyName in 'X','Y','Width','Height') {
-                if ($null -eq $selection.PSObject.Properties[$propertyName]) {
-                    $validSelection = $false
-                    break
-                }
-            }
-        }
-        if ($validSelection) {
-            try {
-                $selectionBounds = [pscustomobject][ordered]@{
-                    X = [int]$selection.X
-                    Y = [int]$selection.Y
-                    Width = [int]$selection.Width
-                    Height = [int]$selection.Height
-                }
-                $validSelection = Test-CaptureRectValid `
-                    -Width $selectionBounds.Width -Height $selectionBounds.Height
-            } catch {
-                $validSelection = $false
-            }
-        }
-        if (-not $validSelection) {
+        $selectionBounds = if ($null -ne $selectionProperty) {
+            ConvertTo-SnipPixelBounds -Bounds $selectionProperty.Value
+        } else { $null }
+        if ($null -eq $selectionBounds -or -not (Test-CaptureRectValid `
+                -Width $selectionBounds.Width -Height $selectionBounds.Height)) {
             if ($null -ne $overlayBitmap) { try { $overlayBitmap.Dispose() } catch {} }
             return [pscustomobject][ordered]@{
                 Result='UserCancelled'; Bitmap=$null; ErrorRecord=$null
@@ -10357,35 +11116,6 @@ function New-SnipRuntimeCaptureServices {
     }
 }
 
-function Invoke-SmartCapture {
-    Request-SnipCapture -Coordinator $script:CaptureCoordinator `
-        -Mode Smart -Source Legacy | Out-Null
-}
-
-function Invoke-FullScreenCapture {
-    Request-SnipCapture -Coordinator $script:CaptureCoordinator `
-        -Mode Full -Source Legacy | Out-Null
-}
-
-function Invoke-WindowCapture {
-    Request-SnipCapture -Coordinator $script:CaptureCoordinator `
-        -Mode Window -Source Legacy | Out-Null
-}
-
-function Start-DelayedCapture {
-    [CmdletBinding()]
-    param([int]$Seconds, [ValidateSet('smart','full','window')] [string]$Type)
-    $plural = if ($Seconds -ne 1) { 's' } else { '' }
-    try {
-        $script:tray.BalloonTipTitle = 'SnipIT'
-        $script:tray.BalloonTipText  = "Capturing ($Type) in $Seconds second$plural..."
-        $script:tray.ShowBalloonTip(1500)
-    } catch {}
-    Request-SnipCapture -Coordinator $script:CaptureCoordinator `
-        -Mode $Type -Delay ([timespan]::FromSeconds($Seconds)) -Source TrayDelay | Out-Null
-}
-
-$script:CurrentPreviewWindow = $null
 
 function New-SnipPreviewContext {
     [CmdletBinding()]
@@ -10534,8 +11264,7 @@ function New-SnipPreviewContext {
         EditorState = $null
         PropertyControls = [ordered]@{}
         PropertyBindings = [System.Collections.ArrayList]::new()
-        CropAspectMenuControl = $null
-        PropertyModeMenuControl = $null
+        PropertySections = @{}
         SelectCropPreset = $null
         ApplySplitSubtype = $null
         PlaceStep = $null
@@ -10544,12 +11273,9 @@ function New-SnipPreviewContext {
         CancelDraft = $null
         DeleteSelection = $null
         DuplicateSelection = $null
-        LastHitRoute = $null
         EditingProperty = $false
         ApplySelectionProperty = $null
-        ModeState = [pscustomobject]@{ Value = 'Wide' }
         ActivePropertyTool = 'Select'
-        RecentTools = [System.Collections.ArrayList]@('Highlight','ArrowLine')
         ToolMetadata = [ordered]@{
             Select=[pscustomobject]@{ Icon='↖'; DisplayName='Select' }
             Crop=[pscustomobject]@{ Icon='⌗'; DisplayName='Crop' }
@@ -10563,11 +11289,6 @@ function New-SnipPreviewContext {
             Color=[pscustomobject]@{ Icon='●'; DisplayName='Color' }
         }
         ToolControls = [ordered]@{}
-        ToolOrder = [System.Collections.ArrayList]::new()
-        MoreState = [pscustomobject]@{
-            IsActive=$false; Tool=$null; Name='More'; Icon='…'
-        }
-        StatusState = [pscustomobject]@{ Kind='Idle'; Text='' }
         SetStatus = $null
         ClearStatus = $null
         # Title block state: capture time, and an edit revision the last save
@@ -10579,7 +11300,6 @@ function New-SnipPreviewContext {
         # The editor's colour picker, so inspector swatches built before the
         # editor engine exists can still reach it at click time.
         PickColor = $null
-        ApplyResponsivePresentation = $null
         ApplyPropertyPresentation = $null
         PropertyState = [pscustomobject]@{
             Tool='Select'; Visible=[string[]]@(); Overflow=[string[]]@()
@@ -10587,7 +11307,6 @@ function New-SnipPreviewContext {
         }
         SplitControls = [ordered]@{}
         TransientMenus = [System.Collections.ArrayList]::new()
-        PropertyMenuControl = $null
         AnnotationMenuControl = $null
         CommandRouter = $null
         RoutePreviewKeyDown = $null
@@ -10602,23 +11321,6 @@ function Set-SnipPreviewMenuStyle {
         [Parameter(Mandatory)] $Context
     )
 
-    $pending = [System.Collections.Generic.Queue[System.Windows.Controls.MenuItem]]::new()
-    $menuItems = [System.Collections.ArrayList]::new()
-    foreach ($rootItem in @($Menu.Items)) {
-        if ($rootItem -is [System.Windows.Controls.MenuItem]) {
-            $pending.Enqueue($rootItem)
-        }
-    }
-    while ($pending.Count -gt 0) {
-        $item = $pending.Dequeue()
-        $menuItems.Add($item) | Out-Null
-        foreach ($childItem in @($item.Items)) {
-            if ($childItem -is [System.Windows.Controls.MenuItem]) {
-                $pending.Enqueue($childItem)
-            }
-        }
-    }
-
     $existingLifecycle = $Menu.Tag
     if ($null -ne $existingLifecycle -and
         $null -ne $existingLifecycle.PSObject.Properties['Kind'] -and
@@ -10627,38 +11329,25 @@ function Set-SnipPreviewMenuStyle {
         return $Menu
     }
 
-    $nestedStates = [System.Collections.ArrayList]::new()
     $lifecycle = [pscustomobject][ordered]@{
         Kind = 'SnipPreviewMenuLifecycle'
         Menu = $Menu
-        NestedStates = $nestedStates
-        CloseNestedPopups = $null
         Disconnect = $null
         WindowClosedHandler = $null
         PopupKeyRouteHandler = $null
-        PopupKeyRouteAttached = $false
-        PopupKeyRouteAttachCount = 0
-        PopupKeyRouteInvocationCount = 0
-        LastPopupKeyOrigin = $null
-        LastPopupRouteCommand = $null
-        LastPopupRouteHandled = $false
         HandlersAttached = $true
     }
+    # Keys pressed while the menu's own popup has focus still reach the
+    # editor's router, which knows which menu the key came from.
     $popupKeyRouteHandler = [System.Windows.Input.KeyEventHandler]({
         param($sender,$eventArgs)
-        $lifecycle.PopupKeyRouteInvocationCount++
-        $lifecycle.LastPopupKeyOrigin = $eventArgs.OriginalSource
         $previousRouteMenu = $Context.PopupRouteMenu
         $Context.PopupRouteMenu = $Menu
         try {
             if ($null -ne $Context.RoutePreviewKeyDown) {
                 & $Context.RoutePreviewKeyDown $eventArgs
             }
-            $lifecycle.LastPopupRouteCommand = if ($null -ne $Context.CommandRouter) {
-                $Context.CommandRouter.LastCommand
-            } else { $null }
         } finally {
-            $lifecycle.LastPopupRouteHandled = [bool]$eventArgs.Handled
             $Context.PopupRouteMenu = $previousRouteMenu
         }
     }.GetNewClosure())
@@ -10667,116 +11356,11 @@ function Set-SnipPreviewMenuStyle {
         [System.Windows.Input.Keyboard]::PreviewKeyDownEvent,
         $popupKeyRouteHandler,
         $true)
-    $lifecycle.PopupKeyRouteAttached = $true
-    $lifecycle.PopupKeyRouteAttachCount++
-    $unregisterNested = {
-        param($NestedState)
-        if ($NestedState.IsRegistered -and $NestedState.Handle -ne [IntPtr]::Zero) {
-            & $Context.UnregisterWindow $NestedState.Handle
-        }
-        $NestedState.Handle = [IntPtr]::Zero
-        $NestedState.IsRegistered = $false
-    }.GetNewClosure()
-    # A MenuItem's ControlTemplate is re-resolved when the menu is opened (a themed
-    # window and the ContextMenu's own popup tree resolve different templates), which
-    # replaces PART_Popup and would strand the lifecycle handlers on a dead Popup.
-    # Rebind the state to whichever Popup the live template currently carries.
-    $bindNestedPopup = {
-        param($NestedState)
-        $livePopup = $NestedState.Item.Template.FindName('PART_Popup',$NestedState.Item)
-        if ($livePopup -isnot [System.Windows.Controls.Primitives.Popup]) { return }
-        if ([object]::ReferenceEquals($livePopup,$NestedState.Popup)) { return }
-        if ($null -ne $NestedState.Popup -and $NestedState.HandlersAttached) {
-            $NestedState.Popup.Remove_Opened($NestedState.OpenedHandler)
-            $NestedState.Popup.Remove_Closed($NestedState.ClosedHandler)
-        }
-        # The outgoing Popup can never raise Closed for us again, so release its HWND
-        # here. Without this, a swap that lands while the old Popup is registered would
-        # leave IsRegistered true and the catch-up below would skip the new HWND.
-        if ($null -ne $NestedState.Popup) { & $unregisterNested $NestedState }
-        # Menus open instantly: a fade is frames a remoted session (Citrix HDX)
-        # has to encode for nothing, whatever the local animation setting says.
-        $livePopup.PopupAnimation = [System.Windows.Controls.Primitives.PopupAnimation]::None
-        $livePopup.Tag = $NestedState
-        $NestedState.Popup = $livePopup
-        if ($NestedState.HandlersAttached) {
-            $livePopup.Add_Opened($NestedState.OpenedHandler)
-            $livePopup.Add_Closed($NestedState.ClosedHandler)
-            # A swap can land after the replacement Popup already opened, so the
-            # Opened event is gone; register the live HWND directly instead.
-            if ($livePopup.IsOpen) { & $NestedState.OpenedHandler }
-        }
-    }.GetNewClosure()
-    foreach ($menuItem in @($menuItems)) {
-        $menuItem.ApplyTemplate() | Out-Null
-        $popup = $menuItem.Template.FindName('PART_Popup',$menuItem)
-        if ($popup -isnot [System.Windows.Controls.Primitives.Popup]) { continue }
-        $nestedState = [pscustomobject][ordered]@{
-            Item = $menuItem
-            Popup = $null
-            Handle = [IntPtr]::Zero
-            IsRegistered = $false
-            OpenedHandler = $null
-            ClosedHandler = $null
-            ItemLoadedHandler = $null
-            HandlersAttached = $true
-        }
-        $stateForHandler = $nestedState
-        $openedHandler = {
-            $livePopup = $stateForHandler.Popup
-            $source = if ($null -ne $livePopup -and $null -ne $livePopup.Child) {
-                [System.Windows.PresentationSource]::FromVisual($livePopup.Child)
-            } else { $null }
-            if ($source -is [System.Windows.Interop.HwndSource] -and
-                $source.Handle -ne [IntPtr]::Zero -and
-                -not $stateForHandler.IsRegistered) {
-                & $Context.RegisterWindow $source.Handle
-                $stateForHandler.Handle = $source.Handle
-                $stateForHandler.IsRegistered = $true
-            }
-        }.GetNewClosure()
-        $closedHandler = {
-            & $unregisterNested $stateForHandler
-        }.GetNewClosure()
-        $nestedState.OpenedHandler = $openedHandler
-        $nestedState.ClosedHandler = $closedHandler
-        & $bindNestedPopup $nestedState
-        # Opening the menu reloads its items; that is where the template swap lands.
-        $itemLoadedHandler = [System.Windows.RoutedEventHandler]{
-            param($sender,$eventArgs)
-            & $bindNestedPopup $stateForHandler
-        }.GetNewClosure()
-        $nestedState.ItemLoadedHandler = $itemLoadedHandler
-        $menuItem.Add_Loaded($itemLoadedHandler)
-        $nestedStates.Add($nestedState) | Out-Null
-    }
-    $closeNestedPopups = {
-        for ($index = $nestedStates.Count - 1; $index -ge 0; $index--) {
-            $nestedState = $nestedStates[$index]
-            if ($nestedState.Item.IsSubmenuOpen) {
-                $nestedState.Item.IsSubmenuOpen = $false
-            }
-            & $unregisterNested $nestedState
-        }
-    }.GetNewClosure()
     $disconnect = {
-        & $closeNestedPopups
-        if ($lifecycle.PopupKeyRouteAttached) {
+        if ($lifecycle.HandlersAttached) {
             $Menu.RemoveHandler(
                 [System.Windows.Input.Keyboard]::PreviewKeyDownEvent,
                 $lifecycle.PopupKeyRouteHandler)
-            $lifecycle.PopupKeyRouteAttached = $false
-        }
-        foreach ($nestedState in @($nestedStates)) {
-            if (-not $nestedState.HandlersAttached) { continue }
-            if ($null -ne $nestedState.ItemLoadedHandler) {
-                $nestedState.Item.Remove_Loaded($nestedState.ItemLoadedHandler)
-            }
-            if ($null -ne $nestedState.Popup) {
-                $nestedState.Popup.Remove_Opened($nestedState.OpenedHandler)
-                $nestedState.Popup.Remove_Closed($nestedState.ClosedHandler)
-            }
-            $nestedState.HandlersAttached = $false
         }
         if ($null -ne $Context.Window -and
             $null -ne $lifecycle.WindowClosedHandler) {
@@ -10784,7 +11368,6 @@ function Set-SnipPreviewMenuStyle {
         }
         $lifecycle.HandlersAttached = $false
     }.GetNewClosure()
-    $lifecycle.CloseNestedPopups = $closeNestedPopups
     $lifecycle.Disconnect = $disconnect
     if ($null -ne $Context.Window) {
         $windowClosedHandler = { & $lifecycle.Disconnect }.GetNewClosure()
@@ -10793,85 +11376,6 @@ function Set-SnipPreviewMenuStyle {
     }
     $Menu.Tag = $lifecycle
     $Menu
-}
-
-function Connect-SnipPreviewMenuButton {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory)] [System.Windows.Controls.Button]$Button,
-        [Parameter(Mandatory)] [System.Windows.Controls.ContextMenu]$Menu,
-        [Parameter(Mandatory)] $Context,
-        [Parameter(Mandatory)] [string]$Name
-    )
-
-    Set-SnipPreviewMenuStyle -Menu $Menu -Context $Context | Out-Null
-    $Menu.PlacementTarget = $Button
-    $Button.ContextMenu = $Menu
-    [System.Windows.Automation.AutomationProperties]::SetItemStatus($Button, 'Collapsed')
-    $state = [pscustomobject]@{
-        IsExpanded=$false; MenuHandle=[IntPtr]::Zero; IsMenuWindowRegistered=$false
-        HandlersAttached=$false
-    }
-    $open = {
-        $Menu.PlacementTarget = $Button
-        $Menu.IsOpen = $true
-    }.GetNewClosure()
-    $close = {
-        if ($null -ne $Menu.Tag -and $null -ne $Menu.Tag.CloseNestedPopups) {
-            & $Menu.Tag.CloseNestedPopups
-        }
-        if ($Menu.IsOpen) { $Menu.IsOpen = $false }
-        if ($state.IsMenuWindowRegistered -and $state.MenuHandle -ne [IntPtr]::Zero) {
-            & $Context.UnregisterWindow $state.MenuHandle
-        }
-        $state.IsExpanded = $false
-        $state.MenuHandle = [IntPtr]::Zero
-        $state.IsMenuWindowRegistered = $false
-        [System.Windows.Automation.AutomationProperties]::SetItemStatus($Button, 'Collapsed')
-        try { $Button.Focus() | Out-Null } catch {}
-    }.GetNewClosure()
-    $openedHandler = {
-        $state.IsExpanded = $true
-        [System.Windows.Automation.AutomationProperties]::SetItemStatus($Button, 'Expanded')
-        $source = [System.Windows.PresentationSource]::FromVisual($Menu)
-        if ($source -is [System.Windows.Interop.HwndSource] -and
-            $source.Handle -ne [IntPtr]::Zero -and -not $state.IsMenuWindowRegistered) {
-            & $Context.RegisterWindow $source.Handle
-            $state.MenuHandle = $source.Handle
-            $state.IsMenuWindowRegistered = $true
-        }
-    }.GetNewClosure()
-    $closedHandler = { & $close }.GetNewClosure()
-    $buttonClickHandler = { & $open }.GetNewClosure()
-    $disconnect = $null
-    $windowClosedHandler = $null
-    $disconnect = {
-        & $close
-        if ($state.HandlersAttached) {
-            $Menu.Remove_Opened($openedHandler)
-            $Menu.Remove_Closed($closedHandler)
-            $Button.Remove_Click($buttonClickHandler)
-            if ($null -ne $Context.Window -and $null -ne $windowClosedHandler) {
-                $Context.Window.Remove_Closed($windowClosedHandler)
-            }
-            $state.HandlersAttached = $false
-        }
-        if ($null -ne $Menu.Tag -and $null -ne $Menu.Tag.Disconnect) {
-            & $Menu.Tag.Disconnect
-        }
-    }.GetNewClosure()
-    $windowClosedHandler = { & $disconnect }.GetNewClosure()
-    $Menu.Add_Opened($openedHandler)
-    $Menu.Add_Closed($closedHandler)
-    $Button.Add_Click($buttonClickHandler)
-    if ($null -ne $Context.Window) { $Context.Window.Add_Closed($windowClosedHandler) }
-    $state.HandlersAttached = $true
-    $control = [pscustomobject]@{
-        Name=$Name; State=$state; Menu=$Menu; Button=$Button
-        OpenOptions=$open; CloseOptions=$close; Disconnect=$disconnect
-    }
-    $Context.TransientMenus.Add($control) | Out-Null
-    $control
 }
 
 function Connect-SnipPreviewTransientContextMenu {
@@ -10889,7 +11393,6 @@ function Connect-SnipPreviewTransientContextMenu {
     $state = [pscustomobject][ordered]@{
         IsExpanded = $false
         MenuHandle = [IntPtr]::Zero
-        IsMenuWindowRegistered = $false
         HandlersAttached = $false
         CleanupRan = $false
     }
@@ -10898,16 +11401,12 @@ function Connect-SnipPreviewTransientContextMenu {
         $Menu.IsOpen = $true
     }.GetNewClosure()
     $close = {
-        if ($null -ne $Menu.Tag -and $null -ne $Menu.Tag.CloseNestedPopups) {
-            & $Menu.Tag.CloseNestedPopups
-        }
         if ($Menu.IsOpen) { $Menu.IsOpen = $false }
-        if ($state.IsMenuWindowRegistered -and $state.MenuHandle -ne [IntPtr]::Zero) {
+        if ($state.MenuHandle -ne [IntPtr]::Zero) {
             & $Context.UnregisterWindow $state.MenuHandle
         }
         $state.IsExpanded = $false
         $state.MenuHandle = [IntPtr]::Zero
-        $state.IsMenuWindowRegistered = $false
         try { $PlacementTarget.Focus() | Out-Null } catch {}
     }.GetNewClosure()
     $registerMenuWindow = {
@@ -10915,16 +11414,15 @@ function Connect-SnipPreviewTransientContextMenu {
         $source = [System.Windows.PresentationSource]::FromVisual($Menu)
         if ($source -is [System.Windows.Interop.HwndSource] -and
             $source.Handle -ne [IntPtr]::Zero -and
-            -not $state.IsMenuWindowRegistered) {
+            $state.MenuHandle -eq [IntPtr]::Zero) {
             & $Context.RegisterWindow $source.Handle
             $state.MenuHandle = $source.Handle
-            $state.IsMenuWindowRegistered = $true
         }
     }.GetNewClosure()
     $openedHandler = {
         $state.IsExpanded = $true
         & $registerMenuWindow
-        if (-not $state.IsMenuWindowRegistered) {
+        if ($state.MenuHandle -eq [IntPtr]::Zero) {
             $retryRegistration = [Action]{ & $registerMenuWindow }.GetNewClosure()
             [void]$Menu.Dispatcher.BeginInvoke(
                 [System.Windows.Threading.DispatcherPriority]::Render,
@@ -11252,6 +11750,7 @@ function New-SnipSegmentedControl {
     $grid = [System.Windows.Controls.Primitives.UniformGrid]::new()
     if ($Columns -gt 0) { $grid.Columns = $Columns } else { $grid.Rows = 1 }
     $items = [ordered]@{}
+    $connectForeground = ${function:Connect-SnipTemplateForeground}
     foreach ($option in $Options) {
         $toggle = [System.Windows.Controls.Primitives.ToggleButton]::new()
         if (-not [string]::IsNullOrEmpty($NamePrefix)) {
@@ -11271,6 +11770,14 @@ function New-SnipSegmentedControl {
         } else { [string]$option }
         [System.Windows.Automation.AutomationProperties]::SetName($toggle, [string]$option)
         Connect-SnipTemplateForeground -Control $toggle
+        # The tool subtype switches are built before the window exists and
+        # re-parented on every tool change; a binding first resolved off-tree
+        # stays broken (PathError, black ink), so bind again each time the
+        # toggle joins a live tree and its template presenter is reachable.
+        $toggle.Add_Loaded(({
+            param($sender, $eventArgs)
+            & $connectForeground -Control $sender
+        }.GetNewClosure()))
         $grid.Children.Add($toggle) | Out-Null
         $items[[string]$option] = $toggle
     }
@@ -11279,8 +11786,9 @@ function New-SnipSegmentedControl {
 }
 
 # The inspector: the active tool's properties in one section on the right.
-# It is rebuilt from scratch on every tool change; per-tool values live in
-# Context.ToolProperties, so a rebuild always shows what the tool will draw.
+# Each section is built once per window and shown again on later tool changes
+# with its values refreshed; per-tool values live in Context.ToolProperties, so
+# a section always shows what the tool will draw.
 function Set-SnipPropertyIsland {
     [CmdletBinding()]
     param(
@@ -11307,29 +11815,9 @@ function Set-SnipPropertyIsland {
     }
     $Context.ActivePropertyTool = $Tool
     foreach ($binding in @($Context.PropertyBindings)) {
-        $bindingEvent = if ($null -ne $binding.PSObject.Properties['Event']) {
-            [string]$binding.Event
-        } else { 'Click' }
-        switch ($bindingEvent) {
-            'GotKeyboardFocus' { $binding.Target.Remove_GotKeyboardFocus($binding.Handler) }
-            'LostKeyboardFocus' { $binding.Target.Remove_LostKeyboardFocus($binding.Handler) }
-            'KeyDown' { $binding.Target.Remove_KeyDown($binding.Handler) }
-            'PreviewMouseLeftButtonDown' {
-                $binding.Target.Remove_PreviewMouseLeftButtonDown($binding.Handler)
-            }
-            default { $binding.Target.Remove_Click($binding.Handler) }
-        }
+        Set-SnipPropertyBinding -Binding $binding -Attached $false
     }
     $Context.PropertyBindings.Clear()
-    foreach ($controlName in @(
-        'PropertyMenuControl','CropAspectMenuControl','PropertyModeMenuControl')) {
-        $control = $Context.$controlName
-        if ($null -eq $control) { continue }
-        if ($null -ne $control.Disconnect) { & $control.Disconnect }
-        try { & $control.CloseOptions } catch {}
-        [void]$Context.TransientMenus.Remove($control)
-        $Context.$controlName = $null
-    }
     $Context.PropertyControls.Clear()
     $hasSelection = $null -ne $Context.SelectedAnnotationId
     [string[]]$visible = if ($Tool -eq 'Select' -and -not $hasSelection) {
@@ -11353,6 +11841,34 @@ function Set-SnipPropertyIsland {
     }
     $panel.Children.Clear()
     $toolState = $Context.ToolProperties[$Tool]
+    $split = if ($Context.SplitControls.Contains($Tool)) {
+        $Context.SplitControls[$Tool]
+    } else { $null }
+    # Each section is built once per window and kept: switching back to a tool
+    # re-attaches its controls and handlers and refreshes the values they show.
+    $sections = if ($null -ne $Context.PSObject.Properties['PropertySections']) {
+        $Context.PropertySections
+    } else { $null }
+    $sectionKey = if ($Tool -ne 'Select') { $Tool }
+        elseif ($hasSelection) { 'Select:Selected' } else { 'Select:Empty' }
+    if ($null -ne $sections -and $sections.ContainsKey($sectionKey)) {
+        $section = $sections[$sectionKey]
+        if ([object]::ReferenceEquals($section.ToolState, $toolState) -and
+            [object]::ReferenceEquals($section.Split, $split)) {
+            foreach ($child in $section.Children) { $panel.Children.Add($child) | Out-Null }
+            foreach ($entry in $section.Controls.GetEnumerator()) {
+                $Context.PropertyControls[$entry.Key] = $entry.Value
+            }
+            foreach ($binding in $section.Bindings) {
+                Set-SnipPropertyBinding -Binding $binding -Attached $true
+                $Context.PropertyBindings.Add($binding) | Out-Null
+            }
+            Update-SnipPropertySection -Context $Context -Tool $Tool -Section $section
+            return $Context.PropertyState
+        }
+    }
+    $sectionSliders = [System.Collections.Generic.List[object]]::new()
+    $selectionKindText = $null
     $register = {
         param([string]$Name,$Element,$Button = $null,$Extra = @{})
         $entry = [ordered]@{
@@ -11364,16 +11880,9 @@ function Set-SnipPropertyIsland {
     }
     $bind = {
         param($Target,[string]$Event,$Handler)
-        switch ($Event) {
-            'GotKeyboardFocus' { $Target.Add_GotKeyboardFocus($Handler) }
-            'LostKeyboardFocus' { $Target.Add_LostKeyboardFocus($Handler) }
-            'KeyDown' { $Target.Add_KeyDown($Handler) }
-            'PreviewMouseLeftButtonDown' { $Target.Add_PreviewMouseLeftButtonDown($Handler) }
-            default { $Target.Add_Click($Handler) }
-        }
-        $Context.PropertyBindings.Add([pscustomobject]@{
-            Target=$Target; Event=$Event; Handler=$Handler
-        }) | Out-Null
+        $binding = [pscustomobject]@{ Target=$Target; Event=$Event; Handler=$Handler }
+        Set-SnipPropertyBinding -Binding $binding -Attached $true
+        $Context.PropertyBindings.Add($binding) | Out-Null
     }
     $newText = {
         param([string]$Text,[string]$Brush = 'SnipInk2Brush',[double]$Size = 12)
@@ -11462,8 +11971,11 @@ function Set-SnipPropertyIsland {
         [System.Windows.Automation.AutomationProperties]::SetHelpText($box, $AccessibleName)
         [System.Windows.Controls.Grid]::SetColumn($box, 1)
         $grid.Children.Add($box) | Out-Null
-        # Slider has no Click to unhook and the section is rebuilt from scratch
-        # on every tool change, so this handler dies with the control.
+        # Slider has no Click to unhook; the handler lives as long as the
+        # cached section, and a refresh sets the value with $sync.Busy held.
+        $sectionSliders.Add([pscustomobject]@{
+            Slider=$slider; Box=$box; Get=$Get; Sync=$sync; Format=$format
+        })
         $slider.Add_ValueChanged({
             if ($sync.Busy) { return }
             $sync.Busy = $true
@@ -11522,14 +12034,7 @@ function Set-SnipPropertyIsland {
     }
 
     # Header: what the section edits, and the keys that reach it.
-    $split = if ($Context.SplitControls.Contains($Tool)) {
-        $Context.SplitControls[$Tool]
-    } else { $null }
-    $headerName = if ($null -ne $split -and $null -ne $split.PSObject.Properties['DefaultCommand']) {
-        [string]$split.DefaultCommand
-    } elseif ($null -ne $Context.ToolMetadata[$Tool]) {
-        [string]$Context.ToolMetadata[$Tool].DisplayName
-    } else { $Tool }
+    $headerName = Get-SnipInspectorHeaderName -Context $Context -Tool $Tool
     $header = [System.Windows.Controls.DockPanel]::new()
     $header.Name = 'InspectorHeader'
     $header.LastChildFill = $false
@@ -11570,17 +12075,7 @@ function Set-SnipPropertyIsland {
                 }
             }
             { $_ -in @('Color','StrokeColor') } {
-                # Colour shown is what the next mark will draw: the highlighter
-                # starts on its own default until the user picks a colour.
-                $colorName = [string]$Context.ActiveColor
-                $editorState = $Context.EditorState
-                $colorPicked = $null -ne $editorState -and
-                    $null -ne $editorState.PSObject.Properties['ColorPicked'] -and
-                    [bool]$editorState.ColorPicked
-                if ($Tool -eq 'Highlight' -and -not $colorPicked -and
-                    $colorName -eq $script:SnipMarkDefaultColor) {
-                    $colorName = $script:SnipHighlightDefaultColor
-                }
+                $colorName = Get-SnipInspectorColorName -Context $Context -Tool $Tool
                 $hex = if ($allSwatches.Contains($colorName)) {
                     ([string]$allSwatches[$colorName]).ToUpperInvariant()
                 } else { '' }
@@ -11603,21 +12098,10 @@ function Set-SnipPropertyIsland {
                     $swatch.ToolTip = $swatchName
                     [System.Windows.Automation.AutomationProperties]::SetName(
                         $swatch, "Colour $swatchName")
-                    $pickedName = [string]$swatchName
-                    # Picked on press, before the swatch takes focus: a text
-                    # label still being typed commits on losing focus, and must
-                    # commit in the colour just chosen.
-                    $pick = {
-                        if ($null -ne $Context.PickColor) {
-                            & $Context.PickColor $pickedName
-                        }
-                    }.GetNewClosure()
-                    $pickOnClick = {
-                        & $pick
-                        $this.IsChecked = $true
-                    }.GetNewClosure()
-                    & $bind $swatch 'PreviewMouseLeftButtonDown' $pick
-                    & $bind $swatch 'Click' $pickOnClick
+                    $pickHandlers = New-SnipSwatchPickHandlers -Context $Context `
+                        -ColorName ([string]$swatchName)
+                    & $bind $swatch 'PreviewMouseLeftButtonDown' $pickHandlers.Pick
+                    & $bind $swatch 'Click' $pickHandlers.PickOnClick
                     $grid.Children.Add($swatch) | Out-Null
                     $swatches[$swatchName] = $swatch
                 }
@@ -11839,37 +12323,10 @@ function Set-SnipPropertyIsland {
     }
 
     if ($Tool -eq 'Select' -and $hasSelection) {
-        $selectedRecords = @($Context.Annotations | Where-Object {
-            [string]$_.Id -eq [string]$Context.SelectedAnnotationId
-        } | Select-Object -First 1)
-        $selectedRecord = if ($selectedRecords.Count -gt 0) { $selectedRecords[0] } else { $null }
-        $kindText = & $newText $(if ($null -ne $selectedRecord) {
-            "Selected: $([string]$selectedRecord.Kind)"
-        } else { 'Selected' })
+        $readout = Get-SnipSelectionReadout -Context $Context
+        $kindText = & $newText $readout.Kind
         $panel.Children.Add($kindText) | Out-Null
-        $geometry = if ($null -ne $selectedRecord) {
-            $sourceGeometry = $selectedRecord.Geometry
-            if ($sourceGeometry.Type -in @('Bounds','TextBounds','StepBounds')) {
-                $sourceGeometry
-            } elseif ($sourceGeometry.Type -eq 'Line') {
-                [pscustomobject]@{
-                    X=[math]::Min($sourceGeometry.Start.X,$sourceGeometry.End.X)
-                    Y=[math]::Min($sourceGeometry.Start.Y,$sourceGeometry.End.Y)
-                    Width=[math]::Max(1,[math]::Abs($sourceGeometry.End.X-$sourceGeometry.Start.X))
-                    Height=[math]::Max(1,[math]::Abs($sourceGeometry.End.Y-$sourceGeometry.Start.Y))
-                }
-            } elseif ($sourceGeometry.Type -eq 'Points' -and @($sourceGeometry.Points).Count -gt 0) {
-                $xs = @($sourceGeometry.Points | ForEach-Object X)
-                $ys = @($sourceGeometry.Points | ForEach-Object Y)
-                $minimumX = ($xs | Measure-Object -Minimum).Minimum
-                $minimumY = ($ys | Measure-Object -Minimum).Minimum
-                [pscustomobject]@{
-                    X=$minimumX; Y=$minimumY
-                    Width=[math]::Max(1,($xs | Measure-Object -Maximum).Maximum-$minimumX)
-                    Height=[math]::Max(1,($ys | Measure-Object -Maximum).Maximum-$minimumY)
-                }
-            } else { $null }
-        } else { $null }
+        $selectionKindText = $kindText
         $selectionGrid = [System.Windows.Controls.Grid]::new()
         $selectionGrid.Margin = [System.Windows.Thickness]::new(0,12,0,0)
         foreach ($columnIndex in 0..2) {
@@ -11892,9 +12349,9 @@ function Set-SnipPropertyIsland {
             $selectionGrid.Children.Add($caption) | Out-Null
             $editor = & $newNumberBox '' 0
             $editor.Width = [double]::NaN
-            $editor.Text = if ($null -eq $geometry) { '' } elseif ($propertyName -eq 'Position') {
-                "$([int]$geometry.X), $([int]$geometry.Y)"
-            } else { "$([int]$geometry.Width) $([char]0x00D7) $([int]$geometry.Height)" }
+            $editor.Text = if ($propertyName -eq 'Position') {
+                $readout.Position
+            } else { $readout.Size }
             $editor.ToolTip = if ($propertyName -eq 'Position') {
                 'Position in image pixels: x, y'
             } else { 'Size in image pixels: width x height' }
@@ -11938,7 +12395,253 @@ function Set-SnipPropertyIsland {
         }
         $panel.Children.Add($selectionGrid) | Out-Null
     }
+    if ($null -ne $sections) {
+        $controlsCopy = [ordered]@{}
+        foreach ($entry in $Context.PropertyControls.GetEnumerator()) {
+            $controlsCopy[$entry.Key] = $entry.Value
+        }
+        $sections[$sectionKey] = [pscustomobject]@{
+            ToolState = $toolState
+            Split = $split
+            Children = [object[]]@($panel.Children)
+            Controls = $controlsCopy
+            Bindings = [object[]]$Context.PropertyBindings.ToArray()
+            Sliders = [object[]]$sectionSliders.ToArray()
+            KindText = $selectionKindText
+        }
+    }
     $Context.PropertyState
+}
+
+# Attaches or detaches one recorded inspector handler.
+function Set-SnipPropertyBinding {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] $Binding, [bool]$Attached)
+
+    $target = $Binding.Target
+    $handler = $Binding.Handler
+    $bindingEvent = if ($null -ne $Binding.PSObject.Properties['Event']) {
+        [string]$Binding.Event
+    } else { 'Click' }
+    switch ($bindingEvent) {
+        'GotKeyboardFocus' {
+            if ($Attached) { $target.Add_GotKeyboardFocus($handler) }
+            else { $target.Remove_GotKeyboardFocus($handler) }
+        }
+        'LostKeyboardFocus' {
+            if ($Attached) { $target.Add_LostKeyboardFocus($handler) }
+            else { $target.Remove_LostKeyboardFocus($handler) }
+        }
+        'KeyDown' {
+            if ($Attached) { $target.Add_KeyDown($handler) }
+            else { $target.Remove_KeyDown($handler) }
+        }
+        'PreviewMouseLeftButtonDown' {
+            if ($Attached) { $target.Add_PreviewMouseLeftButtonDown($handler) }
+            else { $target.Remove_PreviewMouseLeftButtonDown($handler) }
+        }
+        default {
+            if ($Attached) { $target.Add_Click($handler) }
+            else { $target.Remove_Click($handler) }
+        }
+    }
+}
+
+# The swatch handlers close over only the context and the colour name.
+function New-SnipSwatchPickHandlers {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] $Context, [Parameter(Mandatory)] [string]$ColorName)
+
+    # Picked on press, before the swatch takes focus: a text label still being
+    # typed commits on losing focus, and must commit in the colour just chosen.
+    $pick = {
+        if ($null -ne $Context.PickColor) {
+            & $Context.PickColor $ColorName
+        }
+    }.GetNewClosure()
+    $pickOnClick = {
+        & $pick
+        $this.IsChecked = $true
+    }.GetNewClosure()
+    [pscustomobject]@{ Pick=$pick; PickOnClick=$pickOnClick }
+}
+
+function Get-SnipInspectorHeaderName {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] $Context, [Parameter(Mandatory)] [string]$Tool)
+
+    $split = if ($Context.SplitControls.Contains($Tool)) {
+        $Context.SplitControls[$Tool]
+    } else { $null }
+    if ($null -ne $split -and $null -ne $split.PSObject.Properties['DefaultCommand']) {
+        [string]$split.DefaultCommand
+    } elseif ($null -ne $Context.ToolMetadata[$Tool]) {
+        [string]$Context.ToolMetadata[$Tool].DisplayName
+    } else { $Tool }
+}
+
+# Colour shown is what the next mark will draw: the highlighter starts on its
+# own default until the user picks a colour.
+function Get-SnipInspectorColorName {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] $Context, [Parameter(Mandatory)] [string]$Tool)
+
+    $colorName = [string]$Context.ActiveColor
+    $editorState = $Context.EditorState
+    $colorPicked = $null -ne $editorState -and
+        $null -ne $editorState.PSObject.Properties['ColorPicked'] -and
+        [bool]$editorState.ColorPicked
+    if ($Tool -eq 'Highlight' -and -not $colorPicked -and
+        $colorName -eq $script:SnipMarkDefaultColor) {
+        $colorName = $script:SnipHighlightDefaultColor
+    }
+    $colorName
+}
+
+# The box an annotation covers in image pixels: its bounds, or the box around
+# a line's ends or a stroke's points (at least 1 x 1). $null for an empty stroke.
+function Get-PreviewAnnotationBounds {
+    param($Annotation)
+    if ($null -eq $Annotation -or $null -eq $Annotation.Geometry) { return $null }
+    $geometry = $Annotation.Geometry
+    switch ([string]$geometry.Type) {
+        { $_ -in @('Bounds','TextBounds','StepBounds') } {
+            return [pscustomobject]@{
+                X=[double]$geometry.X; Y=[double]$geometry.Y
+                Width=[double]$geometry.Width; Height=[double]$geometry.Height
+            }
+        }
+        'Line' {
+            $left = [math]::Min([double]$geometry.Start.X,[double]$geometry.End.X)
+            $top = [math]::Min([double]$geometry.Start.Y,[double]$geometry.End.Y)
+            return [pscustomobject]@{
+                X=$left; Y=$top
+                Width=[math]::Max(1.0,[math]::Abs([double]$geometry.End.X-[double]$geometry.Start.X))
+                Height=[math]::Max(1.0,[math]::Abs([double]$geometry.End.Y-[double]$geometry.Start.Y))
+            }
+        }
+        'Points' {
+            $points = @($geometry.Points)
+            if ($points.Count -eq 0) { return $null }
+            $left = [double]$points[0].X; $right = $left
+            $top = [double]$points[0].Y; $bottom = $top
+            foreach ($point in $points) {
+                $pointX = [double]$point.X; $pointY = [double]$point.Y
+                if ($pointX -lt $left) { $left = $pointX }
+                if ($pointX -gt $right) { $right = $pointX }
+                if ($pointY -lt $top) { $top = $pointY }
+                if ($pointY -gt $bottom) { $bottom = $pointY }
+            }
+            return [pscustomobject]@{
+                X=$left; Y=$top
+                Width=[math]::Max(1.0,$right-$left)
+                Height=[math]::Max(1.0,$bottom-$top)
+            }
+        }
+    }
+    $null
+}
+
+# Kind, position and size text for the selected annotation's inspector.
+function Get-SnipSelectionReadout {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] $Context)
+
+    $selectedId = [string]$Context.SelectedAnnotationId
+    $selectedRecord = $null
+    foreach ($annotation in $Context.Annotations) {
+        if ([string]$annotation.Id -eq $selectedId) { $selectedRecord = $annotation; break }
+    }
+    $geometry = Get-PreviewAnnotationBounds $selectedRecord
+    [pscustomobject]@{
+        Kind = if ($null -ne $selectedRecord) {
+            "Selected: $([string]$selectedRecord.Kind)"
+        } else { 'Selected' }
+        Position = if ($null -eq $geometry) { '' } else {
+            "$([int]$geometry.X), $([int]$geometry.Y)"
+        }
+        Size = if ($null -eq $geometry) { '' } else {
+            "$([int]$geometry.Width) $([char]0x00D7) $([int]$geometry.Height)"
+        }
+    }
+}
+
+# Brings a cached inspector section's controls up to date with the context:
+# the same values a fresh build would have shown.
+function Update-SnipPropertySection {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)] $Context,
+        [Parameter(Mandatory)] [string]$Tool,
+        [Parameter(Mandatory)] $Section
+    )
+
+    $controls = $Context.PropertyControls
+    $toolState = $Section.ToolState
+    $header = $controls['Header']
+    if ($null -ne $header) {
+        $headerName = Get-SnipInspectorHeaderName -Context $Context -Tool $Tool
+        $header.Title.Text = $headerName
+        [System.Windows.Automation.AutomationProperties]::SetName(
+            $header.Title, "$headerName properties")
+    }
+    foreach ($colorKey in @('Color','StrokeColor')) {
+        $colorEntry = $controls[$colorKey]
+        if ($null -eq $colorEntry) { continue }
+        $colorName = Get-SnipInspectorColorName -Context $Context -Tool $Tool
+        $allSwatches = Get-SnipMarkSwatches -IncludeAliases
+        $colorEntry.ValueText.Text = if ($allSwatches.Contains($colorName)) {
+            ([string]$allSwatches[$colorName]).ToUpperInvariant()
+        } else { '' }
+        $colorEntry.ValueText.ToolTip = $colorName
+        foreach ($swatchEntry in $colorEntry.Swatches.GetEnumerator()) {
+            $swatchEntry.Value.IsChecked = $swatchEntry.Key -eq $colorName
+        }
+    }
+    foreach ($sliderField in $Section.Sliders) {
+        $value = [double](& $sliderField.Get)
+        $slider = $sliderField.Slider
+        $sliderField.Sync.Busy = $true
+        try {
+            $slider.Value = [math]::Max($slider.Minimum, [math]::Min($slider.Maximum, $value))
+        } finally { $sliderField.Sync.Busy = $false }
+        $sliderField.Box.Text = $sliderField.Format -f $value
+    }
+    if ($null -ne $controls['Fill']) { $controls['Fill'].Element.IsChecked = [bool]$toolState.Fill }
+    if ($null -ne $controls['Background']) {
+        $controls['Background'].Element.IsChecked = [bool]$toolState.Background
+    }
+    if ($null -ne $controls['Weight']) {
+        $weight = [string]$toolState.Weight
+        if ([string]::IsNullOrWhiteSpace($weight)) { $weight = 'Semibold' }
+        foreach ($weightEntry in $controls['Weight'].MenuItems.GetEnumerator()) {
+            $weightEntry.Value.IsChecked = [string]$weightEntry.Key -eq $weight
+        }
+    }
+    if ($null -ne $controls['Aspect']) {
+        $preset = [string]$Context.ToolProperties.Crop.Preset
+        if ([string]::IsNullOrWhiteSpace($preset)) { $preset = 'Free' }
+        foreach ($aspectEntry in $controls['Aspect'].MenuItems.GetEnumerator()) {
+            $aspectEntry.Value.IsChecked = [string]$aspectEntry.Key -eq $preset
+        }
+    }
+    if ($null -ne $controls['Apply'] -and $null -ne $Context.Window) {
+        # Showing the window replaces the Fluent style instances.
+        $accentStyle = $Context.Window.TryFindResource('AccentButtonStyle')
+        if ($null -ne $accentStyle) { $controls['Apply'].Element.Style = $accentStyle }
+    }
+    Update-SnipInspectorReadouts -Context $Context
+    if ($null -ne $Section.KindText) {
+        $readout = Get-SnipSelectionReadout -Context $Context
+        $Section.KindText.Text = $readout.Kind
+        foreach ($propertyName in @('Position','Size')) {
+            $editorEntry = $controls[$propertyName]
+            if ($null -eq $editorEntry) { continue }
+            $editor = $editorEntry.Element
+            $editor.Text = if ($propertyName -eq 'Position') { $readout.Position } else { $readout.Size }
+            $editor.Tag.OriginalText = $editor.Text
+        }
+    }
 }
 
 # Readouts in the inspector that follow the document rather than the tool:
@@ -11949,8 +12652,11 @@ function Update-SnipInspectorReadouts {
 
     $nextEntry = $Context.PropertyControls['NextNumber']
     if ($null -ne $nextEntry -and $nextEntry.Element -is [System.Windows.Controls.TextBlock]) {
-        $nextEntry.Element.Text = [string](1 + @($Context.Annotations | Where-Object {
-            [string]$_.Kind -eq 'Step' }).Count)
+        $steps = 0
+        foreach ($annotation in $Context.Annotations) {
+            if ([string]$annotation.Kind -eq 'Step') { $steps++ }
+        }
+        $nextEntry.Element.Text = [string](1 + $steps)
     }
 }
 
@@ -12004,62 +12710,26 @@ function Set-SnipPreviewResponsiveMode {
     )
 
     $Context.PresentationState.ActiveTool = [string]$Context.ActiveTool
-    $Context.PresentationState.RecentTools = [string[]]@($Context.RecentTools)
     $result = Invoke-SnipPresentationIntent `
         -State $Context.PresentationState `
         -Intent ([pscustomobject]@{
             Type='ResizeViewport'; Width=$Width; Height=$Height
         })
     $Context.PresentationState = $result.State
-    $presentation = Get-SnipToolbarPresentation -State $Context.PresentationState
     foreach ($effect in @($result.Effects)) {
         switch ([string]$effect.Name) {
-            'RefreshResponsiveChrome' {
-                & $Context.ApplyResponsivePresentation $presentation | Out-Null
-            }
             'RefreshStatus' {
                 Set-SnipPreviewStatusPresentation -Context $Context
             }
         }
     }
-    [string]$Context.ModeState.Value
-}
-
-function Initialize-SnipPreviewAnnotations {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory)] [System.Collections.IList]$Annotations
-    )
-
-    for ($index = 0; $index -lt $Annotations.Count; $index++) {
-        $annotation = $Annotations[$index]
-        $kind = Get-SnipRecordValue -InputObject $annotation -Name Kind
-        $geometry = Get-SnipRecordValue -InputObject $annotation -Name Geometry
-        $id = [string](Get-SnipRecordValue -InputObject $annotation -Name Id)
-        if (-not [string]::IsNullOrWhiteSpace([string]$kind) -and
-            $null -ne $geometry -and
-            -not [string]::IsNullOrWhiteSpace($id)) {
-            continue
-        }
-        $Annotations[$index] = Copy-SnipAnnotation -Annotation $annotation
-    }
-    $Annotations
 }
 
 function New-SnipPreviewWindow {
     [CmdletBinding()]
     param([Parameter(Mandatory)] $Context)
 
-    Initialize-SnipPreviewAnnotations -Annotations $Context.Annotations | Out-Null
-
-    [xml]$xaml = [xml](Get-SnipXamlText -Name 'PreviewWindow')
-    $reader = [System.Xml.XmlNodeReader]::new($xaml)
-    $window = [System.Windows.Markup.XamlReader]::Load($reader)
-    # Same seam Settings/About/Widget use: theme immediately after the load so the
-    # Fluent dictionaries (and therefore AccentButtonStyle and the ToolBar style
-    # keys) are resolvable while the toolbars below are being populated, and long
-    # before ShowDialog realises any template.
-    [void](Initialize-SnipWindowTheme -Window $window)
+    $window = New-SnipXamlWindow -Name PreviewWindow
     $window.Left = [double]$Context.InitialBounds.X
     $window.Top = [double]$Context.InitialBounds.Y
     $window.Width = [double]$Context.InitialBounds.Width
@@ -12211,11 +12881,7 @@ function New-SnipPreviewWindow {
     $pin.Margin = [System.Windows.Thickness]::new(0,0,3,0)
     [System.Windows.Input.AccessKeyManager]::Register('P', $pin)
     $close = & $newButton 'CloseBtn' 'C_lose' 'Close preview' 0xE711
-    $newSnip = $window.FindName('NewBtn')
-    $window.FindName('HiddenLegacyControls').Children.Remove($newSnip)
-    $newSnip.Content = & $newGlyphContent 0xE710 '_New snip'
-    $newSnip.Padding = [System.Windows.Thickness]::new(9,4,10,5)
-    [System.Windows.Automation.AutomationProperties]::SetName($newSnip, 'New snip')
+    $newSnip = & $newButton 'NewBtn' '_New snip' 'New snip' 0xE710
     $duplicate = & $newButton 'DuplicateBtn' '_Duplicate' 'Duplicate selection' 0xE7C4
     $delete = & $newButton 'DeleteBtn' 'De_lete' 'Delete selection' 0xE74D
     $pin.ToolTip = 'Keep preview on top (Alt+P)'
@@ -12399,34 +13065,14 @@ function New-SnipPreviewWindow {
         $toolRail.Children.Add($control) | Out-Null
     }
 
-    # Compatibility controls remain routable for existing editor internals but are
-    # deliberately absent from the visible presentation.
-    $color = & $newButton 'ColorToolBtn' 'Color' 'Annotation color'
-    $more = & $newButton 'MoreBtn' 'More' 'More tools'
-    foreach ($hiddenControl in @($color,$more)) {
-        $hiddenControl.Visibility = [System.Windows.Visibility]::Collapsed
-    }
-    $colorMenu = [System.Windows.Controls.ContextMenu]::new()
-    $colorMenuItems = [ordered]@{}
-    foreach ($colorName in @((Get-SnipMarkSwatches).Keys)) {
-        $colorItem = [System.Windows.Controls.MenuItem]::new()
-        $colorItem.Header = $colorName
-        [System.Windows.Automation.AutomationProperties]::SetName($colorItem, $colorName)
-        $colorMenu.Items.Add($colorItem) | Out-Null
-        $colorMenuItems[$colorName] = $colorItem
-    }
-    $colorMenuControl = Connect-SnipPreviewMenuButton `
-        -Button $color -Menu $colorMenu -Context $Context -Name Color
     $copyKeepOpenItem = [System.Windows.Controls.MenuItem]::new()
     $copyKeepOpenItem.Header = 'Copy and keep open'
     $copyMenu = [System.Windows.Controls.ContextMenu]::new()
     $copyMenu.Items.Add($copyKeepOpenItem) | Out-Null
     $copy.ContextMenu = $copyMenu
     $Context.SplitControls.Copy = [pscustomobject]@{
-        Name='CopyAndClose'; DefaultCommand='CopyAndClose'; OptionOrder=@('CopyKeepOpen')
-        Root=$copy; PrimaryButton=$copy; OptionsButton=$null; Menu=$copyMenu
+        Name='CopyAndClose'; DefaultCommand='CopyAndClose'; PrimaryButton=$copy
         MenuItems=[ordered]@{ CopyKeepOpen=$copyKeepOpenItem }
-        State=[pscustomobject]@{ HandlersAttached=$false }
     }
     # A split tool's Label/Glyph point at the live content of its rail button,
     # so choosing the alternate shape restyles the button the user is looking
@@ -12436,15 +13082,9 @@ function New-SnipPreviewWindow {
         param([string]$Name,[string]$DefaultCommand,$Primary,$Segment)
         $content = $Primary.Content
         [pscustomobject]@{
-            Name=$Name; DefaultCommand=$DefaultCommand
-            OptionOrder=[string[]]@($Segment.Items.Keys)
-            Root=$Primary; PrimaryButton=$Primary
-            OptionsButton=$null; Menu=$null; MenuItems=$Segment.Items
-            Segment=$Segment.Panel
+            Name=$Name; DefaultCommand=$DefaultCommand; PrimaryButton=$Primary
+            MenuItems=$Segment.Items; Segment=$Segment.Panel
             Glyph=$content.Children[0]; Label=$content.Children[1]
-            Controller=$null
-            State=[pscustomobject]@{ IsExpanded=$false; HandlersAttached=$false }
-            OpenOptions=$null; CloseOptions=$null
         }
     }
     $Context.SplitControls.ArrowLine = & $newToolSplitControl `
@@ -12456,88 +13096,20 @@ function New-SnipPreviewWindow {
     $Context.ToolControls = [ordered]@{
         Select=$select; Crop=$crop; Pen=$pen; Highlight=$highlight; ArrowLine=$arrow
         RectangleEllipse=$rectangle; Text=$text; Steps=$steps; BlurPixelate=$privacy
-        Color=$color; More=$more; Undo=$undo; Redo=$redo
+        Undo=$undo; Redo=$redo
     }
-    $moreMenu = [System.Windows.Controls.ContextMenu]::new()
-    $moreMenuItems = [ordered]@{}
-    $moreColorMenuItems = [ordered]@{}
-    foreach ($toolSpec in @(
-        @('Highlight','Highlight'), @('ArrowLine','Arrow/Line'),
-        @('RectangleEllipse','Rectangle/Ellipse'), @('Steps','Steps'), @('Color','Color'))) {
-        $item = [System.Windows.Controls.MenuItem]::new()
-        $item.Header = $toolSpec[1]
-        [System.Windows.Automation.AutomationProperties]::SetName($item, $toolSpec[1])
-        if ($toolSpec[0] -eq 'Color') {
-            foreach ($colorName in @((Get-SnipMarkSwatches).Keys)) {
-                $colorItem = [System.Windows.Controls.MenuItem]::new()
-                $colorItem.Header = $colorName
-                [System.Windows.Automation.AutomationProperties]::SetName(
-                    $colorItem, $colorName)
-                $item.Items.Add($colorItem) | Out-Null
-                $moreColorMenuItems[$colorName] = $colorItem
-            }
-        }
-        $moreMenu.Items.Add($item) | Out-Null
-        $moreMenuItems[$toolSpec[0]] = $item
-    }
-    $moreMenu.PlacementTarget = $more
-    $moreMenuState = [pscustomobject]@{
-        IsExpanded=$false; MenuHandle=[IntPtr]::Zero; IsMenuWindowRegistered=$false
-        HandlersAttached=$false
-    }
-    $moreOpen = { }.GetNewClosure()
-    $moreClose = { }.GetNewClosure()
-    $moreIcon = [pscustomobject]@{ Text='' }
-    $moreName = [pscustomobject]@{ Text='' }
-    $moreIndicator = [pscustomobject]@{ Visibility=[System.Windows.Visibility]::Collapsed }
     $Context.Shell = [pscustomobject][ordered]@{
-        Window=$window; StudioRoot=$window.FindName('StudioRoot'); Scroller=$window.FindName('Scroller')
-        ImageHost=$window.FindName('ImageHost'); PreviewImage=$window.FindName('PreviewImage')
-        AnnotationLayer=$window.FindName('AnnotationLayer')
-        InteractionLayer=$window.FindName('InteractionLayer')
-        SelectionLayer=$window.FindName('SelectionLayer')
-        HighlightLayer=$window.FindName('HighlightLayer'); BrandIsland=$actionBar
-        ActionsIsland=$actionBar; PropertyIsland=$window.FindName('PropertyIsland')
-        ToolDock=$window.FindName('PreviewToolRail'); ViewportIsland=$window.FindName('ViewportIsland')
-        StatusIsland=$window.FindName('StatusIsland'); ToolPanel=$toolRail
-        PropertyPanel=$window.FindName('PropertyPanel'); MoreButton=$more
-        MoreMenu=$moreMenu; MoreMenuItems=$moreMenuItems; MoreMenuState=$moreMenuState
-        MoreColorMenuItems=$moreColorMenuItems; CloseMoreMenu=$moreClose
-        MoreIcon=$moreIcon; MoreName=$moreName; MoreIndicator=$moreIndicator
-        ColorMenu=$colorMenu; ColorMenuItems=$colorMenuItems; ColorMenuControl=$colorMenuControl
-        CoordinateText=$window.FindName('CoordinateText'); ZoomOutButton=$window.FindName('ZoomOutBtn')
-        ZoomInButton=$window.FindName('ZoomInBtn'); StatusText=$window.FindName('StatusText')
-        PreviewTopBar=$window.FindName('PreviewTopBar')
-        PreviewToolRail=$window.FindName('PreviewToolRail'); ToolRailPanel=$toolRail
-        PreviewActionTray=$window.FindName('PreviewActionTray')
-        PreviewFooter=$window.FindName('PreviewFooter')
-        PreviewActionToolBar=$actionBar
-        PreviewInspector=$window.FindName('PreviewInspector')
-        PreviewStatusBar=$window.FindName('PreviewStatusBar')
-        CaptureTitleText=$window.FindName('CaptureTitleText')
-        CaptureSubtitleText=$window.FindName('DimText')
+        Window=$window; StudioRoot=$window.FindName('StudioRoot')
+        PropertyIsland=$window.FindName('PropertyIsland')
+        PropertyPanel=$window.FindName('PropertyPanel')
+        ToolDock=$window.FindName('PreviewToolRail'); ToolRailPanel=$toolRail
+        ViewportIsland=$window.FindName('ViewportIsland')
+        StatusIsland=$window.FindName('StatusIsland'); StatusText=$window.FindName('StatusText')
     }
     $setPropertyIslandPresentation = ${function:Set-SnipPropertyIsland}
     $Context.ApplyPropertyPresentation = {
         param([string]$Tool)
         & $setPropertyIslandPresentation -Context $Context -Tool $Tool | Out-Null
-    }.GetNewClosure()
-    $Context.ApplyResponsivePresentation = {
-        param($Presentation = $null)
-        if ($null -eq $Presentation) {
-            $Presentation = Get-SnipToolbarPresentation `
-                -State $Context.PresentationState
-        }
-        $mode = 'Native'
-        $Context.ModeState.Value = 'Native'
-        $order = [string[]]@($Presentation.Order)
-        $Context.ToolOrder.Clear()
-        foreach ($name in $order) { $Context.ToolOrder.Add($name) | Out-Null }
-        $Context.MoreState.IsActive = $false
-        $Context.MoreState.Tool = $null
-        # The inspector is a fixed-width column, so a resize never changes
-        # what it shows: it is rebuilt on tool and selection changes only.
-        'Native'
     }.GetNewClosure()
     $closeMenus = {
         foreach ($splitControl in @($Context.TransientMenus)) {
@@ -12551,22 +13123,22 @@ function New-SnipPreviewWindow {
     }.GetNewClosure()
     $resolveCommand = {
         param([string]$FocusedRole,[hashtable]$EditorState,[string]$Key,$Modifiers)
-        Resolve-SnipPresentationKeyIntent -State $Context.PresentationState `
+        Resolve-SnipPresentationKeyIntent `
             -FocusedRole $FocusedRole -EditorState $EditorState `
             -Key $Key -Modifiers @($Modifiers)
     }.GetNewClosure()
-    $clearStatus = {
-        $result = Invoke-SnipPresentationIntent `
-            -State $Context.PresentationState `
-            -Intent ([pscustomobject]@{ Type='ClearStatus' })
+    $applyStatusIntent = {
+        param($Intent)
+        $result = Invoke-SnipPresentationIntent -State $Context.PresentationState -Intent $Intent
         $Context.PresentationState = $result.State
-        $Context.StatusState.Kind = [string]$result.State.StatusKind
-        $Context.StatusState.Text = [string]$result.State.StatusText
         foreach ($effect in @($result.Effects)) {
             if ([string]$effect.Name -eq 'RefreshStatus') {
                 Set-SnipPreviewStatusPresentation -Context $Context
             }
         }
+    }.GetNewClosure()
+    $clearStatus = {
+        & $applyStatusIntent ([pscustomobject]@{ Type='ClearStatus' })
     }.GetNewClosure()
     $setStatus = {
         param([string]$Text, [string]$Kind = 'Info')
@@ -12574,17 +13146,7 @@ function New-SnipPreviewWindow {
             & $clearStatus
             return
         }
-        $result = Invoke-SnipPresentationIntent `
-            -State $Context.PresentationState `
-            -Intent ([pscustomobject]@{ Type='SetStatus'; Kind=$Kind; Text=$Text })
-        $Context.PresentationState = $result.State
-        $Context.StatusState.Kind = [string]$result.State.StatusKind
-        $Context.StatusState.Text = [string]$result.State.StatusText
-        foreach ($effect in @($result.Effects)) {
-            if ([string]$effect.Name -eq 'RefreshStatus') {
-                Set-SnipPreviewStatusPresentation -Context $Context
-            }
-        }
+        & $applyStatusIntent ([pscustomobject]@{ Type='SetStatus'; Kind=$Kind; Text=$Text })
     }.GetNewClosure()
     $Context.ClearStatus = $clearStatus
     $Context.SetStatus = $setStatus
@@ -12730,12 +13292,12 @@ function Show-PreviewWindow {
     $annotationLayer = $win.FindName('AnnotationLayer')
     $interactionLayer = $win.FindName('InteractionLayer')
     $selectionLayer = $win.FindName('SelectionLayer')
+    # Crop and selection outlines and handles, kept across redraws by role so
+    # a drag moves the same shapes instead of building new ones per sample.
+    $interactionVisuals = @{}
     $highlightBtn   = $win.FindName('HighlightBtn')
-    $rectBtn        = $win.FindName('RectBtn')
-    $arrowBtn       = $win.FindName('ArrowBtn')
     $textBtn        = $win.FindName('TextBtn')
     $imageHost      = $win.FindName('ImageHost')
-    $colorBar       = $win.FindName('ColorBar')
     $scroller       = $win.FindName('Scroller')
     $captureFrame   = $win.FindName('CaptureFrame')
     $zoomText       = $win.FindName('ZoomText')
@@ -12761,18 +13323,11 @@ function Show-PreviewWindow {
         Annotations  = $previewContext.Annotations
         UndoStack    = $previewContext.UndoStack
         RedoStack    = $previewContext.RedoStack
-        SelectionId  = $previewContext.SelectedAnnotationId
-        CropRectangle = $previewContext.CropRectangle
-        Draft        = $previewContext.Draft
         ActiveColor  = $script:SnipMarkDefaultColor
         # False until the user picks a colour. Until then, while the active
         # colour is still the coral default, the highlighter draws in
         # $highlightDefaultColor instead.
         ColorPicked  = $false
-        Drawing      = $false
-        DrawingTool  = $null
-        AnchorCanvas = $null
-        DraftRect    = $null
         EditingText  = $false
         Zoom         = 1.0
         # Pan (Hand) mode: active when no annotation tool is checked.
@@ -12785,68 +13340,17 @@ function Show-PreviewWindow {
     }
     $previewContext.EditorState = $state
 
-    function script:Get-DisplayedImageBounds {
-        # Canvas coordinates are in natural image-pixel space — the
-        # LayoutTransform only affects rendering, not local coords. Image
-        # and Canvas are both sized to Bitmap.Width x Bitmap.Height.
-        [pscustomobject]@{
-            X     = 0
-            Y     = 0
-            W     = $Bitmap.Width
-            H     = $Bitmap.Height
-            Scale = 1.0
-        }
-    }
-
     function script:To-WpfColor {
         param([int]$A, [int]$R, [int]$G, [int]$B)
         [System.Windows.Media.Color]::FromArgb($A, $R, $G, $B)
     }
 
-    function script:Get-PreviewAnnotationBounds {
-        param($Annotation)
-        if ($null -eq $Annotation -or $null -eq $Annotation.Geometry) { return $null }
-        $geometry = $Annotation.Geometry
-        switch ([string]$geometry.Type) {
-            { $_ -in @('Bounds','TextBounds','StepBounds') } {
-                return [pscustomobject]@{
-                    X=[double]$geometry.X; Y=[double]$geometry.Y
-                    Width=[double]$geometry.Width; Height=[double]$geometry.Height
-                }
-            }
-            'Line' {
-                $left = [math]::Min([double]$geometry.Start.X,[double]$geometry.End.X)
-                $top = [math]::Min([double]$geometry.Start.Y,[double]$geometry.End.Y)
-                return [pscustomobject]@{
-                    X=$left; Y=$top
-                    Width=[math]::Max(1.0,[math]::Abs([double]$geometry.End.X-[double]$geometry.Start.X))
-                    Height=[math]::Max(1.0,[math]::Abs([double]$geometry.End.Y-[double]$geometry.Start.Y))
-                }
-            }
-            'Points' {
-                $points = @($geometry.Points)
-                if ($points.Count -eq 0) { return $null }
-                $xs = @($points | ForEach-Object { [double]$_.X })
-                $ys = @($points | ForEach-Object { [double]$_.Y })
-                $left = [double](($xs | Measure-Object -Minimum).Minimum)
-                $top = [double](($ys | Measure-Object -Minimum).Minimum)
-                return [pscustomobject]@{
-                    X=$left; Y=$top
-                    Width=[math]::Max(1.0,[double](($xs | Measure-Object -Maximum).Maximum)-$left)
-                    Height=[math]::Max(1.0,[double](($ys | Measure-Object -Maximum).Maximum)-$top)
-                }
-            }
-        }
-        $null
-    }
-
     function script:Get-PreviewAnnotationById {
         param([AllowNull()][string]$Id)
         if ([string]::IsNullOrWhiteSpace($Id)) { return $null }
-        $matches=@($previewContext.Annotations | Where-Object {
-            [string]$_.Id -eq $Id
-        } | Select-Object -First 1)
-        if($matches.Count -gt 0){return $matches[0]}
+        foreach ($annotation in $previewContext.Annotations) {
+            if ([string]$annotation.Id -eq $Id) { return $annotation }
+        }
         $null
     }
 
@@ -12862,6 +13366,50 @@ function Show-PreviewWindow {
     function script:Test-PreviewAnnotationEqual {
         param($Left,$Right)
         if ($null -eq $Left -or $null -eq $Right) { return $null -eq $Left -and $null -eq $Right }
+        if ([object]::ReferenceEquals($Left, $Right)) { return $true }
+        # Move and Resize change only the geometry. Two geometries of the same
+        # type with an integer coordinate that differs would differ in the
+        # JSON too, so that settles the answer without serialising both.
+        $leftGeometry = $Left.Geometry; $rightGeometry = $Right.Geometry
+        $geometryType = if ($null -ne $leftGeometry -and $null -ne $rightGeometry -and
+            $leftGeometry -isnot [System.Collections.IDictionary] -and
+            $rightGeometry -isnot [System.Collections.IDictionary] -and
+            [string]$leftGeometry.Type -ceq [string]$rightGeometry.Type) {
+            [string]$leftGeometry.Type
+        } else { '' }
+        if ($geometryType -ceq 'Bounds' -or $geometryType -ceq 'TextBounds' -or
+            $geometryType -ceq 'StepBounds') {
+            foreach ($axis in 'X','Y','Width','Height') {
+                $leftValue = $leftGeometry.$axis; $rightValue = $rightGeometry.$axis
+                if ($leftValue -is [int] -and $rightValue -is [int] -and
+                    $leftValue -ne $rightValue) { return $false }
+            }
+        } elseif ($geometryType -ceq 'Line') {
+            foreach ($end in @(
+                @($leftGeometry.Start, $rightGeometry.Start),
+                @($leftGeometry.End, $rightGeometry.End))) {
+                if ($null -eq $end[0] -or $null -eq $end[1]) { continue }
+                foreach ($axis in 'X','Y') {
+                    $leftValue = $end[0].$axis; $rightValue = $end[1].$axis
+                    if ($leftValue -is [int] -and $rightValue -is [int] -and
+                        $leftValue -ne $rightValue) { return $false }
+                }
+            }
+        } elseif ($geometryType -ceq 'Points') {
+            $leftPoints = $leftGeometry.Points; $rightPoints = $rightGeometry.Points
+            if ($leftPoints -is [array] -and $rightPoints -is [array] -and
+                $leftPoints.Length -eq $rightPoints.Length) {
+                for ($index = 0; $index -lt $leftPoints.Length; $index++) {
+                    $leftPoint = $leftPoints[$index]; $rightPoint = $rightPoints[$index]
+                    if ($null -eq $leftPoint -or $null -eq $rightPoint) { continue }
+                    foreach ($axis in 'X','Y') {
+                        $leftValue = $leftPoint.$axis; $rightValue = $rightPoint.$axis
+                        if ($leftValue -is [int] -and $rightValue -is [int] -and
+                            $leftValue -ne $rightValue) { return $false }
+                    }
+                }
+            }
+        }
         (ConvertTo-Json $Left -Depth 32 -Compress) -ceq
             (ConvertTo-Json $Right -Depth 32 -Compress)
     }
@@ -12887,134 +13435,217 @@ function Show-PreviewWindow {
             [Parameter(Mandatory)] [System.Windows.Controls.Canvas]$Layer,
             [Parameter(Mandatory)] $Bounds,
             [Parameter(Mandatory)] [string]$Role,
-            [string[]]$Handles = @('TopLeft','Top','TopRight','Right','BottomRight','Bottom','BottomLeft','Left')
+            [string[]]$Handles = @('TopLeft','Top','TopRight','Right','BottomRight','Bottom','BottomLeft','Left'),
+            [System.Windows.Media.Brush]$Fill = $null,
+            [System.Windows.Media.Brush]$Stroke = $null,
+            # Collects the handles here instead of adding them to the layer.
+            [System.Collections.Generic.List[System.Windows.UIElement]]$Into = $null
         )
+        if ($null -eq $Fill) { $Fill = & $getSelectionBrush }
+        if ($null -eq $Stroke) { $Stroke = & $getSurfaceBrush }
         $zoom = if ($null -ne $layoutScale -and $layoutScale.ScaleX -gt 0) {
             [double]$layoutScale.ScaleX
         } else { 1.0 }
         $diameter = 10.0 / $zoom
         $half = $diameter / 2.0
-        $centers = @{
-            TopLeft=@(([double]$Bounds.X),([double]$Bounds.Y))
-            Top=@(([double]$Bounds.X + [double]$Bounds.Width/2.0),([double]$Bounds.Y))
-            TopRight=@(([double]$Bounds.X + [double]$Bounds.Width),([double]$Bounds.Y))
-            Right=@(([double]$Bounds.X + [double]$Bounds.Width),([double]$Bounds.Y + [double]$Bounds.Height/2.0))
-            BottomRight=@(([double]$Bounds.X + [double]$Bounds.Width),([double]$Bounds.Y + [double]$Bounds.Height))
-            Bottom=@(([double]$Bounds.X + [double]$Bounds.Width/2.0),([double]$Bounds.Y + [double]$Bounds.Height))
-            BottomLeft=@(([double]$Bounds.X),([double]$Bounds.Y + [double]$Bounds.Height))
-            Left=@(([double]$Bounds.X),([double]$Bounds.Y + [double]$Bounds.Height/2.0))
+        $left = [double]$Bounds.X; $top = [double]$Bounds.Y
+        $width = [double]$Bounds.Width; $height = [double]$Bounds.Height
+        # Size, brushes and stroke change only with zoom or theme: restyle a
+        # kept handle when they differ from the style it was last given.
+        $style = $interactionVisuals["$Role|Style"]
+        if ($null -eq $style -or $style.Zoom -ne $zoom -or
+            -not [object]::ReferenceEquals($style.Fill, $Fill) -or
+            -not [object]::ReferenceEquals($style.Stroke, $Stroke)) {
+            $style = [pscustomobject]@{ Zoom=$zoom; Fill=$Fill; Stroke=$Stroke }
+            $interactionVisuals["$Role|Style"] = $style
         }
         foreach ($handleName in $Handles) {
-            $handle = [System.Windows.Shapes.Ellipse]::new()
-            $handle.Width = $diameter; $handle.Height = $diameter
-            $handle.Fill = & $getSelectionBrush
-            $handle.Stroke = & $getSurfaceBrush
-            $handle.StrokeThickness = 1.0 / $zoom
-            $handle.IsHitTestVisible = $false
-            $handle.Tag = [pscustomobject]@{ Role=$Role; Handle=$handleName }
-            [System.Windows.Controls.Canvas]::SetLeft($handle,[double]$centers[$handleName][0]-$half)
-            [System.Windows.Controls.Canvas]::SetTop($handle,[double]$centers[$handleName][1]-$half)
-            $Layer.Children.Add($handle) | Out-Null
+            $key = "$Role|$handleName"
+            $handle = $interactionVisuals[$key]
+            if ($null -eq $handle) {
+                $handle = [System.Windows.Shapes.Ellipse]::new()
+                $handle.IsHitTestVisible = $false
+                $handle.Tag = [pscustomobject]@{ Role=$Role; Handle=$handleName }
+                $interactionVisuals[$key] = $handle
+            }
+            if (-not [object]::ReferenceEquals($interactionVisuals["$key|Style"], $style)) {
+                $handle.Width = $diameter; $handle.Height = $diameter
+                $handle.Fill = $Fill
+                $handle.Stroke = $Stroke
+                $handle.StrokeThickness = 1.0 / $zoom
+                $interactionVisuals["$key|Style"] = $style
+            }
+            if ($handleName -eq 'TopLeft' -or $handleName -eq 'BottomLeft' -or $handleName -eq 'Left') {
+                $centerX = $left
+            } elseif ($handleName -eq 'Top' -or $handleName -eq 'Bottom') {
+                $centerX = $left + $width/2.0
+            } else { $centerX = $left + $width }
+            if ($handleName -eq 'TopLeft' -or $handleName -eq 'Top' -or $handleName -eq 'TopRight') {
+                $centerY = $top
+            } elseif ($handleName -eq 'Right' -or $handleName -eq 'Left') {
+                $centerY = $top + $height/2.0
+            } else { $centerY = $top + $height }
+            [System.Windows.Controls.Canvas]::SetLeft($handle,$centerX-$half)
+            [System.Windows.Controls.Canvas]::SetTop($handle,$centerY-$half)
+            if ($null -ne $Into) { $Into.Add($handle) } else { $Layer.Children.Add($handle) | Out-Null }
         }
     }
 
+    # Lays out the crop and selection shapes, then makes each layer hold
+    # exactly its list. The shapes are kept by role across redraws and an
+    # unchanged layer is left alone, so a drag only moves shapes already there.
+    # Inline on purpose: each script function call costs a drag sample time
+    # and allocation.
     function script:Render-PreviewInteraction {
-        $interactionLayer.Children.Clear()
-        $selectionLayer.Children.Clear()
-        $zoom = if ($null -ne $layoutScale -and $layoutScale.ScaleX -gt 0) {
-            [double]$layoutScale.ScaleX
-        } else { 1.0 }
+        $visuals = $interactionVisuals
+        $interactionItems = [System.Collections.Generic.List[System.Windows.UIElement]]::new()
+        $selectionItems = [System.Collections.Generic.List[System.Windows.UIElement]]::new()
+        :layout do {
+            $zoom = if ($null -ne $layoutScale -and $layoutScale.ScaleX -gt 0) {
+                [double]$layoutScale.ScaleX
+            } else { 1.0 }
+            # One theme lookup per redraw, not one per shape.
+            $selectionBrush = $win.TryFindResource('SnipAccentBrush')
+            if ($selectionBrush -isnot [System.Windows.Media.Brush]) { $selectionBrush = $fallbackAccentBrush }
+            $surfaceBrush = $win.TryFindResource('SnipChromeBrush')
+            if ($surfaceBrush -isnot [System.Windows.Media.Brush]) { $surfaceBrush = $fallbackChromeBrush }
 
-        $crop = if ($null -ne $previewContext.Draft -and
-            $previewContext.Draft.Kind -eq 'Crop') {
-            $previewContext.Draft.Candidate
-        } else { $previewContext.CropRectangle }
-        if ($null -ne $crop) {
-            $cropOutline = [System.Windows.Shapes.Rectangle]::new()
-            $cropOutline.Width=[double]$crop.Width; $cropOutline.Height=[double]$crop.Height
-            $cropOutline.Stroke=(& $getSelectionBrush)
-            $cropOutline.StrokeThickness=2.0/$zoom
-            $cropOutline.Fill=$cropWashBrush
-            $cropOutline.IsHitTestVisible=$false
-            $cropOutline.Tag=[pscustomobject]@{ Role='CropOverlay' }
-            [System.Windows.Controls.Canvas]::SetLeft($cropOutline,[double]$crop.X)
-            [System.Windows.Controls.Canvas]::SetTop($cropOutline,[double]$crop.Y)
-            $interactionLayer.Children.Add($cropOutline) | Out-Null
-            Add-PreviewHandleSet -Layer $interactionLayer -Bounds $crop `
-                -Role CropHandle
-        }
+            $crop = if ($null -ne $previewContext.Draft -and
+                $previewContext.Draft.Kind -eq 'Crop') {
+                $previewContext.Draft.Candidate
+            } else { $previewContext.CropRectangle }
+            if ($null -ne $crop) {
+                $cropOutline = $visuals['CropOverlay']
+                if ($null -eq $cropOutline) {
+                    $cropOutline = [System.Windows.Shapes.Rectangle]::new(); $visuals['CropOverlay'] = $cropOutline
+                }
+                $cropOutline.Width=[double]$crop.Width; $cropOutline.Height=[double]$crop.Height
+                $cropOutline.Stroke=$selectionBrush
+                $cropOutline.StrokeThickness=2.0/$zoom
+                $cropOutline.Fill=$cropWashBrush
+                $cropOutline.IsHitTestVisible=$false
+                if ($null -eq $cropOutline.Tag) { $cropOutline.Tag=[pscustomobject]@{ Role='CropOverlay' } }
+                [System.Windows.Controls.Canvas]::SetLeft($cropOutline,[double]$crop.X)
+                [System.Windows.Controls.Canvas]::SetTop($cropOutline,[double]$crop.Y)
+                $interactionItems.Add($cropOutline)
+                Add-PreviewHandleSet -Layer $interactionLayer -Bounds $crop `
+                    -Role CropHandle -Fill $selectionBrush -Stroke $surfaceBrush -Into $interactionItems
+            }
 
-        $selected = Get-PreviewAnnotationById $previewContext.SelectedAnnotationId
-        if ($null -eq $selected) {
-            if ($null -ne $previewContext.SelectedAnnotationId) {
-                $previewContext.SelectedAnnotationId = $null
-                $state.SelectionId = $null
+            $selected = Get-PreviewAnnotationById $previewContext.SelectedAnnotationId
+            if ($null -eq $selected) {
+                if ($null -ne $previewContext.SelectedAnnotationId) {
+                    $previewContext.SelectedAnnotationId = $null
+                }
+                break layout
             }
-            return
-        }
-        if ($null -ne $previewContext.Interaction -and
-            $previewContext.Interaction.Kind -eq 'Select' -and
-            $null -ne $previewContext.Interaction.Candidate) {
-            $selected = $previewContext.Interaction.Candidate
-        }
-        $geometry = $selected.Geometry
-        if ($geometry.Type -eq 'Line') {
-            $outline = [System.Windows.Shapes.Line]::new()
-            $outline.X1=[double]$geometry.Start.X; $outline.Y1=[double]$geometry.Start.Y
-            $outline.X2=[double]$geometry.End.X; $outline.Y2=[double]$geometry.End.Y
-            $outline.Stroke=(& $getSelectionBrush); $outline.StrokeThickness=2.0/$zoom
-            $outline.IsHitTestVisible=$false
-            $outline.Tag=[pscustomobject]@{ Role='SelectionOutline' }
-            $selectionLayer.Children.Add($outline) | Out-Null
-            foreach ($endpoint in @(
-                [pscustomobject]@{ Name='Start'; X=$geometry.Start.X; Y=$geometry.Start.Y },
-                [pscustomobject]@{ Name='End'; X=$geometry.End.X; Y=$geometry.End.Y })) {
-                $diameter=10.0/$zoom; $handle=[System.Windows.Shapes.Ellipse]::new()
-                $handle.Width=$diameter; $handle.Height=$diameter
-                $handle.Fill=(& $getSelectionBrush); $handle.IsHitTestVisible=$false
-                $handle.Tag=[pscustomobject]@{ Role='SelectionHandle'; Handle=$endpoint.Name }
-                [System.Windows.Controls.Canvas]::SetLeft($handle,[double]$endpoint.X-$diameter/2)
-                [System.Windows.Controls.Canvas]::SetTop($handle,[double]$endpoint.Y-$diameter/2)
-                $selectionLayer.Children.Add($handle) | Out-Null
+            if ($null -ne $previewContext.Interaction -and
+                $previewContext.Interaction.Kind -eq 'Select' -and
+                $null -ne $previewContext.Interaction.Candidate) {
+                $selected = $previewContext.Interaction.Candidate
             }
-            return
+            $geometry = $selected.Geometry
+            if ($geometry.Type -eq 'Line') {
+                $outline = $visuals['SelectionOutline|Line']
+                if ($null -eq $outline) {
+                    $outline = [System.Windows.Shapes.Line]::new(); $visuals['SelectionOutline|Line'] = $outline
+                }
+                $outline.X1=[double]$geometry.Start.X; $outline.Y1=[double]$geometry.Start.Y
+                $outline.X2=[double]$geometry.End.X; $outline.Y2=[double]$geometry.End.Y
+                $outline.Stroke=$selectionBrush; $outline.StrokeThickness=2.0/$zoom
+                $outline.IsHitTestVisible=$false
+                if ($null -eq $outline.Tag) { $outline.Tag=[pscustomobject]@{ Role='SelectionOutline' } }
+                $selectionItems.Add($outline)
+                foreach ($endpoint in @(
+                    [pscustomobject]@{ Name='Start'; X=$geometry.Start.X; Y=$geometry.Start.Y },
+                    [pscustomobject]@{ Name='End'; X=$geometry.End.X; Y=$geometry.End.Y })) {
+                    $diameter=10.0/$zoom
+                    $handle=$visuals["SelectionEndpoint|$($endpoint.Name)"]
+                    if ($null -eq $handle) {
+                        $handle=[System.Windows.Shapes.Ellipse]::new()
+                        $visuals["SelectionEndpoint|$($endpoint.Name)"]=$handle
+                    }
+                    $handle.Width=$diameter; $handle.Height=$diameter
+                    $handle.Fill=$selectionBrush; $handle.IsHitTestVisible=$false
+                    if ($null -eq $handle.Tag) {
+                        $handle.Tag=[pscustomobject]@{ Role='SelectionHandle'; Handle=$endpoint.Name }
+                    }
+                    [System.Windows.Controls.Canvas]::SetLeft($handle,[double]$endpoint.X-$diameter/2)
+                    [System.Windows.Controls.Canvas]::SetTop($handle,[double]$endpoint.Y-$diameter/2)
+                    $selectionItems.Add($handle)
+                }
+                break layout
+            }
+            $bounds = Get-PreviewAnnotationBounds $selected
+            if ($null -eq $bounds) { break layout }
+            $selectionOutline = $visuals['SelectionOutline|Bounds']
+            if ($null -eq $selectionOutline) {
+                $selectionOutline = [System.Windows.Shapes.Rectangle]::new()
+                $visuals['SelectionOutline|Bounds'] = $selectionOutline
+            }
+            $selectionOutline.Width=$bounds.Width; $selectionOutline.Height=$bounds.Height
+            $selectionOutline.Stroke=$selectionBrush
+            $selectionOutline.StrokeThickness=2.0/$zoom
+            $dashPattern=$selectionOutline.StrokeDashArray
+            if ($null -eq $dashPattern -or $dashPattern.Count -ne 2 -or
+                $dashPattern[0] -ne 3.0/$zoom -or $dashPattern[1] -ne 2.0/$zoom) {
+                $dashPattern=[System.Windows.Media.DoubleCollection]::new()
+                $dashPattern.Add(3.0/$zoom)
+                $dashPattern.Add(2.0/$zoom)
+                $selectionOutline.StrokeDashArray=$dashPattern
+            }
+            $selectionOutline.IsHitTestVisible=$false
+            if ($null -eq $selectionOutline.Tag) {
+                $selectionOutline.Tag=[pscustomobject]@{ Role='SelectionOutline' }
+            }
+            [System.Windows.Controls.Canvas]::SetLeft($selectionOutline,$bounds.X)
+            [System.Windows.Controls.Canvas]::SetTop($selectionOutline,$bounds.Y)
+            $selectionItems.Add($selectionOutline)
+            Add-PreviewHandleSet -Layer $selectionLayer -Bounds $bounds `
+                -Role SelectionHandle -Fill $selectionBrush -Stroke $surfaceBrush -Into $selectionItems
+        } while ($false)
+        foreach ($layerItems in @(
+            @($interactionLayer, $interactionItems), @($selectionLayer, $selectionItems))) {
+            $children = $layerItems[0].Children
+            $items = $layerItems[1]
+            $same = $children.Count -eq $items.Count
+            for ($index = 0; $same -and $index -lt $items.Count; $index++) {
+                $same = [object]::ReferenceEquals($children[$index], $items[$index])
+            }
+            if ($same) { continue }
+            $children.Clear()
+            foreach ($item in $items) { $children.Add($item) | Out-Null }
         }
-        $bounds = Get-PreviewAnnotationBounds $selected
-        if ($null -eq $bounds) { return }
-        $selectionOutline = [System.Windows.Shapes.Rectangle]::new()
-        $selectionOutline.Width=$bounds.Width; $selectionOutline.Height=$bounds.Height
-        $selectionOutline.Stroke=(& $getSelectionBrush)
-        $selectionOutline.StrokeThickness=2.0/$zoom
-        $dashPattern=[System.Windows.Media.DoubleCollection]::new()
-        $dashPattern.Add(3.0/$zoom)
-        $dashPattern.Add(2.0/$zoom)
-        $selectionOutline.StrokeDashArray=$dashPattern
-        $selectionOutline.IsHitTestVisible=$false
-        $selectionOutline.Tag=[pscustomobject]@{ Role='SelectionOutline' }
-        [System.Windows.Controls.Canvas]::SetLeft($selectionOutline,$bounds.X)
-        [System.Windows.Controls.Canvas]::SetTop($selectionOutline,$bounds.Y)
-        $selectionLayer.Children.Add($selectionOutline) | Out-Null
-        Add-PreviewHandleSet -Layer $selectionLayer -Bounds $bounds `
-            -Role SelectionHandle
     }
 
     # Both WPF composition and compatibility bitmap output consume this same
     # stable projection. Sorting the wrapper records leaves the authoritative
     # annotation list and its canonical record identities untouched.
     $getOrderedAnnotations = {
-        Initialize-SnipPreviewAnnotations `
-            -Annotations $previewContext.Annotations | Out-Null
-        $entries = for ($index = 0;
-            $index -lt $previewContext.Annotations.Count; $index++) {
-            [pscustomobject]@{
-                Annotation = $previewContext.Annotations[$index]
-                Index = $index
+        $source = $previewContext.Annotations
+        $count = $source.Count
+        $ordered = [object[]]::new($count)
+        $zOrder = [double[]]::new($count)
+        $inOrder = $true
+        for ($index = 0; $index -lt $count; $index++) {
+            $ordered[$index] = $source[$index]
+            $zOrder[$index] = [double]$source[$index].Z
+            if ($index -gt 0 -and $zOrder[$index] -lt $zOrder[$index - 1]) { $inOrder = $false }
+        }
+        if (-not $inOrder) {
+            # By Z, ties in list order: the (Z, index) pair is the sort key.
+            $keys = [System.Tuple[double,int][]]::new($count)
+            for ($index = 0; $index -lt $count; $index++) {
+                $keys[$index] = [System.Tuple[double,int]]::new($zOrder[$index], $index)
+            }
+            # Sort the keys alone: PowerShell's binding of Sort(keys, items)
+            # can hand .NET a converted copy of the items array.
+            [System.Array]::Sort($keys)
+            for ($index = 0; $index -lt $count; $index++) {
+                $ordered[$index] = $source[$keys[$index].Item2]
             }
         }
-        @($entries | Sort-Object `
-            @{Expression={ [double]$_.Annotation.Z };Ascending=$true}, `
-            @{Expression={ $_.Index };Ascending=$true} |
-            ForEach-Object Annotation)
+        $ordered
     }.GetNewClosure()
 
     # Blur and Pixelate show the capture's own pixels re-rendered, not a grey
@@ -13079,16 +13710,35 @@ function Show-PreviewWindow {
         $clipHost
     }.GetNewClosure()
 
+    # The canvas visuals of each record, built once. Records are never changed
+    # in place (see Test-SnipSharedAnnotation), so a record that is still in the
+    # list draws as it did; the entry also keeps the fields a visual depends on
+    # and is rebuilt if any of them is a different object. A record that leaves
+    # the list and history takes its visuals with it.
+    $visualCache = [System.Runtime.CompilerServices.ConditionalWeakTable[object,object]]::new()
+
     function script:Render-Annotations {
-        $annotationLayer.Children.Clear()
         $ordered = @(& $getOrderedAnnotations)
-        # Step numbers are positional, so they are resolved once per render from
-        # the same ordering the visuals are built in.
-        $stepNumbers = @{}
-        foreach ($entry in @(Get-SnipStepNumbering -Annotations $ordered)) {
-            $stepNumbers[[string]$entry.Id] = [int]$entry.Number
-        }
+        $desired = [System.Collections.Generic.List[object]]::new()
+        # Step numbers are positional, so they follow the same ordering the
+        # visuals are laid out in.
+        $stepCount = 0
         foreach ($a in $ordered) {
+            $stepNumber = 0
+            if ([string]$a.Kind -eq 'Step') { $stepCount++; $stepNumber = $stepCount }
+            $cached = $null
+            if ($visualCache.TryGetValue($a, [ref]$cached) -and
+                $cached.Step -eq $stepNumber -and
+                [object]::ReferenceEquals($cached.Geometry, $a.Geometry) -and
+                [object]::ReferenceEquals($cached.Properties, $a.Properties) -and
+                [string]$cached.Kind -ceq [string]$a.Kind -and
+                [string]$cached.Color -ceq [string]$a.Color -and
+                $cached.Opacity -eq $a.Opacity -and
+                $cached.StrokeWidth -eq $a.StrokeWidth) {
+                $desired.AddRange($cached.Visuals)
+                continue
+            }
+            $built = [System.Collections.Generic.List[object]]::new()
             $geometry = $a.Geometry
             $alpha = [int][math]::Round(255.0 * [math]::Max(0.0,[math]::Min(1.0,[double]$a.Opacity)))
             $brush = Get-PreviewWpfBrush -Color ([string]$a.Color) -Alpha $alpha
@@ -13109,7 +13759,7 @@ function Show-PreviewWindow {
                     $shape.Tag=[pscustomobject]@{ Role='Annotation'; Id=$a.Id }
                     [System.Windows.Controls.Canvas]::SetLeft($shape,[double]$geometry.X)
                     [System.Windows.Controls.Canvas]::SetTop($shape,[double]$geometry.Y)
-                    $annotationLayer.Children.Add($shape) | Out-Null
+                    $built.Add($shape)
                 }
                 { $_ -in @('Arrow','Line') } {
                     $line=[System.Windows.Shapes.Line]::new()
@@ -13130,7 +13780,7 @@ function Show-PreviewWindow {
                         $line.X2=$arrowGeometry.ShaftEndX
                         $line.Y2=$arrowGeometry.ShaftEndY
                     }
-                    $annotationLayer.Children.Add($line) | Out-Null
+                    $built.Add($line)
                     if ($null -ne $arrowGeometry -and $arrowGeometry.Length -gt 0) {
                         $head=[System.Windows.Shapes.Polygon]::new()
                         $head.Fill=$brush
@@ -13145,7 +13795,7 @@ function Show-PreviewWindow {
                         # Deliberately not Role='Annotation': the head is a second visual
                         # for one record, and the Z-order probes count records by role.
                         $head.Tag=[pscustomobject]@{ Role='ArrowHead'; Id=$a.Id }
-                        $annotationLayer.Children.Add($head) | Out-Null
+                        $built.Add($head)
                     }
                 }
                 'Text' {
@@ -13178,7 +13828,7 @@ function Show-PreviewWindow {
                     $textVisual.Tag=[pscustomobject]@{ Role='Annotation'; Id=$a.Id }
                     [System.Windows.Controls.Canvas]::SetLeft($textVisual,[double]$geometry.X)
                     [System.Windows.Controls.Canvas]::SetTop($textVisual,[double]$geometry.Y)
-                    $annotationLayer.Children.Add($textVisual) | Out-Null
+                    $built.Add($textVisual)
                 }
                 'Step' {
                     # Circle plus centred number in one visual, so the Z-order
@@ -13194,9 +13844,6 @@ function Show-PreviewWindow {
                     $badge.IsHitTestVisible=$false
                     $badge.Tag=[pscustomobject]@{ Role='Annotation'; Id=$a.Id }
                     $numberText=[System.Windows.Controls.TextBlock]::new()
-                    $stepNumber = if ($stepNumbers.ContainsKey([string]$a.Id)) {
-                        $stepNumbers[[string]$a.Id]
-                    } else { 1 }
                     $numberText.Text=[string]$stepNumber
                     $badgeInkRgb = $palette[$a.Color]
                     $numberText.Foreground = if ($null -ne $badgeInkRgb -and
@@ -13214,14 +13861,14 @@ function Show-PreviewWindow {
                     $badge.Child=$numberText
                     [System.Windows.Controls.Canvas]::SetLeft($badge,[double]$geometry.X)
                     [System.Windows.Controls.Canvas]::SetTop($badge,[double]$geometry.Y)
-                    $annotationLayer.Children.Add($badge) | Out-Null
+                    $built.Add($badge)
                 }
                 { $_ -in @('Blur','Pixelate') } {
                     $obscured = & $newObscureVisual $a
                     if ($null -ne $obscured) {
                         [System.Windows.Controls.Canvas]::SetLeft($obscured,[double]$geometry.X)
                         [System.Windows.Controls.Canvas]::SetTop($obscured,[double]$geometry.Y)
-                        $annotationLayer.Children.Add($obscured) | Out-Null
+                        $built.Add($obscured)
                     }
                 }
                 default {
@@ -13236,10 +13883,30 @@ function Show-PreviewWindow {
                         $polyline.StrokeLineJoin='Round'
                         $polyline.IsHitTestVisible=$false
                         $polyline.Tag=[pscustomobject]@{ Role='Annotation'; Id=$a.Id }
-                        $annotationLayer.Children.Add($polyline) | Out-Null
+                        $built.Add($polyline)
                     }
                 }
             }
+            $visualCache.AddOrUpdate($a, [pscustomobject]@{
+                Visuals=$built.ToArray(); Step=$stepNumber; Geometry=$a.Geometry
+                Properties=$a.Properties; Kind=$a.Kind; Color=$a.Color
+                Opacity=$a.Opacity; StrokeWidth=$a.StrokeWidth
+            })
+            $desired.AddRange($built)
+        }
+        # Keep the children that are already in place and replace only from
+        # the first difference: a new annotation appends one visual, an undo
+        # of the last one removes it.
+        $children = $annotationLayer.Children
+        $keep = 0
+        $limit = [math]::Min($children.Count, $desired.Count)
+        while ($keep -lt $limit -and
+            [object]::ReferenceEquals($children[$keep], $desired[$keep])) { $keep++ }
+        if ($children.Count -gt $keep) {
+            $children.RemoveRange($keep, $children.Count - $keep)
+        }
+        for ($index = $keep; $index -lt $desired.Count; $index++) {
+            [void]$children.Add($desired[$index])
         }
         Render-PreviewInteraction
         Update-SnipInspectorReadouts -Context $previewContext
@@ -13274,25 +13941,17 @@ function Show-PreviewWindow {
         if ($null -ne $previewContext.RefreshTitleBlock) {
             & $previewContext.RefreshTitleBlock
         }
-        if ($null -ne $syncPresentationCommandState) {
-            & $syncPresentationCommandState | Out-Null
-            return
-        }
-        $win.FindName('UndoBtn').IsEnabled = $previewContext.UndoStack.Count -gt 0
-        $win.FindName('RedoBtn').IsEnabled = $previewContext.RedoStack.Count -gt 0
+        & $syncPresentationCommandState | Out-Null
     }
 
     function script:Restore-State {
+        # The snapshot leaves its stack here, so its list and crop are handed
+        # over as they are: records are never changed in place.
         param($snapshot)
-        $restored = New-SnipEditorSnapshot -Annotations $snapshot.Annotations `
-            -CropRectangle $snapshot.CropRectangle
         $previewContext.Annotations.Clear()
-        foreach ($a in $restored.Annotations) {
-            [void]$previewContext.Annotations.Add($a)
-        }
-        $previewContext.CropRectangle = $restored.CropRectangle
-        $state.CropRectangle = $previewContext.CropRectangle
-        $previewContext.Draft = $null; $state.Draft = $null
+        $previewContext.Annotations.AddRange($snapshot.Annotations)
+        $previewContext.CropRectangle = $snapshot.CropRectangle
+        $previewContext.Draft = $null
         $previewContext.Interaction = $null
         if ($null -eq (Get-PreviewAnnotationById $previewContext.SelectedAnnotationId)) {
             # Through the one selection setter, so Duplicate/Delete and the
@@ -13301,7 +13960,6 @@ function Show-PreviewWindow {
                 & $setSelectedAnnotation $null | Out-Null
             } else {
                 $previewContext.SelectedAnnotationId = $null
-                $state.SelectionId = $null
             }
         }
         Render-Annotations
@@ -13369,118 +14027,28 @@ function Show-PreviewWindow {
                 }
             }
         }
-        # Update the active swatch in-place instead of rebuilding the bar.
-        # Rebuilding would re-attach click handlers, and because $pickColor
-        # self-reference inside its own body resolves to $null (the closure
-        # captured it before assignment completed), the rebuilt handlers
-        # would carry a dead reference. Keep the original handlers alive.
-        $accentRingBrush = & $getSelectionBrush
-        foreach ($ring in $colorBar.Children) {
-            if ($ring.Tag -eq $Name) {
-                $ring.BorderBrush = $accentRingBrush
-            } else {
-                $ring.BorderBrush = [System.Windows.Media.Brushes]::Transparent
-            }
-        }
     }.GetNewClosure()
 
-    # Build color swatches.
-    # $pickColor is passed explicitly: `function script:` creates a new scope
-    # that does NOT inherit Show-PreviewWindow's locals for closure purposes,
-    # so a { & $pickColor ... }.GetNewClosure() inside this body would capture
-    # $null. Accept it as a parameter so the closure has a real reference.
-    function script:Build-ColorBar {
-        param([scriptblock]$pickColor)
-        $colorBar.Children.Clear()
-        # Circular swatches with a 2px accent outline ring on the active one.
-        # Fixed size (no jump) — the ring lives on an outer Border + padding.
-        # The ring is the cyan accent, straight off the stock Fluent key.
-        $accentRingBrush = & $getSelectionBrush
-        foreach ($name in @((Get-SnipMarkSwatches).Keys)) {
-            $rgb      = $palette[$name]
-            $isActive = ($state.ActiveColor -eq $name)
-
-            $ring = New-Object System.Windows.Controls.Border
-            $ring.Width  = 22
-            $ring.Height = 22
-            $ring.CornerRadius = New-Object System.Windows.CornerRadius 11
-            $ring.Margin = New-Object System.Windows.Thickness 3, 0, 3, 0
-            $ring.Padding = New-Object System.Windows.Thickness 2
-            if ($isActive) {
-                $ring.BorderBrush = $accentRingBrush
-                $ring.BorderThickness = New-Object System.Windows.Thickness 2
-            } else {
-                $ring.BorderBrush = [System.Windows.Media.Brushes]::Transparent
-                $ring.BorderThickness = New-Object System.Windows.Thickness 2
-            }
-            $ring.Cursor = [System.Windows.Input.Cursors]::Hand
-            # Non-focusable so clicking a swatch while a text box is open
-            # doesn't steal keyboard focus (which would fire LostFocus →
-            # commit the text in the OLD color before we can update it).
-            $ring.Focusable = $false
-            $ring.ToolTip = $name
-            $ring.Tag = $name
-
-            $dot = New-Object System.Windows.Controls.Border
-            $dot.Width  = 14
-            $dot.Height = 14
-            $dot.CornerRadius = New-Object System.Windows.CornerRadius 7
-            $dot.Background = New-Object System.Windows.Media.SolidColorBrush(
-                (To-WpfColor 255 $rgb.R $rgb.G $rgb.B))
-            $ring.Child = $dot
-
-            $ring.Add_MouseLeftButtonDown({ & $pickColor $this.Tag }.GetNewClosure())
-            [void]$colorBar.Children.Add($ring)
-        }
-    }
-    Build-ColorBar $pickColor
     $previewContext.PickColor = $pickColor
-    foreach ($colorName in @((Get-SnipMarkSwatches).Keys)) {
-        $selectedColor = $colorName
-        $studioShell.ColorMenuItems[$colorName].Add_Click({
-            & $pickColor $selectedColor
-        }.GetNewClosure())
-        $studioShell.MoreColorMenuItems[$colorName].Add_Click({
-            & $pickColor $selectedColor
-            & $studioShell.CloseMoreMenu
-        }.GetNewClosure())
-    }
 
-    # Tool toggle interlock — at most one tool active. No tool = pan (Hand) mode.
-    $tools = @($highlightBtn, $rectBtn, $arrowBtn, $textBtn)
-    foreach ($t in $tools) {
-        $t.Add_Checked({
-            $me = $this
-            foreach ($other in $tools) { if ($other -ne $me) { $other.IsChecked = $false } }
-        }.GetNewClosure())
-    }
-    # No tool checked by default → pan mode is active.
-    # Note: $scroller is resolved later (XAML lookup). We bind the cursor
-    # refresh to tool-button state changes so it stays in sync as the
-    # user toggles tools on/off.
+    # Every drawing tool shows the Cross cursor; Select and pan mode (no
+    # active tool) show the Hand.
     $updateCursor = {
-        $anyTool = $highlightBtn.IsChecked -or $rectBtn.IsChecked -or
-                   $arrowBtn.IsChecked     -or $textBtn.IsChecked -or
-                   ([string]$previewContext.ActiveTool -in
-                       @('Pen','Steps','BlurPixelate','Crop'))
-        $highlightLayer.Cursor = if ($anyTool) {
+        $highlightLayer.Cursor = if ([string]$previewContext.ActiveTool -in @(
+                'Highlight','RectangleEllipse','ArrowLine','Text',
+                'Pen','Steps','BlurPixelate','Crop')) {
             [System.Windows.Input.Cursors]::Cross
         } else {
             [System.Windows.Input.Cursors]::Hand
         }
     }.GetNewClosure()
-    foreach ($t in $tools) {
-        $t.Add_Checked($updateCursor)
-        $t.Add_Unchecked($updateCursor)
-    }
-    & $updateCursor   # initial: Hand (no tool)
+    & $updateCursor
 
     $invokeCopy = $null
     $invokeSave = $null
     $invokeNewSnip = $null
-    $focusCanvas = { $highlightLayer.Focus() | Out-Null }.GetNewClosure()
     $platformActions = [pscustomobject]@{
-        Copy=$null; Save=$null; NewSnip=$null; FocusCanvas=$focusCanvas
+        Copy=$null; Save=$null; NewSnip=$null
     }
     $applyPresentationEffect = {
         param($Effect)
@@ -13492,7 +14060,7 @@ function Show-PreviewWindow {
                 $activeTool = [string]$previewContext.PresentationState.ActiveTool
                 # The active tool's own button is never cleared on the way
                 # through, so it raises no Unchecked/Checked churn.
-                foreach ($buttonName in @('Select','Crop','Pen','Steps')) {
+                foreach ($buttonName in @('Select','Highlight','Text','Crop','Pen','Steps')) {
                     if ($buttonName -eq $activeTool) { continue }
                     Set-SnipPreviewActiveChrome `
                         -Control $previewContext.ToolControls[$buttonName] -Active $false | Out-Null
@@ -13503,17 +14071,10 @@ function Show-PreviewWindow {
                         -Control $previewContext.SplitControls[$splitName].PrimaryButton `
                         -Active $false | Out-Null
                 }
-                switch ($activeTool) {
-                    'Highlight' { $highlightBtn.IsChecked = $true }
-                    'RectangleEllipse' { $rectBtn.IsChecked = $true }
-                    'ArrowLine' { $arrowBtn.IsChecked = $true }
-                    'Text' { $textBtn.IsChecked = $true }
-                    default {
-                        foreach ($legacyTool in $tools) { $legacyTool.IsChecked = $false }
-                    }
-                }
                 $activeButton = switch ($activeTool) {
                     'Select' { $previewContext.ToolControls.Select }
+                    'Highlight' { $previewContext.ToolControls.Highlight }
+                    'Text' { $previewContext.ToolControls.Text }
                     'Crop' { $previewContext.ToolControls.Crop }
                     'Pen' { $previewContext.ToolControls.Pen }
                     'Steps' { $previewContext.ToolControls.Steps }
@@ -13530,58 +14091,45 @@ function Show-PreviewWindow {
                 & $previewContext.ApplyPropertyPresentation `
                     ([string]$previewContext.PresentationState.ActiveTool)
             }
-            'RefreshResponsiveChrome' {
-                & $previewContext.ApplyResponsivePresentation | Out-Null
-            }
             'Copy' { & $platformActions.Copy ([bool]$Effect.CloseAfter) | Out-Null }
             'Save' { & $platformActions.Save }
             'Close' { & $previewContext.CommandRouter.CloseAction }
             'NewSnip' { & $platformActions.NewSnip }
-            'FocusCanvas' { & $platformActions.FocusCanvas }
         }
     }.GetNewClosure()
     $setStudioTool = {
         param([string]$Tool)
-        $previewContext.PresentationState.RecentTools =
-            [string[]]@($previewContext.RecentTools)
         $result = Invoke-SnipPresentationIntent `
             -State $previewContext.PresentationState `
             -Intent ([pscustomobject]@{ Type='ActivateTool'; Tool=$Tool })
-        foreach ($effect in @($result.Effects | Where-Object Name -eq 'CancelDraft')) {
-            & $applyPresentationEffect $effect
+        foreach ($effect in $result.Effects) {
+            if ([string]$effect.Name -eq 'CancelDraft') { & $applyPresentationEffect $effect }
         }
         $previewContext.PresentationState = $result.State
         $previewContext.ActiveTool = [string]$result.State.ActiveTool
         $state.ActiveStudioTool = [string]$result.State.ActiveTool
-        $previewContext.RecentTools.Clear()
-        foreach ($recentTool in @($result.State.RecentTools)) {
-            $previewContext.RecentTools.Add([string]$recentTool) | Out-Null
+        foreach ($effect in $result.Effects) {
+            if ([string]$effect.Name -ne 'CancelDraft') { & $applyPresentationEffect $effect }
         }
-        foreach ($effect in @($result.Effects | Where-Object Name -ne 'CancelDraft')) {
-            & $applyPresentationEffect $effect
-        }
-        # Pen/Steps/Blur/Crop are not in the legacy interlock, so their Checked
-        # events never reach the cursor updater; drive it from the one place
-        # every tool change lands.
         & $updateCursor
     }.GetNewClosure()
-    $highlightBtn.Add_Checked({ & $setStudioTool 'Highlight' }.GetNewClosure())
-    $textBtn.Add_Checked({ & $setStudioTool 'Text' }.GetNewClosure())
-    $arrowBtn.Add_Checked({ & $setStudioTool 'ArrowLine' }.GetNewClosure())
-    $rectBtn.Add_Checked({ & $setStudioTool 'RectangleEllipse' }.GetNewClosure())
-    foreach ($legacySpec in @(
-        [pscustomobject]@{ Button=$highlightBtn; Tool='Highlight' },
-        [pscustomobject]@{ Button=$textBtn; Tool='Text' },
-        [pscustomobject]@{ Button=$arrowBtn; Tool='ArrowLine' },
-        [pscustomobject]@{ Button=$rectBtn; Tool='RectangleEllipse' })) {
-        $legacyToolName=$legacySpec.Tool
-        $legacySpec.Button.Add_Unchecked({
-            $anyLegacy=$highlightBtn.IsChecked -or $rectBtn.IsChecked -or
-                $arrowBtn.IsChecked -or $textBtn.IsChecked
-            if(-not $anyLegacy -and $previewContext.ActiveTool -eq $legacyToolName){
-                $previewContext.PresentationState.ActiveTool=''
-                $previewContext.ActiveTool=$null
-                $state.ActiveStudioTool=$null
+    # Highlight and Text toggle off: unchecking the active one (a second
+    # click, or Enter committing a text label) leaves no tool active, which
+    # is pan mode.
+    foreach ($offToolName in @('Highlight','Text')) {
+        $offTool = $offToolName
+        $offControl = $previewContext.ToolControls[$offTool]
+        $offControl.Add_Checked({
+            if ([string]$previewContext.ActiveTool -ne $offTool) {
+                & $setStudioTool $offTool
+            }
+        }.GetNewClosure())
+        $offControl.Add_Unchecked({
+            if ([string]$previewContext.ActiveTool -eq $offTool) {
+                $previewContext.PresentationState.ActiveTool = ''
+                $previewContext.ActiveTool = $null
+                $state.ActiveStudioTool = $null
+                & $updateCursor
             }
         }.GetNewClosure())
     }
@@ -13632,9 +14180,6 @@ function Show-PreviewWindow {
             $selectedSplit = $splitName
             $previewContext.SplitControls[$splitName].MenuItems[$subtype].Add_Click({
                 & $applySplitSubtype $selectedSplit $selectedSubtype
-                if ($null -ne $previewContext.SplitControls[$selectedSplit].CloseOptions) {
-                    & $previewContext.SplitControls[$selectedSplit].CloseOptions
-                }
                 & $setStudioTool $selectedSplit
             }.GetNewClosure())
         }
@@ -13658,12 +14203,6 @@ function Show-PreviewWindow {
             if ([string]$previewContext.ActiveTool -eq $toggleTool) {
                 $this.IsChecked = $true
             }
-        }.GetNewClosure())
-    }
-    foreach ($toolName in @('Highlight','ArrowLine','RectangleEllipse','Steps')) {
-        $selectedTool = $toolName
-        $studioShell.MoreMenuItems[$toolName].Add_Click({
-            & $setStudioTool $selectedTool
         }.GetNewClosure())
     }
     # ---- Named core helpers (closures so tests can drive them directly) ----
@@ -13699,24 +14238,17 @@ function Show-PreviewWindow {
     }.GetNewClosure()
 
     # Context owns annotation draft semantics and the active interaction.
-    # The legacy state fields are kept as reference mirrors for older preview
-    # helpers and the interactive harness; no caller writes them independently.
     $setAnnotationDraft = {
         param([AllowNull()]$Draft)
         $clearedAnnotation = $null -eq $Draft -and
             $null -ne $previewContext.Draft -and
             $previewContext.Draft.Kind -eq 'Annotation'
         $previewContext.Draft = $Draft
-        $state.Draft = $Draft
         if ($null -eq $Draft) {
             if ($null -ne $previewContext.Interaction -and
                 $previewContext.Interaction.Kind -eq 'Annotation') {
                 $previewContext.Interaction = $null
             }
-            $state.Drawing = $false
-            $state.DrawingTool = $null
-            $state.AnchorCanvas = $null
-            $state.DraftRect = $null
             if ($clearedAnnotation) {
                 $previewContext.AnnotationDraftClearCount++
             }
@@ -13727,10 +14259,6 @@ function Show-PreviewWindow {
             Mode = 'Create'
             Draft = $Draft
         }
-        $state.Drawing = $true
-        $state.DrawingTool = $Draft.Tool
-        $state.AnchorCanvas = $Draft.Anchor
-        $state.DraftRect = $Draft.Visual
     }.GetNewClosure()
 
     # Maps a draw-tool token onto the property-row bucket that owns its
@@ -13806,10 +14334,10 @@ function Show-PreviewWindow {
                 End=[pscustomobject]@{ X=$P.X; Y=$P.Y }
             }
         } elseif ($Tool -eq 'pen') {
-            [pscustomobject][ordered]@{
-                Type='Points'
-                Points=@([pscustomobject]@{ X=$P.X; Y=$P.Y })
-            }
+            # A list the stroke appends to; the record is built once on commit.
+            $penPoints = [System.Collections.Generic.List[object]]::new()
+            $penPoints.Add([pscustomobject]@{ X=[int]$P.X; Y=[int]$P.Y })
+            [pscustomobject][ordered]@{ Type='Points'; Points=$penPoints }
         } else {
             [pscustomobject][ordered]@{
                 Type='Bounds'; X=$P.X; Y=$P.Y; Width=0.0; Height=0.0
@@ -13903,18 +14431,13 @@ function Show-PreviewWindow {
         if ($draft.Tool -eq 'pen') {
             # Sampled in canvas space so the min-distance filter stays honest at
             # any zoom; the record is converted to image space once on commit.
-            $before = @($draft.Candidate.Geometry.Points).Count
-            $draft.Candidate.Geometry = [pscustomobject][ordered]@{
-                Type='Points'
-                Points=@(Add-SnipFreehandPoint `
-                    -Points @($draft.Candidate.Geometry.Points) `
-                    -X $P.X -Y $P.Y -MinimumDistance 2.0)
-            }
-            $points = @($draft.Candidate.Geometry.Points)
-            if ($points.Count -ne $before) {
-                $last = $points[$points.Count - 1]
+            $points = $draft.Candidate.Geometry.Points
+            $sample = Get-SnipFreehandSample -Last $points[$points.Count - 1] `
+                -X $P.X -Y $P.Y -MinimumDistance 2.0
+            if ($null -ne $sample) {
+                $points.Add($sample)
                 $draft.Visual.Points.Add(
-                    [System.Windows.Point]::new([double]$last.X,[double]$last.Y))
+                    [System.Windows.Point]::new([double]$sample.X,[double]$sample.Y))
             }
             return
         }
@@ -13966,8 +14489,6 @@ function Show-PreviewWindow {
 
     $openText = {
         param([System.Windows.Point]$P)
-        $b = Get-DisplayedImageBounds
-        if (-not $b) { return $null }
 
         # Locals the inner $commit closure needs to capture. PS's chained
         # GetNewClosure() does not propagate outer-closure captures into a
@@ -13978,7 +14499,6 @@ function Show-PreviewWindow {
         $hlLayerL  = $highlightLayer
         $textBtnL  = $textBtn
         $paletteL  = $palette
-        $bL        = $b
         $getNextAnnotationZL = $getNextAnnotationZ
 
         # The Text tool's inspector values: size, weight and plate.
@@ -14025,9 +14545,10 @@ function Show-PreviewWindow {
             try { $winL.Focus() | Out-Null } catch {}
             [void]$hlLayerL.Children.Remove($tb)
             if ([string]::IsNullOrWhiteSpace($text)) { return }
-            $imgX = [int][math]::Round(($P.X - $bL.X) / $bL.Scale)
-            $imgY = [int][math]::Round(($P.Y - $bL.Y) / $bL.Scale)
-            $fontSize = [int][math]::Round([double]$textStyleL.FontSize / $bL.Scale)
+            # The canvas is in image pixels: the zoom is a LayoutTransform.
+            $imgX = [int][math]::Round([double]$P.X)
+            $imgY = [int][math]::Round([double]$P.Y)
+            $fontSize = [int][math]::Round([double]$textStyleL.FontSize)
             Snapshot-State
             $textProperties = [ordered]@{ Text=$text; FontSize=$fontSize }
             $textWidth = [math]::Max(1,[int][math]::Ceiling(
@@ -14100,11 +14621,8 @@ function Show-PreviewWindow {
         }
         & $setAnnotationDraft $null
         try { $highlightLayer.ReleaseMouseCapture() } catch {}
-        $b = Get-DisplayedImageBounds
-        if (-not $b) {
-            Render-PreviewInteraction
-            return
-        }
+        # The canvas is in image pixels (the zoom is a LayoutTransform), so the
+        # draft converts by rounding alone.
         $candidate = $draft.Candidate
         if ($draft.Tool -in @('arrow','line')) {
             $start = $candidate.Geometry.Start
@@ -14114,10 +14632,10 @@ function Show-PreviewWindow {
                 Render-PreviewInteraction
                 return
             }
-            $x1 = [int][math]::Round(($start.X - $b.X) / $b.Scale)
-            $y1 = [int][math]::Round(($start.Y - $b.Y) / $b.Scale)
-            $x2 = [int][math]::Round(($end.X - $b.X) / $b.Scale)
-            $y2 = [int][math]::Round(($end.Y - $b.Y) / $b.Scale)
+            $x1 = [int][math]::Round([double]$start.X)
+            $y1 = [int][math]::Round([double]$start.Y)
+            $x2 = [int][math]::Round([double]$end.X)
+            $y2 = [int][math]::Round([double]$end.Y)
             Snapshot-State
             [void]$previewContext.Annotations.Add((New-SnipAnnotation `
                 -Kind ([string]$candidate.Kind) `
@@ -14132,14 +14650,14 @@ function Show-PreviewWindow {
             return
         }
         if ($draft.Tool -eq 'pen') {
-            $canvasPoints = @($candidate.Geometry.Points)
-            $imagePoints = [System.Collections.ArrayList]::new()
-            foreach ($point in $canvasPoints) {
-                [void]$imagePoints.Add([pscustomobject]@{
-                    X = [int][math]::Max(0,[math]::Min($Bitmap.Width - 1,
-                        [math]::Round(([double]$point.X - $b.X) / $b.Scale)))
-                    Y = [int][math]::Max(0,[math]::Min($Bitmap.Height - 1,
-                        [math]::Round(([double]$point.Y - $b.Y) / $b.Scale)))
+            $imagePoints = [System.Collections.Generic.List[object]]::new()
+            $maxX = $Bitmap.Width - 1; $maxY = $Bitmap.Height - 1
+            foreach ($point in $candidate.Geometry.Points) {
+                $imagePoints.Add([pscustomobject]@{
+                    X = [int][math]::Max(0,[math]::Min($maxX,
+                        [math]::Round([double]$point.X)))
+                    Y = [int][math]::Max(0,[math]::Min($maxY,
+                        [math]::Round([double]$point.Y)))
                 })
             }
             # One tap is a dot, not a stroke; drop it rather than store a
@@ -14162,12 +14680,10 @@ function Show-PreviewWindow {
             Render-PreviewInteraction
             return
         }
-        $canvasX = [double]$candidate.Geometry.X
-        $canvasY = [double]$candidate.Geometry.Y
-        $rawX = [int][math]::Round(($canvasX - $b.X) / $b.Scale)
-        $rawY = [int][math]::Round(($canvasY - $b.Y) / $b.Scale)
-        $rawW = [int][math]::Round($candidate.Geometry.Width  / $b.Scale)
-        $rawH = [int][math]::Round($candidate.Geometry.Height / $b.Scale)
+        $rawX = [int][math]::Round([double]$candidate.Geometry.X)
+        $rawY = [int][math]::Round([double]$candidate.Geometry.Y)
+        $rawW = [int][math]::Round([double]$candidate.Geometry.Width)
+        $rawH = [int][math]::Round([double]$candidate.Geometry.Height)
         $clamped = Get-ClampedAnnotationRect -X $rawX -Y $rawY -Width $rawW -Height $rawH `
             -BitmapWidth $Bitmap.Width -BitmapHeight $Bitmap.Height
         Snapshot-State
@@ -14187,11 +14703,9 @@ function Show-PreviewWindow {
     # creation order at render time, so deleting or undoing one renumbers the rest.
     $placeStep = {
         param([System.Windows.Point]$P)
-        $b = Get-DisplayedImageBounds
-        if (-not $b) { return $null }
         $toolProperties = & $getToolProperties 'step'
-        $centerX = ([double]$P.X - $b.X) / $b.Scale
-        $centerY = ([double]$P.Y - $b.Y) / $b.Scale
+        $centerX = [double]$P.X
+        $centerY = [double]$P.Y
         $badge = Get-SnipStepBadgeGeometry -CenterX $centerX -CenterY $centerY `
             -StrokeWidth ([double]$toolProperties.Width)
         $clamped = Get-ClampedAnnotationRect -X $badge.X -Y $badge.Y `
@@ -14219,7 +14733,6 @@ function Show-PreviewWindow {
             $Id = $null
         }
         $previewContext.SelectedAnnotationId = $Id
-        $state.SelectionId = $Id
         $win.FindName('DuplicateBtn').IsEnabled = `
             -not [string]::IsNullOrWhiteSpace($Id)
         $win.FindName('DeleteBtn').IsEnabled = `
@@ -14251,28 +14764,7 @@ function Show-PreviewWindow {
         }
         $bounds = Get-PreviewAnnotationBounds $annotation
         if ($null -eq $bounds) { return $null }
-        $centers = [ordered]@{
-            TopLeft=@(([double]$bounds.X),([double]$bounds.Y))
-            Top=@(([double]$bounds.X+([double]$bounds.Width/2.0)),([double]$bounds.Y))
-            TopRight=@(([double]$bounds.X+[double]$bounds.Width),([double]$bounds.Y))
-            Right=@(([double]$bounds.X+[double]$bounds.Width),
-                ([double]$bounds.Y+([double]$bounds.Height/2.0)))
-            BottomRight=@(([double]$bounds.X+[double]$bounds.Width),
-                ([double]$bounds.Y+[double]$bounds.Height))
-            Bottom=@(([double]$bounds.X+([double]$bounds.Width/2.0)),
-                ([double]$bounds.Y+[double]$bounds.Height))
-            BottomLeft=@(([double]$bounds.X),([double]$bounds.Y+[double]$bounds.Height))
-            Left=@(([double]$bounds.X),
-                ([double]$bounds.Y+([double]$bounds.Height/2.0)))
-        }
-        foreach ($entry in $centers.GetEnumerator()) {
-            $dx=$Point.X-[double]$entry.Value[0]
-            $dy=$Point.Y-[double]$entry.Value[1]
-            if ([math]::Sqrt($dx*$dx+$dy*$dy) -le $tolerance) {
-                return [string]$entry.Key
-            }
-        }
-        $null
+        Find-SnipHandleAt -Bounds $bounds -X $Point.X -Y $Point.Y -Tolerance $tolerance
     }.GetNewClosure()
 
     $beginSelectGesture = {
@@ -14281,7 +14773,6 @@ function Show-PreviewWindow {
         $handle = & $getResizeHandleAt $Point
         $selectedId = $previewContext.SelectedAnnotationId
         if ($null -eq $handle) {
-            $previewContext.LastHitRoute = 'Find-SnipAnnotation'
             $selectedId = Select-SnipAnnotation -Annotations $previewContext.Annotations `
                 -ImageX $Point.X -ImageY $Point.Y `
                 -Tolerance (6.0/[math]::Max(0.05,[double]$layoutScale.ScaleX))
@@ -14297,10 +14788,12 @@ function Show-PreviewWindow {
         $previewContext.Interaction = [pscustomobject][ordered]@{
             Kind='Select'; Mode=if($null -ne $handle){'Resize'}else{'Move'}
             Handle=$handle; Start=$Point
-            Original=(Copy-SnipAnnotation -Annotation $original)
-            Candidate=(Copy-SnipAnnotation -Annotation $original)
+            Original=$null; Candidate=$null
             Changed=$false
         }
+        # Nothing changes the fresh copy, so it is also the first candidate.
+        $previewContext.Interaction.Original = Copy-SnipAnnotation -Annotation $original
+        $previewContext.Interaction.Candidate = $previewContext.Interaction.Original
         try { $highlightLayer.CaptureMouse() | Out-Null } catch {}
         Render-PreviewInteraction
     }.GetNewClosure()
@@ -14343,8 +14836,8 @@ function Show-PreviewWindow {
             $index = Get-PreviewAnnotationIndexById $interaction.Original.Id
             if ($index -ge 0) {
                 Snapshot-State
-                $previewContext.Annotations[$index] =
-                    Copy-SnipAnnotation -Annotation $interaction.Candidate
+                # The candidate is a fresh record nothing else will change.
+                $previewContext.Annotations[$index] = $interaction.Candidate
             }
         }
         Render-Annotations
@@ -14367,27 +14860,7 @@ function Show-PreviewWindow {
         } else { $previewContext.CropRectangle }
         if ($null -eq $crop) { return $null }
         $zoom=[math]::Max(0.05,[double]$layoutScale.ScaleX)
-        $tolerance=7.0/$zoom
-        $centers=[ordered]@{
-            TopLeft=@(([double]$crop.X),([double]$crop.Y))
-            Top=@(([double]$crop.X+([double]$crop.Width/2.0)),([double]$crop.Y))
-            TopRight=@(([double]$crop.X+[double]$crop.Width),([double]$crop.Y))
-            Right=@(([double]$crop.X+[double]$crop.Width),
-                ([double]$crop.Y+([double]$crop.Height/2.0)))
-            BottomRight=@(([double]$crop.X+[double]$crop.Width),
-                ([double]$crop.Y+[double]$crop.Height))
-            Bottom=@(([double]$crop.X+([double]$crop.Width/2.0)),
-                ([double]$crop.Y+[double]$crop.Height))
-            BottomLeft=@(([double]$crop.X),([double]$crop.Y+[double]$crop.Height))
-            Left=@(([double]$crop.X),
-                ([double]$crop.Y+([double]$crop.Height/2.0)))
-        }
-        foreach($entry in $centers.GetEnumerator()){
-            $dx=$Point.X-[double]$entry.Value[0]
-            $dy=$Point.Y-[double]$entry.Value[1]
-            if([math]::Sqrt($dx*$dx+$dy*$dy) -le $tolerance){return [string]$entry.Key}
-        }
-        $null
+        Find-SnipHandleAt -Bounds $crop -X $Point.X -Y $Point.Y -Tolerance (7.0/$zoom)
     }.GetNewClosure()
 
     $beginCropDraft = {
@@ -14411,7 +14884,6 @@ function Show-PreviewWindow {
                 Preset=$previewContext.ToolProperties.Crop.Preset
                 ResizeHandle=$resizeHandle
             }
-            $state.Draft=$previewContext.Draft
             $previewContext.Interaction=[pscustomobject]@{Kind='Crop'}
             try{$highlightLayer.CaptureMouse()|Out-Null}catch{}
             Render-PreviewInteraction
@@ -14430,7 +14902,6 @@ function Show-PreviewWindow {
             Kind='Crop'; Anchor=$anchor; BaseCandidate=$baseCandidate
             Candidate=$candidate; Preset=$previewContext.ToolProperties.Crop.Preset
         }
-        $state.Draft = $previewContext.Draft
         $previewContext.Interaction = [pscustomobject]@{ Kind='Crop' }
         try { $highlightLayer.CaptureMouse() | Out-Null } catch {}
         Render-PreviewInteraction
@@ -14497,7 +14968,6 @@ function Show-PreviewWindow {
             Kind='Crop'; Anchor=$null; BaseCandidate=$baseCandidate
             Candidate=$candidate; Preset=$Preset
         }
-        $state.Draft = $previewContext.Draft
         foreach ($item in @($previewContext.PropertyControls.Aspect.MenuItems.Values)) {
             $item.IsChecked = [string]$item.Header -eq $Preset
         }
@@ -14506,7 +14976,7 @@ function Show-PreviewWindow {
 
     $cancelCropDraft = {
         if ($null -ne $previewContext.Draft -and $previewContext.Draft.Kind -eq 'Crop') {
-            $previewContext.Draft = $null; $state.Draft = $null
+            $previewContext.Draft = $null
             $previewContext.Interaction = $null
             try { $highlightLayer.ReleaseMouseCapture() } catch {}
             Render-PreviewInteraction
@@ -14524,9 +14994,8 @@ function Show-PreviewWindow {
         if (-not (Test-PreviewCropEqual $previewContext.CropRectangle $applied)) {
             Snapshot-State
             $previewContext.CropRectangle = $applied
-            $state.CropRectangle = $applied
         }
-        $previewContext.Draft = $null; $state.Draft = $null
+        $previewContext.Draft = $null
         $previewContext.Interaction = $null
         try { $highlightLayer.ReleaseMouseCapture() } catch {}
         Render-PreviewInteraction
@@ -14539,7 +15008,6 @@ function Show-PreviewWindow {
         $previewContext.CropRectangle = Set-SnipCrop -Action Reset `
             -Candidate $previewContext.CropRectangle `
             -SourceWidth $Bitmap.Width -SourceHeight $Bitmap.Height
-        $state.CropRectangle = $previewContext.CropRectangle
         Render-PreviewInteraction
     }.GetNewClosure()
 
@@ -14638,10 +15106,9 @@ function Show-PreviewWindow {
         )
         if ($state.EditingText) { return }
         if ($state.Panning) { return }
-        $b = Get-DisplayedImageBounds; if (-not $b) { return }
         $p = $HlPoint
-        if ($p.X -lt $b.X -or $p.Y -lt $b.Y -or
-            $p.X -gt $b.X + $b.W -or $p.Y -gt $b.Y + $b.H) { return }
+        if ($p.X -lt 0 -or $p.Y -lt 0 -or
+            $p.X -gt $Bitmap.Width -or $p.Y -gt $Bitmap.Height) { return }
 
         switch ([string]$previewContext.ActiveTool) {
             'Select' { & $beginSelectGesture $p; return }
@@ -14649,32 +15116,26 @@ function Show-PreviewWindow {
             'Steps' { & $placeStep $p | Out-Null; return }
         }
 
-        $tool = $null
-        if     ($highlightBtn.IsChecked) { $tool = 'highlight' }
-        elseif ($rectBtn.IsChecked)      {
-            # The split's DefaultCommand decides which of the two shapes the
-            # shared toggle draws; the toggle itself only says "this pair".
-            $tool = if ($previewContext.SplitControls.RectangleEllipse.DefaultCommand -eq
-                'Ellipse') { 'ellipse' } else { 'rect' }
+        # A split's DefaultCommand decides which of its two shapes is drawn.
+        $tool = switch ([string]$previewContext.ActiveTool) {
+            'Highlight' { 'highlight' }
+            'RectangleEllipse' {
+                if ($previewContext.SplitControls.RectangleEllipse.DefaultCommand -eq
+                    'Ellipse') { 'ellipse' } else { 'rect' }
+            }
+            'ArrowLine' {
+                if ($previewContext.SplitControls.ArrowLine.DefaultCommand -eq
+                    'Line') { 'line' } else { 'arrow' }
+            }
+            'Pen' { 'pen' }
+            'BlurPixelate' {
+                if ($previewContext.SplitControls.BlurPixelate.DefaultCommand -eq
+                    'Pixelate') { 'pixelate' } else { 'blur' }
+            }
+            'Text' { & $openText $p; return }
+            '' { & $beginPan $SvPoint; return }
         }
-        elseif ($arrowBtn.IsChecked)     {
-            $tool = if ($previewContext.SplitControls.ArrowLine.DefaultCommand -eq
-                'Line') { 'line' } else { 'arrow' }
-        }
-        elseif ($previewContext.ActiveTool -eq 'Pen') { $tool = 'pen' }
-        elseif ($previewContext.ActiveTool -eq 'BlurPixelate') {
-            $tool = if ($previewContext.SplitControls.BlurPixelate.DefaultCommand -eq
-                'Pixelate') { 'pixelate' } else { 'blur' }
-        }
-
-        if ($tool) {
-            & $beginDraw $tool $p
-        }
-        elseif ($textBtn.IsChecked) {
-            & $openText $p
-        } elseif ([string]::IsNullOrWhiteSpace([string]$previewContext.ActiveTool)) {
-            & $beginPan $SvPoint
-        }
+        if ($tool) { & $beginDraw $tool $p }
     }.GetNewClosure()
 
     $handleMouseMove = {
@@ -14721,7 +15182,7 @@ function Show-PreviewWindow {
 
     $highlightLayer.Add_MouseLeftButtonDown({
         & $handleMouseDown ($_.GetPosition($highlightLayer)) ($_.GetPosition($scroller))
-        if ($state.Panning -or $state.Drawing -or $state.EditingText -or
+        if ($state.Panning -or $state.EditingText -or
             $null -ne $previewContext.Interaction -or $null -ne $previewContext.Draft) {
             $_.Handled = $true
         }
@@ -14765,15 +15226,11 @@ function Show-PreviewWindow {
         }
     }.GetNewClosure())
 
-    # Re-render on resize (ImageHost growing/shrinking with zoom)
-    $imageHost.Add_SizeChanged({ Render-Annotations })
-
     # Hit-test helper: returns the topmost annotation index under a canvas point, or -1
     function script:Find-AnnotationAt {
         param([double]$CanvasX, [double]$CanvasY)
         $hit = Find-SnipAnnotation -Annotations $state.Annotations `
             -ImageX $CanvasX -ImageY $CanvasY -Tolerance 6
-        $previewContext.LastHitRoute = 'Find-SnipAnnotation'
         if ($null -eq $hit) { return -1 }
         Get-PreviewAnnotationIndexById $hit.Id
     }
@@ -14870,84 +15327,12 @@ function Show-PreviewWindow {
     })
 
     # Toolbar buttons
-    $win.FindName('ClearBtn').Add_Click({
-        if ($state.Annotations.Count -eq 0) { return }
-        Snapshot-State
-        $state.Annotations.Clear()
-        & $setSelectedAnnotation $null | Out-Null
-        Render-Annotations
-    })
     $win.FindName('UndoBtn').Add_Click({ Do-Undo })
     $win.FindName('RedoBtn').Add_Click({ Do-Redo })
 
-    $toggleMaximize = {
-        $win.WindowState = if ($win.WindowState -eq [System.Windows.WindowState]::Maximized) {
-            [System.Windows.WindowState]::Normal
-        } else { [System.Windows.WindowState]::Maximized }
-    }.GetNewClosure()
-    $beginWindowDrag = {
-        if ($win.WindowState -eq [System.Windows.WindowState]::Maximized) {
-            $win.WindowState = [System.Windows.WindowState]::Normal
-        }
-        try { $win.DragMove() } catch {}
-    }.GetNewClosure()
-    $showSystemMenu = {
-        & $previewContext.CommandRouter.SystemMenuAction
-    }.GetNewClosure()
-    $resizeHitTest = {
-        param([double]$X,[double]$Y,[double]$Width,[double]$Height)
-        $left = $X -lt 6; $right = $X -ge ($Width - 6)
-        $top = $Y -lt 6; $bottom = $Y -ge ($Height - 6)
-        if ($top -and $left) { return 'TopLeft' }
-        if ($top -and $right) { return 'TopRight' }
-        if ($bottom -and $left) { return 'BottomLeft' }
-        if ($bottom -and $right) { return 'BottomRight' }
-        if ($top) { return 'Top' }; if ($bottom) { return 'Bottom' }
-        if ($left) { return 'Left' }; if ($right) { return 'Right' }
-        'Client'
-    }.GetNewClosure()
     $setResponsiveMode = {
         param([double]$Width,[double]$Height)
         Set-SnipPreviewResponsiveMode -Context $previewContext -Width $Width -Height $Height | Out-Null
-    }.GetNewClosure()
-    $setPropertyIsland = {
-        param([string]$Tool)
-        & $previewContext.ApplyPropertyPresentation $Tool
-    }.GetNewClosure()
-    $getIslandBounds = {
-        param([double]$Width,[double]$Height)
-        $win.Width = $Width; $win.Height = $Height
-        & $setResponsiveMode $Width $Height
-        $win.UpdateLayout()
-        $root = $studioShell.StudioRoot
-        $measurementHost = [System.Windows.Controls.Grid]::new()
-        $measurementHost.Width = $Width
-        $measurementHost.Height = $Height
-        $win.Content = $null
-        $win.UpdateLayout()
-        try {
-            $measurementHost.Children.Add($root) | Out-Null
-            $measurementHost.Measure([System.Windows.Size]::new($Width,$Height))
-            $measurementHost.Arrange([System.Windows.Rect]::new(0,0,$Width,$Height))
-            $measurementHost.UpdateLayout()
-            $result = @{}
-            foreach ($entry in ([ordered]@{
-                Brand=$studioShell.BrandIsland; Actions=$studioShell.ActionsIsland
-                Property=$studioShell.PropertyIsland; ToolDock=$studioShell.ToolDock
-                Viewport=$studioShell.ViewportIsland; Status=$studioShell.StatusIsland
-            }).GetEnumerator()) {
-                $origin = $entry.Value.TranslatePoint(
-                    [System.Windows.Point]::new(0,0), $root)
-                $result[$entry.Key] = [System.Windows.Rect]::new(
-                    $origin.X, $origin.Y, $entry.Value.ActualWidth,
-                    $entry.Value.ActualHeight)
-            }
-        } finally {
-            $measurementHost.Children.Remove($root)
-            $win.Content = $root
-            $win.UpdateLayout()
-        }
-        $result
     }.GetNewClosure()
     $responsiveSizeChanged = [System.Windows.SizeChangedEventHandler]{
         param($sender,$eventArgs)
@@ -14983,8 +15368,6 @@ function Show-PreviewWindow {
         $imageHost.UpdateLayout()
         try { $scroller.InvalidateScrollInfo() } catch {}
         if ($zoomText) { $zoomText.Text = '{0:P0}' -f $s }
-        $brandZoomText = $win.FindName('BrandZoomText')
-        if ($brandZoomText) { $brandZoomText.Text = '{0:P0}' -f $s }
         Render-PreviewInteraction
     }.GetNewClosure()
 
@@ -15353,9 +15736,9 @@ function Show-PreviewWindow {
                 if (-not $rgb) { continue }
                 $alpha = [int][math]::Round(255.0 *
                     [math]::Max(0.0,[math]::Min(1.0,[double]$a.Opacity)))
+                $markColor = [System.Drawing.Color]::FromArgb($alpha, $rgb.R, $rgb.G, $rgb.B)
                 if ($a.Kind -eq 'Highlight') {
-                    $brush = New-Object System.Drawing.SolidBrush(
-                        [System.Drawing.Color]::FromArgb($alpha, $rgb.R, $rgb.G, $rgb.B))
+                    $brush = New-Object System.Drawing.SolidBrush($markColor)
                     $g.FillRectangle($brush, [int]$a.Geometry.X, [int]$a.Geometry.Y,
                         [int]$a.Geometry.Width, [int]$a.Geometry.Height)
                     $brush.Dispose()
@@ -15371,8 +15754,7 @@ function Show-PreviewWindow {
                         -Height ([int]$a.Geometry.Height) -StrokeWidth ([double]$a.StrokeWidth)
                     if ([bool](Get-SnipRecordValue -InputObject $a.Properties `
                         -Name Fill -Default $false)) {
-                        $fillBrush = New-Object System.Drawing.SolidBrush(
-                            [System.Drawing.Color]::FromArgb($alpha, $rgb.R, $rgb.G, $rgb.B))
+                        $fillBrush = New-Object System.Drawing.SolidBrush($markColor)
                         if ($a.Kind -eq 'Ellipse') {
                             $g.FillEllipse($fillBrush, [single]$shape.X, [single]$shape.Y,
                                 [single]$shape.Width, [single]$shape.Height)
@@ -15382,9 +15764,7 @@ function Show-PreviewWindow {
                         }
                         $fillBrush.Dispose()
                     }
-                    $pen = New-Object System.Drawing.Pen(
-                        [System.Drawing.Color]::FromArgb($alpha, $rgb.R, $rgb.G, $rgb.B),
-                        [single]$a.StrokeWidth)
+                    $pen = New-Object System.Drawing.Pen($markColor, [single]$a.StrokeWidth)
                     if ($a.Kind -eq 'Ellipse') {
                         $g.DrawEllipse($pen, [single]$shape.X, [single]$shape.Y,
                             [single]$shape.Width, [single]$shape.Height)
@@ -15394,9 +15774,7 @@ function Show-PreviewWindow {
                     }
                     $pen.Dispose()
                 } elseif ($a.Kind -in @('Arrow','Line')) {
-                    $strokeColor = [System.Drawing.Color]::FromArgb(
-                        $alpha, $rgb.R, $rgb.G, $rgb.B)
-                    $pen = New-Object System.Drawing.Pen($strokeColor, [single]$a.StrokeWidth)
+                    $pen = New-Object System.Drawing.Pen($markColor, [single]$a.StrokeWidth)
                     $pen.StartCap = [System.Drawing.Drawing2D.LineCap]::Round
                     $pen.EndCap = [System.Drawing.Drawing2D.LineCap]::Round
                     # Same solver as Render-Annotations, so export matches the screen.
@@ -15412,7 +15790,7 @@ function Show-PreviewWindow {
                         $g.DrawLine($pen, [single]$a.Geometry.Start.X,
                             [single]$a.Geometry.Start.Y,
                             [single]$arrowGeometry.ShaftEndX, [single]$arrowGeometry.ShaftEndY)
-                        $headBrush = New-Object System.Drawing.SolidBrush($strokeColor)
+                        $headBrush = New-Object System.Drawing.SolidBrush($markColor)
                         $g.FillPolygon($headBrush, [System.Drawing.PointF[]]@(
                             [System.Drawing.PointF]::new(
                                 [single]$arrowGeometry.TipX, [single]$arrowGeometry.TipY),
@@ -15450,8 +15828,7 @@ function Show-PreviewWindow {
                     if ($textStyle.Weight -eq 'Regular') {
                         $fontStyle = [System.Drawing.FontStyle]::Regular
                     }
-                    $brush = New-Object System.Drawing.SolidBrush(
-                        [System.Drawing.Color]::FromArgb($alpha, $rgb.R, $rgb.G, $rgb.B))
+                    $brush = New-Object System.Drawing.SolidBrush($markColor)
                     $font = New-Object System.Drawing.Font 'Segoe UI', ([single]$textStyle.FontSize),
                         $fontStyle, ([System.Drawing.GraphicsUnit]::Pixel)
                     $g.DrawString([string]$a.Properties.Text, $font, $brush, $textX, $textY)
@@ -15463,8 +15840,7 @@ function Show-PreviewWindow {
                     $bounds = New-Object System.Drawing.RectangleF(
                         [single][int]$a.Geometry.X, [single][int]$a.Geometry.Y,
                         $diameter, [single][int]$a.Geometry.Height)
-                    $badgeBrush = New-Object System.Drawing.SolidBrush(
-                        [System.Drawing.Color]::FromArgb($alpha, $rgb.R, $rgb.G, $rgb.B))
+                    $badgeBrush = New-Object System.Drawing.SolidBrush($markColor)
                     $g.FillEllipse($badgeBrush, $bounds)
                     $ringPen = New-Object System.Drawing.Pen(
                         [System.Drawing.Color]::White,
@@ -15520,9 +15896,7 @@ function Show-PreviewWindow {
                 } elseif ($a.Geometry.Type -eq 'Points') {
                     $points = @($a.Geometry.Points)
                     if ($points.Count -gt 1) {
-                        $pen = New-Object System.Drawing.Pen(
-                            [System.Drawing.Color]::FromArgb($alpha,$rgb.R,$rgb.G,$rgb.B),
-                            [single]$a.StrokeWidth)
+                        $pen = New-Object System.Drawing.Pen($markColor, [single]$a.StrokeWidth)
                         $pen.StartCap = [System.Drawing.Drawing2D.LineCap]::Round
                         $pen.EndCap = [System.Drawing.Drawing2D.LineCap]::Round
                         $pen.LineJoin = [System.Drawing.Drawing2D.LineJoin]::Round
@@ -15687,7 +16061,6 @@ function Show-PreviewWindow {
         & $applyPresentationEffect ([pscustomobject]@{ Name='Close' })
     }.GetNewClosure())
 
-    $script:CurrentPreviewWindow = $win
     $previewHelper = New-Object System.Windows.Interop.WindowInteropHelper $win
     # SourceInitialized fires once the OS hwnd exists but before the window
     # paints. Register here so a window-capture triggered with the preview
@@ -15712,7 +16085,6 @@ function Show-PreviewWindow {
             $script:ActivePreviewContext = $null
         }
         try { Unregister-SelfWindowHandle -Hwnd $previewHelper.Handle } catch {}
-        $script:CurrentPreviewWindow = $null
         # Preview owns the original only after the transfer callback succeeds.
         # The one-shot guard protects exceptional close paths from re-disposal.
         if ($previewLifecycle.OwnershipAccepted -and -not $previewLifecycle.BitmapDisposed) {
@@ -15735,7 +16107,6 @@ function Show-PreviewWindow {
         $kit = @{
             Win            = $win
             Context        = $previewContext
-            ResponsiveMode = $previewContext.ModeState
             CommandRouter  = $previewContext.CommandRouter
             StudioRoot     = $studioShell.StudioRoot
             State          = $state
@@ -15747,33 +16118,17 @@ function Show-PreviewWindow {
             InteractionLayer = $interactionLayer
             SelectionLayer = $selectionLayer
             HighlightLayer = $highlightLayer
-            BrandIsland    = $studioShell.BrandIsland
-            ActionsIsland  = $studioShell.ActionsIsland
             PropertyIsland = $studioShell.PropertyIsland
-            ToolDock       = $studioShell.ToolDock
-            ViewportIsland = $studioShell.ViewportIsland
-            StatusIsland   = $studioShell.StatusIsland
-            ActionOrder    = [string[]]@('CopyAndClose','Save','Pin','Close')
             SplitControls  = $previewContext.SplitControls
-            ToolOrder      = $previewContext.ToolOrder
-            MoreState      = $previewContext.MoreState
             PropertyState  = $previewContext.PropertyState
             SetResponsiveMode = $setResponsiveMode
-            SetPropertyIsland = $setPropertyIsland
             SetStudioTool   = $setStudioTool
             SyncPresentationCommandState = $syncPresentationCommandState
             SetSelectedAnnotation = $setSelectedAnnotation
             SetStatus       = $previewContext.SetStatus
             ClearStatus     = $previewContext.ClearStatus
-            GetIslandBounds = $getIslandBounds
-            ResizeHitTest  = $resizeHitTest
-            ToggleMaximize = $toggleMaximize
-            BeginWindowDrag = $beginWindowDrag
-            ShowSystemMenu = $showSystemMenu
             ZoomText       = $zoomText
             HighlightBtn   = $highlightBtn
-            RectBtn        = $rectBtn
-            ArrowBtn       = $arrowBtn
             TextBtn        = $textBtn
             Bitmap         = $Bitmap
             Palette        = $palette
@@ -15788,22 +16143,17 @@ function Show-PreviewWindow {
             UpdateDraw     = $updateDraw
             FinishDraw     = $finishDraw
             PlaceStep      = $placeStep
-            ApplySplitSubtype = $applySplitSubtype
             GetToolProperties = $getToolProperties
             OpenText       = $openText
             HandleMouseDown = $handleMouseDown
-            HandleMouseMove = $handleMouseMove
-            HandleMouseUp = $handleMouseUp
             HandlePreviewKeyDown = $handlePreviewKeyDown
             BeginSelectGesture = $beginSelectGesture
             UpdateSelectGesture = $updateSelectGesture
             CompleteSelectGesture = $completeSelectGesture
-            CancelSelectGesture = $cancelSelectGesture
             BeginCropDraft = $beginCropDraft
             GetCropHandleAt = $getCropHandleAt
             UpdateCropDraft = $updateCropDraft
             ApplyCropDraft = $applyCropDraft
-            CancelCropDraft = $cancelCropDraft
             ResetCrop = $resetCrop
             PickColor       = $pickColor
             Render         = ${function:script:Render-Annotations}
@@ -15812,10 +16162,12 @@ function Show-PreviewWindow {
             Redo           = ${function:script:Do-Redo}
             FindAt         = ${function:script:Find-AnnotationAt}
             Flatten        = ${function:script:Get-FlattenedBitmap}
-            Surface        = $previewSurface
             OwnershipState = $previewLifecycle
         }
-        $script:pwTestError = $null
+        # The Loaded handler below is a GetNewClosure() block, where $script:
+        # resolves to the closure's own dynamic module rather than this
+        # script, so a failure is handed back through a shared object.
+        $pwTestFailure = @{ Error = $null }
         # Hide off-screen so the window is effectively headless.
         $win.WindowStartupLocation = 'Manual'
         $win.Left = -5000; $win.Top = -5000
@@ -15829,12 +16181,12 @@ function Show-PreviewWindow {
                 [System.Windows.Threading.DispatcherPriority]::ApplicationIdle,
                 [action]{
                     try { & $TestAction $kit }
-                    catch { $script:pwTestError = $_ }
+                    catch { $pwTestFailure.Error = $_ }
                     finally { try { $win.Close() } catch {} }
                 }) | Out-Null
         }.GetNewClosure())
         $win.ShowDialog() | Out-Null
-        if ($script:pwTestError) { throw $script:pwTestError }
+        if ($pwTestFailure.Error) { throw $pwTestFailure.Error }
         return $previewLifecycle.Result
     }
 
@@ -15844,7 +16196,6 @@ function Show-PreviewWindow {
         $previewLifecycle.Result = 'Failed'
         try { $win.Close() } catch {}
     }
-    $script:CurrentPreviewWindow = $null
     return $previewLifecycle.Result
 }
 
@@ -15862,6 +16213,63 @@ function Set-SnipShuttingDown {
 
 function Test-SnipShuttingDown { [bool]$script:SnipShuttingDown }
 
+# True while a capture, the editor or a Settings / About window is in progress:
+# the warm-up then holds off, so it never stalls an overlay being dragged, and
+# whatever it would have paid for is being paid by the real thing.
+function Test-SnipWarmupDeferred {
+    $coordinator = $script:CaptureCoordinator
+    $null -ne $coordinator -and $coordinator.Phase -ne 'Idle'
+}
+
+# Runs the warm-up actions one at a time at ApplicationIdle priority: each one
+# waits until the dispatcher has no input or other work pending, and the next
+# is only queued once it returns, so a click or key press never waits for more
+# than the single action already running. While -Wait answers true nothing
+# runs; it is asked again every -RetryInterval. A failing action is logged and
+# the rest still run; nothing more starts once SnipIT is shutting down.
+function Start-SnipIdleWarmup {
+    [CmdletBinding()]
+    param(
+        [AllowEmptyCollection()] [scriptblock[]]$Actions = @($script:SnipIdleWarmupActions),
+        [System.Windows.Threading.Dispatcher]$Dispatcher =
+            [System.Windows.Threading.Dispatcher]::CurrentDispatcher,
+        [scriptblock]$Wait = { Test-SnipWarmupDeferred },
+        [timespan]$RetryInterval = [timespan]::FromSeconds(1)
+    )
+
+    if (@($Actions).Count -eq 0) { return }
+    $state = [pscustomobject]@{
+        Pending = [System.Collections.Generic.Queue[scriptblock]]::new([scriptblock[]]$Actions)
+        Dispatcher = $Dispatcher
+        Wait = $Wait
+        Retry = [System.Windows.Threading.DispatcherTimer]::new(
+            [System.Windows.Threading.DispatcherPriority]::Background, $Dispatcher)
+        Step = $null
+    }
+    $state.Retry.Interval = $RetryInterval
+    $state.Retry.add_Tick({
+        $state.Retry.Stop()
+        [void]$state.Dispatcher.BeginInvoke(
+            [System.Windows.Threading.DispatcherPriority]::ApplicationIdle, $state.Step)
+    }.GetNewClosure())
+    $state.Step = [Action]{
+        if ($state.Pending.Count -eq 0 -or (Test-SnipShuttingDown)) { return }
+        $busy = $false
+        try { $busy = [bool](& $state.Wait) }
+        catch { Write-SnipDiag -Message 'Idle warm-up wait check failed' -ErrorRecord $_ }
+        if ($busy) { $state.Retry.Start(); return }
+        $action = $state.Pending.Dequeue()
+        try { & $action }
+        catch { Write-SnipDiag -Message 'Idle warm-up action failed' -ErrorRecord $_ }
+        if ($state.Pending.Count -gt 0) {
+            [void]$state.Dispatcher.BeginInvoke(
+                [System.Windows.Threading.DispatcherPriority]::ApplicationIdle, $state.Step)
+        }
+    }.GetNewClosure()
+    [void]$Dispatcher.BeginInvoke(
+        [System.Windows.Threading.DispatcherPriority]::ApplicationIdle, $state.Step)
+}
+
 function Show-SettingsWindow {
     [CmdletBinding()]
     param(
@@ -15878,14 +16286,8 @@ function Show-SettingsWindow {
         }
     }
 
-    [xml]$xaml = [xml](Get-SnipXamlText -Name 'SettingsWindow')
-    $reader = [System.Xml.XmlNodeReader]::new($xaml)
-    try {
-        $window = [System.Windows.Markup.XamlReader]::Load($reader)
-    } finally {
-        $reader.Dispose()
-    }
-    [void](Initialize-SnipWindowTheme -Window $window -Surface Panel)
+    $utility = New-SnipUtilityWindow -Name SettingsWindow -Context $Context -CloseButtonName CancelBtn
+    $window = $utility.Window
 
     $shortcutRecorder = $window.FindName('ShortcutRecorder')
     $recorderHint = $window.FindName('RecorderHint')
@@ -15905,7 +16307,6 @@ function Show-SettingsWindow {
     $launchCheck = $window.FindName('LaunchCheck')
     $widgetCheck = $window.FindName('WidgetCheck')
     $errorText = $window.FindName('ErrorText')
-    $cancelButton = $window.FindName('CancelBtn')
     $saveButton = $window.FindName('SaveBtn')
 
     $saveFolderBox.Text = [string]$Context.Settings.SaveFolder
@@ -15957,18 +16358,15 @@ function Show-SettingsWindow {
     }.GetNewClosure()
     & $showShortcut (& $formatActiveShortcut $Context.RegisteredHotkey)
 
-    $registerProperty = $Context.PSObject.Properties['RegisterHotkey']
-    $registerHotkey = if ($null -ne $registerProperty -and $registerProperty.Value -is [scriptblock]) {
-        $registerProperty.Value
-    } else {
-        { param($hwnd,$id,$modifiers,$virtualKey) [Native]::RegisterHotKey($hwnd,$id,$modifiers,$virtualKey) }
+    $registerHotkey = Get-SnipContextService -Context $Context -Name RegisterHotkey -Default {
+        param($hwnd,$id,$modifiers,$virtualKey) [Native]::RegisterHotKey($hwnd,$id,$modifiers,$virtualKey)
     }
-    $unregisterProperty = $Context.PSObject.Properties['UnregisterHotkey']
-    $unregisterHotkey = if ($null -ne $unregisterProperty -and $unregisterProperty.Value -is [scriptblock]) {
-        $unregisterProperty.Value
-    } else {
-        { param($hwnd,$id) [Native]::UnregisterHotKey($hwnd,$id) }
+    $unregisterHotkey = Get-SnipContextService -Context $Context -Name UnregisterHotkey -Default {
+        param($hwnd,$id) [Native]::UnregisterHotKey($hwnd,$id)
     }
+    $onHotkeyChanged = Get-SnipContextService -Context $Context -Name OnHotkeyChanged
+    $syncStartup = Get-SnipContextService -Context $Context -Name SyncStartup
+    $setWidgetVisible = Get-SnipContextService -Context $Context -Name SetWidgetVisible
     $setFeedback = {
         param([string]$Message, [ValidateSet('Error','Success','Neutral')] [string]$Kind = 'Error')
         $errorText.Text = $Message
@@ -16004,10 +16402,7 @@ function Show-SettingsWindow {
                 $result.CandidateError) Error
         }
 
-        $hotkeyChangedProperty = $Context.PSObject.Properties['OnHotkeyChanged']
-        if ($null -ne $hotkeyChangedProperty -and $hotkeyChangedProperty.Value -is [scriptblock]) {
-            & $hotkeyChangedProperty.Value $result | Out-Null
-        }
+        if ($null -ne $onHotkeyChanged) { & $onHotkeyChanged $result | Out-Null }
         $result
     }.GetNewClosure()
     $recorderState = [pscustomobject]@{ LastHandled = $false }
@@ -16072,15 +16467,13 @@ function Show-SettingsWindow {
             $Context.Settings.SaveFormat = $updatedSettings.SaveFormat
             $Context.Settings.LaunchAtSignIn = $updatedSettings.LaunchAtSignIn
             $Context.Settings.WidgetVisible = $updatedSettings.WidgetVisible
-            $syncProperty = $Context.PSObject.Properties['SyncStartup']
-            if ($null -ne $syncProperty -and $syncProperty.Value -is [scriptblock]) {
+            if ($null -ne $syncStartup) {
                 $startupAttempted = $true
-                & $syncProperty.Value $Context.Settings | Out-Null
+                & $syncStartup $Context.Settings | Out-Null
             }
-            $widgetProperty = $Context.PSObject.Properties['SetWidgetVisible']
-            if ($null -ne $widgetProperty -and $widgetProperty.Value -is [scriptblock]) {
+            if ($null -ne $setWidgetVisible) {
                 $widgetAttempted = $true
-                & $widgetProperty.Value ([bool]$Context.Settings.WidgetVisible) | Out-Null
+                & $setWidgetVisible ([bool]$Context.Settings.WidgetVisible) | Out-Null
             }
             & $setFeedback 'Settings saved.' Success
             return $true
@@ -16096,11 +16489,11 @@ function Show-SettingsWindow {
                 $rollbackErrors.Add("in-memory settings: $($_.Exception.Message)")
             }
             if ($startupAttempted) {
-                try { & $syncProperty.Value $previousSettings | Out-Null }
+                try { & $syncStartup $previousSettings | Out-Null }
                 catch { $rollbackErrors.Add("launch-at-sign-in: $($_.Exception.Message)") }
             }
             if ($widgetAttempted) {
-                try { & $widgetProperty.Value ([bool]$previousSettings.WidgetVisible) | Out-Null }
+                try { & $setWidgetVisible ([bool]$previousSettings.WidgetVisible) | Out-Null }
                 catch { $rollbackErrors.Add("widget visibility: $($_.Exception.Message)") }
             }
             if ($candidatePersisted) {
@@ -16121,85 +16514,23 @@ function Show-SettingsWindow {
         }
     }.GetNewClosure()
 
-    $surfaceState = [pscustomobject]@{ Result = 'UserCancelled'; Published = $false }
-    $surface = [pscustomobject]@{ Window = $window; RequestedResult = 'UserCancelled'; Close = $null }
-    $closeSurface = {
-        param([string]$Result = 'Preempted')
-        $surfaceState.Result = $Result
-        $surface.RequestedResult = $Result
-        if ($window.IsVisible) { $window.Close() }
-    }.GetNewClosure()
-    $surface.Close = $closeSurface
-
-    $lifecycleParameters = @{ Window = $window }
-    $registerWindowProperty = $Context.PSObject.Properties['RegisterWindow']
-    $unregisterWindowProperty = $Context.PSObject.Properties['UnregisterWindow']
-    if ($null -ne $registerWindowProperty -and $registerWindowProperty.Value -is [scriptblock]) {
-        $lifecycleParameters.Register = $registerWindowProperty.Value
-    }
-    if ($null -ne $unregisterWindowProperty -and $unregisterWindowProperty.Value -is [scriptblock]) {
-        $lifecycleParameters.Unregister = $unregisterWindowProperty.Value
-    }
-    $lifecycle = Connect-SnipWindowLifecycle @lifecycleParameters
-    $surfaceReadyProperty = $Context.PSObject.Properties['OnSurfaceReady']
-    $surfaceReadyHandler = [EventHandler]{
-        param($sender, $eventArgs)
-        if (-not $surfaceState.Published -and $null -ne $surfaceReadyProperty -and
-            $surfaceReadyProperty.Value -is [scriptblock]) {
-            $surfaceState.Published = $true
-            & $surfaceReadyProperty.Value $surface | Out-Null
-        }
-    }.GetNewClosure()
-
     $recorderKeyHandler = [System.Windows.Input.KeyEventHandler]{
         param($sender, $eventArgs)
         & $recordKey $eventArgs.Key $eventArgs.SystemKey ([System.Windows.Input.Keyboard]::Modifiers) | Out-Null
         $eventArgs.Handled = [bool]$recorderState.LastHandled
     }.GetNewClosure()
-    $windowKeyHandler = [System.Windows.Input.KeyEventHandler]{
-        param($sender, $eventArgs)
-        if ($eventArgs.Key -eq [System.Windows.Input.Key]::Escape) {
-            $surfaceState.Result = 'UserCancelled'
-            $window.Close()
-            $eventArgs.Handled = $true
-        }
-    }.GetNewClosure()
-    $closeClickHandler = [System.Windows.RoutedEventHandler]{
-        param($sender, $eventArgs)
-        $surfaceState.Result = 'UserCancelled'
-        $window.Close()
-    }.GetNewClosure()
     $saveClickHandler = [System.Windows.RoutedEventHandler]{ param($sender,$eventArgs) & $saveChanges | Out-Null }.GetNewClosure()
     # The browse button asks for a folder (the Context may supply the picker, so
     # the suite never opens a real dialog) and only a chosen one replaces the text.
-    $browseProperty = $Context.PSObject.Properties['BrowseFolder']
-    $browseFolder = if ($null -ne $browseProperty -and $browseProperty.Value -is [scriptblock]) {
-        $browseProperty.Value
-    } else {
-        {
-            param([string]$InitialDirectory, $Owner)
-            if ($null -ne ('Microsoft.Win32.OpenFolderDialog' -as [type])) {
-                $dialog = [Microsoft.Win32.OpenFolderDialog]::new()
-                $dialog.Title = 'Choose the default save folder'
-                if (-not [string]::IsNullOrWhiteSpace($InitialDirectory) -and
-                    (Test-Path -LiteralPath $InitialDirectory -PathType Container)) {
-                    $dialog.InitialDirectory = $InitialDirectory
-                }
-                if ($dialog.ShowDialog($Owner)) { [string]$dialog.FolderName }
-            } else {
-                $dialog = [System.Windows.Forms.FolderBrowserDialog]::new()
-                try {
-                    $dialog.Description = 'Choose the default save folder'
-                    if (-not [string]::IsNullOrWhiteSpace($InitialDirectory) -and
-                        (Test-Path -LiteralPath $InitialDirectory -PathType Container)) {
-                        $dialog.SelectedPath = $InitialDirectory
-                    }
-                    if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
-                        [string]$dialog.SelectedPath
-                    }
-                } finally { $dialog.Dispose() }
-            }
+    $browseFolder = Get-SnipContextService -Context $Context -Name BrowseFolder -Default {
+        param([string]$InitialDirectory, $Owner)
+        $dialog = [Microsoft.Win32.OpenFolderDialog]::new()
+        $dialog.Title = 'Choose the default save folder'
+        if (-not [string]::IsNullOrWhiteSpace($InitialDirectory) -and
+            (Test-Path -LiteralPath $InitialDirectory -PathType Container)) {
+            $dialog.InitialDirectory = $InitialDirectory
         }
+        if ($dialog.ShowDialog($Owner)) { [string]$dialog.FolderName }
     }
     $browseClickHandler = [System.Windows.RoutedEventHandler]{
         param($sender,$eventArgs)
@@ -16213,7 +16544,6 @@ function Show-SettingsWindow {
             & $setFeedback 'The folder picker could not be opened. Type the folder path instead.' Error
         }
     }.GetNewClosure()
-    $window.Add_SourceInitialized($surfaceReadyHandler)
     $shortcutRecorder.Add_PreviewKeyDown($recorderKeyHandler)
     # The recorder only listens while it holds keyboard focus, so the "Press a
     # key" prompt is shown for exactly that long.
@@ -16222,14 +16552,12 @@ function Show-SettingsWindow {
         $recorderHint.Visibility = if ($sender.IsKeyboardFocused) { 'Visible' } else { 'Collapsed' }
     }.GetNewClosure()
     $shortcutRecorder.Add_IsKeyboardFocusedChanged($recorderFocusHandler)
-    $window.Add_KeyDown($windowKeyHandler)
-    $cancelButton.Add_Click($closeClickHandler)
     $saveButton.Add_Click($saveClickHandler)
     $browseButton.Add_Click($browseClickHandler)
 
     $kit = [pscustomobject]@{
         Window = $window
-        Lifecycle = $lifecycle
+        Lifecycle = $utility.Lifecycle
         ShortcutRecorder = $shortcutRecorder
         KeycapPanel = $keycapPanel
         BrowseButton = $browseButton
@@ -16246,44 +16574,15 @@ function Show-SettingsWindow {
         RecordKey = $recordKey
         RecorderState = $recorderState
         SaveChanges = $saveChanges
-        Close = $closeSurface
+        Close = $utility.Surface.Close
     }
 
-    try {
-        if ($TestAction) {
-            $window.WindowStartupLocation = 'Manual'
-            $window.Left = -10000
-            $window.Top = -10000
-            $window.ShowActivated = $false
-            $window.Show()
-            $window.UpdateLayout()
-            & $TestAction $kit | Out-Null
-            if ($window.IsVisible) { $window.Close() }
-        } else {
-            $window.ShowDialog() | Out-Null
-        }
-    } catch {
-        $surfaceState.Result = 'Failed'
-        throw
-    } finally {
-        try {
-            if ($window.IsVisible) { $window.Close() }
-            $window.Remove_SourceInitialized($surfaceReadyHandler)
-            $shortcutRecorder.Remove_PreviewKeyDown($recorderKeyHandler)
-            $shortcutRecorder.Remove_IsKeyboardFocusedChanged($recorderFocusHandler)
-            $window.Remove_KeyDown($windowKeyHandler)
-            $cancelButton.Remove_Click($closeClickHandler)
-            $saveButton.Remove_Click($saveClickHandler)
-            $browseButton.Remove_Click($browseClickHandler)
-        } finally {
-            $surfaceClosedProperty = $Context.PSObject.Properties['OnSurfaceClosed']
-            if ($null -ne $surfaceClosedProperty -and
-                $surfaceClosedProperty.Value -is [scriptblock]) {
-                & $surfaceClosedProperty.Value $surfaceState.Result $surface | Out-Null
-            }
-        }
+    Show-SnipUtilityWindow -Utility $utility -Kit $kit -TestAction $TestAction -Detach {
+        $shortcutRecorder.Remove_PreviewKeyDown($recorderKeyHandler)
+        $shortcutRecorder.Remove_IsKeyboardFocusedChanged($recorderFocusHandler)
+        $saveButton.Remove_Click($saveClickHandler)
+        $browseButton.Remove_Click($browseClickHandler)
     }
-    $surfaceState.Result
 }
 
 function Show-AboutWindow {
@@ -16294,26 +16593,22 @@ function Show-AboutWindow {
     )
 
     if ($null -eq $Context) { $Context = [pscustomobject]@{} }
-    $appVersionProperty = $Context.PSObject.Properties['AppVersion']
-    $repositoryProperty = $Context.PSObject.Properties['Repository']
-    $licenseProperty = $Context.PSObject.Properties['License']
+    # A context value, or -Default when the context has none worth showing.
+    $readText = {
+        param([string]$Name, [string]$Default)
+        $property = $Context.PSObject.Properties[$Name]
+        if ($null -ne $property -and -not [string]::IsNullOrWhiteSpace([string]$property.Value)) {
+            [string]$property.Value
+        } else { $Default }
+    }
     $hotkeyProperty = $Context.PSObject.Properties['RegisteredHotkey']
     $activeBinding = if ($null -ne $hotkeyProperty) { $hotkeyProperty.Value } else { $null }
     $metadata = [pscustomobject][ordered]@{
-        Version = if ($null -ne $appVersionProperty -and
-            -not [string]::IsNullOrWhiteSpace([string]$appVersionProperty.Value)) {
-            [string]$appVersionProperty.Value
-        } else { $script:SnipITAppVersion }
+        Version = & $readText AppVersion $script:SnipITAppVersion
         PowerShell = $PSVersionTable.PSVersion.ToString()
         DotNet = [Environment]::Version.ToString()
-        Repository = if ($null -ne $repositoryProperty -and
-            -not [string]::IsNullOrWhiteSpace([string]$repositoryProperty.Value)) {
-            [string]$repositoryProperty.Value
-        } else { 'https://github.com/RandomCodeSpace/snipIT' }
-        License = if ($null -ne $licenseProperty -and
-            -not [string]::IsNullOrWhiteSpace([string]$licenseProperty.Value)) {
-            [string]$licenseProperty.Value
-        } else { 'MIT License' }
+        Repository = & $readText Repository 'https://github.com/RandomCodeSpace/snipIT'
+        License = & $readText License 'MIT License'
         ActiveShortcut = if ($null -eq $activeBinding) {
             'Unavailable'
         } else {
@@ -16322,11 +16617,8 @@ function Show-AboutWindow {
         }
     }
 
-    [xml]$xaml = [xml](Get-SnipXamlText -Name 'AboutWindow')
-    $reader = [System.Xml.XmlNodeReader]::new($xaml)
-    try { $window = [System.Windows.Markup.XamlReader]::Load($reader) }
-    finally { $reader.Dispose() }
-    [void](Initialize-SnipWindowTheme -Window $window -Surface Panel)
+    $utility = New-SnipUtilityWindow -Name AboutWindow -Context $Context -CloseButtonName CloseBtn
+    $window = $utility.Window
 
     # The embedded logo, decoded straight from its PNG bytes; if it cannot be
     # decoded the title still reads without it.
@@ -16375,91 +16667,16 @@ function Show-AboutWindow {
         $eventArgs.Handled = $true
     }
     $repositoryLink.Add_RequestNavigate($navigateHandler)
-    $closeButton = $window.FindName('CloseBtn')
-
-    $lifecycleParameters = @{ Window = $window }
-    $registerWindowProperty = $Context.PSObject.Properties['RegisterWindow']
-    $unregisterWindowProperty = $Context.PSObject.Properties['UnregisterWindow']
-    if ($null -ne $registerWindowProperty -and $registerWindowProperty.Value -is [scriptblock]) {
-        $lifecycleParameters.Register = $registerWindowProperty.Value
-    }
-    if ($null -ne $unregisterWindowProperty -and $unregisterWindowProperty.Value -is [scriptblock]) {
-        $lifecycleParameters.Unregister = $unregisterWindowProperty.Value
-    }
-    $lifecycle = Connect-SnipWindowLifecycle @lifecycleParameters
-    $surfaceState = [pscustomobject]@{ Result = 'UserCancelled'; Published = $false }
-    $surface = [pscustomobject]@{ Window = $window; RequestedResult = 'UserCancelled'; Close = $null }
-    $closeSurface = {
-        param([string]$Result = 'Preempted')
-        $surfaceState.Result = $Result
-        $surface.RequestedResult = $Result
-        if ($window.IsVisible) { $window.Close() }
-    }.GetNewClosure()
-    $surface.Close = $closeSurface
-    $surfaceReadyProperty = $Context.PSObject.Properties['OnSurfaceReady']
-    $surfaceReadyHandler = [EventHandler]{
-        param($sender,$eventArgs)
-        if (-not $surfaceState.Published -and $null -ne $surfaceReadyProperty -and
-            $surfaceReadyProperty.Value -is [scriptblock]) {
-            $surfaceState.Published = $true
-            & $surfaceReadyProperty.Value $surface | Out-Null
-        }
-    }.GetNewClosure()
-    $closeClickHandler = [System.Windows.RoutedEventHandler]{
-        param($sender,$eventArgs)
-        $surfaceState.Result = 'UserCancelled'
-        $window.Close()
-    }.GetNewClosure()
-    $keyHandler = [System.Windows.Input.KeyEventHandler]{
-        param($sender,$eventArgs)
-        if ($eventArgs.Key -eq [System.Windows.Input.Key]::Escape) {
-            $surfaceState.Result = 'UserCancelled'
-            $window.Close()
-            $eventArgs.Handled = $true
-        }
-    }.GetNewClosure()
-    $window.Add_SourceInitialized($surfaceReadyHandler)
-    $window.Add_KeyDown($keyHandler)
-    $closeButton.Add_Click($closeClickHandler)
 
     $kit = [pscustomobject]@{
         Window = $window
-        Lifecycle = $lifecycle
+        Lifecycle = $utility.Lifecycle
         Metadata = $metadata
-        Close = $closeSurface
+        Close = $utility.Surface.Close
     }
-    try {
-        if ($TestAction) {
-            $window.WindowStartupLocation = 'Manual'
-            $window.Left = -10000
-            $window.Top = -10000
-            $window.ShowActivated = $false
-            $window.Show()
-            $window.UpdateLayout()
-            & $TestAction $kit | Out-Null
-            if ($window.IsVisible) { $window.Close() }
-        } else {
-            $window.ShowDialog() | Out-Null
-        }
-    } catch {
-        $surfaceState.Result = 'Failed'
-        throw
-    } finally {
-        try {
-            if ($window.IsVisible) { $window.Close() }
-            $window.Remove_SourceInitialized($surfaceReadyHandler)
-            $window.Remove_KeyDown($keyHandler)
-            $repositoryLink.Remove_RequestNavigate($navigateHandler)
-            $closeButton.Remove_Click($closeClickHandler)
-        } finally {
-            $surfaceClosedProperty = $Context.PSObject.Properties['OnSurfaceClosed']
-            if ($null -ne $surfaceClosedProperty -and
-                $surfaceClosedProperty.Value -is [scriptblock]) {
-                & $surfaceClosedProperty.Value $surfaceState.Result $surface | Out-Null
-            }
-        }
+    Show-SnipUtilityWindow -Utility $utility -Kit $kit -TestAction $TestAction -Detach {
+        $repositoryLink.Remove_RequestNavigate($navigateHandler)
     }
-    $surfaceState.Result
 }
 
 function Clear-SnipWidgetWindow {
@@ -16488,54 +16705,33 @@ function Show-FloatingWidget {
         return $script:WidgetWindow
     }
 
-    $submitProperty = $Context.PSObject.Properties['SubmitRequest']
-    $settingsProperty = $Context.PSObject.Properties['OpenSettings']
-    if ($null -eq $submitProperty -or $submitProperty.Value -isnot [scriptblock]) {
+    $submitRequest = Get-SnipContextService -Context $Context -Name SubmitRequest
+    $openSettings = Get-SnipContextService -Context $Context -Name OpenSettings
+    if ($null -eq $submitRequest) {
         throw [ArgumentException]::new('The widget requires a SubmitRequest service.', 'Context')
     }
-    if ($null -eq $settingsProperty -or $settingsProperty.Value -isnot [scriptblock]) {
+    if ($null -eq $openSettings) {
         throw [ArgumentException]::new('The widget requires an OpenSettings service.', 'Context')
     }
-    $submitRequest = $submitProperty.Value
-    $openSettings = $settingsProperty.Value
-    $topologyProviderProperty = $Context.PSObject.Properties['GetDisplayTopology']
-    $topologyProvider = if ($null -ne $topologyProviderProperty -and
-        $topologyProviderProperty.Value -is [scriptblock]) {
-        $topologyProviderProperty.Value
-    } else {
-        { New-SnipDisplayTopology -MonitorDescriptors @(Get-SnipMonitorDescriptors) }
+    $topologyProvider = Get-SnipContextService -Context $Context -Name GetDisplayTopology -Default {
+        Get-SnipDisplayTopology
     }
-    $pointerProviderProperty = $Context.PSObject.Properties['GetPointerPhysicalPosition']
-    $pointerProvider = if ($null -ne $pointerProviderProperty -and
-        $pointerProviderProperty.Value -is [scriptblock]) {
-        $pointerProviderProperty.Value
-    } else {
-        {
-            $position = [System.Windows.Forms.Control]::MousePosition
-            [pscustomobject]@{ X=[int]$position.X; Y=[int]$position.Y }
-        }
+    $pointerProvider = Get-SnipContextService -Context $Context -Name GetPointerPhysicalPosition -Default {
+        $position = [System.Windows.Forms.Control]::MousePosition
+        [pscustomobject]@{ X=[int]$position.X; Y=[int]$position.Y }
     }
-    $setWidgetPositionProperty = $Context.PSObject.Properties['SetWidgetPosition']
-    $setWidgetPosition = if ($null -ne $setWidgetPositionProperty -and
-        $setWidgetPositionProperty.Value -is [scriptblock]) {
-        $setWidgetPositionProperty.Value
-    } else {
-        {
-            param($hwnd,$bounds)
-            [Native]::SetWindowPos(
-                $hwnd, [IntPtr]::Zero,
-                [int]$bounds.X, [int]$bounds.Y,
-                [int]$bounds.Width, [int]$bounds.Height,
-                [Native]::SWP_NOZORDER -bor [Native]::SWP_NOACTIVATE)
-        }
+    $setWidgetPosition = Get-SnipContextService -Context $Context -Name SetWidgetPosition -Default {
+        param($hwnd,$bounds)
+        [Native]::SetWindowPos(
+            $hwnd, [IntPtr]::Zero,
+            [int]$bounds.X, [int]$bounds.Y,
+            [int]$bounds.Width, [int]$bounds.Height,
+            [Native]::SWP_NOZORDER -bor [Native]::SWP_NOACTIVATE)
     }
 
-    [xml]$xaml = [xml](Get-SnipXamlText -Name 'FloatingWidget')
-    $reader = [System.Xml.XmlNodeReader]::new($xaml)
-    try { $window = [System.Windows.Markup.XamlReader]::Load($reader) }
-    finally { $reader.Dispose() }
-    [void](Initialize-SnipWindowTheme -Window $window)
+    $window = New-SnipXamlWindow -Name FloatingWidget
 
+    Initialize-SnipCaptureNative
     $widgetState = [pscustomobject]@{
         LastAnimationDuration = [timespan]::Zero
         Closed = $false
@@ -16547,27 +16743,62 @@ function Show-FloatingWidget {
         ShownPhysicalBounds = $null
         HiddenPhysicalBounds = $null
         CurrentPhysicalBounds = $null
+        Topology = $null
+        DisplayGeneration = [long]-1
+        PointerRegion = $null
     }
+    # Placement depends only on the topology and on which monitor (or gap, or
+    # outside) the pointer is on, so it is recomputed only when one of those
+    # changes: a display change bumps [SnipCaptureNative]::DisplayGeneration,
+    # and -Reload (explicit reveal / conceal) rereads the topology anyway.
     $refreshWidgetPlacement = {
-        param($PointerPhysicalPosition = $null)
-        $topology = & $topologyProvider
+        param($PointerPhysicalPosition = $null, [bool]$Reload = $true)
+        $generation = [SnipCaptureNative]::DisplayGeneration
+        if ($Reload -or $null -eq $widgetState.Topology -or
+            $generation -ne $widgetState.DisplayGeneration) {
+            $widgetState.Topology = & $topologyProvider
+            $widgetState.DisplayGeneration = $generation
+            $widgetState.PointerRegion = $null
+        }
+        $topology = $widgetState.Topology
         $pointer = if ($null -eq $PointerPhysicalPosition) {
             & $pointerProvider
         } else { $PointerPhysicalPosition }
-        $placement = Get-SnipWidgetPlacement -Topology $topology `
-            -PointerPhysicalPosition $pointer `
-            -LastValidMonitorId $widgetState.LastValidMonitorId
-        $pointerIsOnMonitor = $false
-        foreach ($descriptor in @($topology.Descriptors)) {
-            if ([double]$pointer.X -ge [double]$descriptor.X -and
-                [double]$pointer.X -lt ([double]$descriptor.X + [double]$descriptor.Width) -and
-                [double]$pointer.Y -ge [double]$descriptor.Y -and
-                [double]$pointer.Y -lt ([double]$descriptor.Y + [double]$descriptor.Height)) {
-                $pointerIsOnMonitor = $true
+        $pointerX = [double]$pointer.X
+        $pointerY = [double]$pointer.Y
+        # Region: the index of the monitor under the pointer, -1 in a gap
+        # between monitors, -2 outside the desktop.
+        $region = -1
+        $descriptors = $topology.Descriptors
+        for ($index = 0; $index -lt $descriptors.Count; $index++) {
+            $descriptor = $descriptors[$index]
+            if ($pointerX -ge [double]$descriptor.X -and
+                $pointerX -lt ([double]$descriptor.X + [double]$descriptor.Width) -and
+                $pointerY -ge [double]$descriptor.Y -and
+                $pointerY -lt ([double]$descriptor.Y + [double]$descriptor.Height)) {
+                $region = $index
                 break
             }
         }
+        $pointerIsOnMonitor = $region -ge 0
+        if (-not $pointerIsOnMonitor) {
+            $virtualBounds = $topology.VirtualPhysicalBounds
+            if (-not ($pointerX -ge [double]$virtualBounds.X -and
+                $pointerX -lt ([double]$virtualBounds.X + [double]$virtualBounds.Width) -and
+                $pointerY -ge [double]$virtualBounds.Y -and
+                $pointerY -lt ([double]$virtualBounds.Y + [double]$virtualBounds.Height))) {
+                $region = -2
+            }
+        }
+        if ($null -ne $widgetState.Placement -and $region -eq $widgetState.PointerRegion) {
+            return $widgetState.Placement
+        }
+
+        $placement = Get-SnipWidgetPlacement -Topology $topology `
+            -PointerPhysicalPosition $pointer `
+            -LastValidMonitorId $widgetState.LastValidMonitorId
         if ($pointerIsOnMonitor) { $widgetState.LastValidMonitorId = $placement.MonitorId }
+        $widgetState.PointerRegion = $region
 
         $scaleX = [double]$placement.Monitor.DpiX / 96.0
         $scaleY = [double]$placement.Monitor.DpiY / 96.0
@@ -16653,19 +16884,26 @@ function Show-FloatingWidget {
 
     $timer = [System.Windows.Threading.DispatcherTimer]::new()
     $timer.Interval = [timespan]::FromMilliseconds(150)
+    # Polls the pointer (there is no event for "the pointer reached the top
+    # edge"), and moves the window only when its target changes.
     $timerTickHandler = [EventHandler]{
         param($sender,$eventArgs)
         $position = & $pointerProvider
-        & $refreshWidgetPlacement $position | Out-Null
+        [void](& $refreshWidgetPlacement $position $false)
         $shownBounds = $widgetState.ShownPhysicalBounds
         $workArea = $widgetState.Placement.WorkAreaPhysicalBounds
-        if ([double]$position.Y -le ([double]$workArea.Y + 4.0) -and
+        $target = if ([double]$position.Y -le ([double]$workArea.Y + 4.0) -and
             [double]$position.X -ge [double]$shownBounds.X -and
             [double]$position.X -le ([double]$shownBounds.X + [double]$shownBounds.Width)) {
-            & $reveal
+            $shownBounds
         } elseif (-not $window.IsMouseOver -and
             [double]$position.Y -gt ([double]$shownBounds.Y + [double]$shownBounds.Height + 8.0)) {
-            & $conceal
+            $widgetState.HiddenPhysicalBounds
+        } else { $null }
+        if ($null -ne $target -and
+            -not [object]::ReferenceEquals($target, $widgetState.CurrentPhysicalBounds)) {
+            $widgetState.LastAnimationDuration = [timespan]::Zero
+            & $applyWidgetPosition $target
         }
     }.GetNewClosure()
     $timer.Add_Tick($timerTickHandler)
@@ -16673,16 +16911,8 @@ function Show-FloatingWidget {
         $timerTickHandler.Invoke($timer, [EventArgs]::Empty)
     }.GetNewClosure()
 
-    $lifecycleParameters = @{ Window = $window }
-    $registerWindowProperty = $Context.PSObject.Properties['RegisterWindow']
-    $unregisterWindowProperty = $Context.PSObject.Properties['UnregisterWindow']
-    if ($null -ne $registerWindowProperty -and $registerWindowProperty.Value -is [scriptblock]) {
-        $lifecycleParameters.Register = $registerWindowProperty.Value
-    }
-    if ($null -ne $unregisterWindowProperty -and $unregisterWindowProperty.Value -is [scriptblock]) {
-        $lifecycleParameters.Unregister = $unregisterWindowProperty.Value
-    }
-    $lifecycle = Connect-SnipWindowLifecycle @lifecycleParameters
+    $lifecycle = Connect-SnipWindowLifecycle -Window $window -Context $Context
+    $setWidgetVisible = Get-SnipContextService -Context $Context -Name SetWidgetVisible
     $closedHandler = [EventHandler]{
         param($sender,$eventArgs)
         if ($widgetState.Closed) { return }
@@ -16703,10 +16933,9 @@ function Show-FloatingWidget {
         # already off, or a test harness finishing).
         if (-not $widgetState.SuppressVisibilitySync -and -not (Test-SnipShuttingDown) -and
             [bool]$Context.Settings.WidgetVisible) {
-            $setVisibleProperty = $Context.PSObject.Properties['SetWidgetVisible']
             try {
-                if ($null -ne $setVisibleProperty -and $setVisibleProperty.Value -is [scriptblock]) {
-                    & $setVisibleProperty.Value $false | Out-Null
+                if ($null -ne $setWidgetVisible) {
+                    & $setWidgetVisible $false | Out-Null
                 } else {
                     $Context.Settings.WidgetVisible = $false
                 }
@@ -16756,6 +16985,18 @@ function Show-FloatingWidget {
     $window
 }
 
+# What a hotkey (re)registration reports: it succeeded exactly when a binding
+# is active and no candidate error was recorded.
+function New-SnipHotkeyResult {
+    param($ActiveBinding, $CandidateError, $RollbackError)
+    [pscustomobject]@{
+        Success = $null -ne $ActiveBinding -and $null -eq $CandidateError
+        ActiveBinding = $ActiveBinding
+        CandidateError = $CandidateError
+        RollbackError = $RollbackError
+    }
+}
+
 function Register-SnipHotkeyBinding {
     [CmdletBinding()]
     param(
@@ -16785,12 +17026,8 @@ function Register-SnipHotkeyBinding {
         $candidateError = $_.Exception.Message
     }
 
-    [pscustomobject]@{
-        Success = $null -ne $activeBinding
-        ActiveBinding = $activeBinding
-        CandidateError = $candidateError
-        RollbackError = $null
-    }
+    New-SnipHotkeyResult -ActiveBinding $activeBinding `
+        -CandidateError $candidateError -RollbackError $null
 }
 
 function Set-SnipHotkeyBinding {
@@ -16806,6 +17043,14 @@ function Set-SnipHotkeyBinding {
     $hwndProperty = $Context.PSObject.Properties['Hwnd']
     if ($null -ne $hwndProperty -and $null -ne $hwndProperty.Value) {
         $hwnd = [IntPtr]$hwndProperty.Value
+    }
+    # Failures are logged beside the settings file; a context without one
+    # logs to the default diagnostics path.
+    $diagPath = $null
+    $settingsPathProperty = $Context.PSObject.Properties['SettingsPath']
+    if ($null -ne $settingsPathProperty -and
+        -not [string]::IsNullOrWhiteSpace([string]$settingsPathProperty.Value)) {
+        $diagPath = Join-Path (Split-Path $settingsPathProperty.Value -Parent) 'logs\snipit.log'
     }
 
     $previousBinding = $null
@@ -16828,12 +17073,8 @@ function Set-SnipHotkeyBinding {
             throw [ArgumentException]::new('The hotkey definition is not supported.')
         }
     } catch {
-        return [pscustomobject]@{
-            Success = $false
-            ActiveBinding = $previousBinding
-            CandidateError = $_.Exception.Message
-            RollbackError = $null
-        }
+        return New-SnipHotkeyResult -ActiveBinding $previousBinding `
+            -CandidateError $_.Exception.Message -RollbackError $null
     }
 
     if ($null -ne $previousBinding) {
@@ -16842,12 +17083,8 @@ function Set-SnipHotkeyBinding {
                 throw [InvalidOperationException]::new('Could not unregister the active hotkey.')
             }
         } catch {
-            return [pscustomobject]@{
-                Success = $false
-                ActiveBinding = $previousBinding
-                CandidateError = $_.Exception.Message
-                RollbackError = $null
-            }
+            return New-SnipHotkeyResult -ActiveBinding $previousBinding `
+                -CandidateError $_.Exception.Message -RollbackError $null
         }
     }
 
@@ -16868,22 +17105,12 @@ function Set-SnipHotkeyBinding {
             $Context.RegisteredHotkey = $null
         }
 
-        $diagPath = $null
-        $settingsPathProperty = $Context.PSObject.Properties['SettingsPath']
-        if ($null -ne $settingsPathProperty -and
-            -not [string]::IsNullOrWhiteSpace([string]$settingsPathProperty.Value)) {
-            $diagPath = Join-Path (Split-Path $settingsPathProperty.Value -Parent) 'logs\snipit.log'
-        }
         $message = "Hotkey replacement failed: $candidateError"
         if ($rollbackError) { $message += " Rollback failed: $rollbackError" }
         Write-SnipDiag -Message $message -Path $diagPath
 
-        return [pscustomobject]@{
-            Success = $false
-            ActiveBinding = $activeBinding
-            CandidateError = $candidateError
-            RollbackError = $rollbackError
-        }
+        return New-SnipHotkeyResult -ActiveBinding $activeBinding `
+            -CandidateError $candidateError -RollbackError $rollbackError
     }
 
     $updatedSettings = [pscustomobject][ordered]@{
@@ -16931,26 +17158,17 @@ function Set-SnipHotkeyBinding {
                 $activeBinding = $null
             }
         }
-        $diagPath = Join-Path (Split-Path $Context.SettingsPath -Parent) 'logs\snipit.log'
         $message = "Hotkey persistence failed: $candidateError"
         if ($rollbackError) { $message += " Rollback failed: $rollbackError" }
         Write-SnipDiag -Message $message -Path $diagPath
-        return [pscustomobject]@{
-            Success = $false
-            ActiveBinding = $activeBinding
-            CandidateError = $candidateError
-            RollbackError = $rollbackError
-        }
+        return New-SnipHotkeyResult -ActiveBinding $activeBinding `
+            -CandidateError $candidateError -RollbackError $rollbackError
     }
 
     $Context.Settings.Hotkey = $candidateBinding
     $Context.RegisteredHotkey = $candidateBinding
-    [pscustomobject]@{
-        Success = $true
-        ActiveBinding = $candidateBinding
-        CandidateError = $null
-        RollbackError = $null
-    }
+    New-SnipHotkeyResult -ActiveBinding $candidateBinding `
+        -CandidateError $null -RollbackError $null
 }
 
 # One factory for every Display submenu entry, so the items seeded when the menu
@@ -16984,294 +17202,21 @@ function New-SnipDisplayMenuItem {
     $item
 }
 
-# A ProfessionalColorTable that answers every menu colour from the palette
-# above. The base class is WinForms, so it is compiled on first use rather than
-# declared as a PowerShell class, which would need the assembly at parse time.
-function New-SnipTrayColorTable {
-    [CmdletBinding()]
-    param($Palette = (Get-SnipTrayMenuPalette))
-
-    if ($null -eq ('SnipTrayColorTable' -as [type])) {
-        $source = @'
-using System;
-using System.Drawing;
-using System.Drawing.Drawing2D;
-using System.Drawing.Imaging;
-using System.Windows.Forms;
-
-public class SnipTrayColorTable : ProfessionalColorTable
-{
-    private readonly Color surface, hover, hoverBorder, edge, separator, check;
-
-    public SnipTrayColorTable(Color surface, Color hover, Color hoverBorder,
-        Color edge, Color separator, Color check)
-    {
-        this.surface = surface; this.hover = hover; this.hoverBorder = hoverBorder;
-        this.edge = edge; this.separator = separator; this.check = check;
-        UseSystemColors = false;
-    }
-
-    public override Color ToolStripDropDownBackground { get { return surface; } }
-    public override Color MenuBorder { get { return edge; } }
-    public override Color MenuItemBorder { get { return hoverBorder; } }
-    public override Color MenuItemSelected { get { return hover; } }
-    public override Color MenuItemSelectedGradientBegin { get { return hover; } }
-    public override Color MenuItemSelectedGradientEnd { get { return hover; } }
-    public override Color MenuItemPressedGradientBegin { get { return hover; } }
-    public override Color MenuItemPressedGradientMiddle { get { return hover; } }
-    public override Color MenuItemPressedGradientEnd { get { return hover; } }
-    public override Color ImageMarginGradientBegin { get { return surface; } }
-    public override Color ImageMarginGradientMiddle { get { return surface; } }
-    public override Color ImageMarginGradientEnd { get { return surface; } }
-    public override Color SeparatorDark { get { return separator; } }
-    public override Color SeparatorLight { get { return separator; } }
-    public override Color CheckBackground { get { return check; } }
-    public override Color CheckSelectedBackground { get { return check; } }
-    public override Color CheckPressedBackground { get { return check; } }
-    public override Color ToolStripBorder { get { return edge; } }
-}
-
-// The menu's own painting, on top of the stock professional renderer: a
-// rounded hover row, one hairline separator, the shortcut in tertiary ink, no
-// image-margin gutter line. On .NET 9 the stock renderer takes the dark system
-// highlight (a Windows-blue #2E3F56) for the hovered row whatever the colour
-// table says, so the row is drawn here from the table's own two colours.
-public class SnipTrayRenderer : ToolStripProfessionalRenderer
-{
-    private readonly Color iconInk, shortcutInk, accent;
-
-    public SnipTrayRenderer(ProfessionalColorTable table, Color iconInk,
-        Color shortcutInk, Color accent) : base(table)
-    {
-        this.iconInk = iconInk; this.shortcutInk = shortcutInk; this.accent = accent;
-    }
-
-    private static float ScaleOf(Graphics g) { return g.DpiX / 96f; }
-
-    private static GraphicsPath Round(Rectangle r, float radius)
-    {
-        float d = radius * 2f;
-        GraphicsPath path = new GraphicsPath();
-        path.AddArc(r.X, r.Y, d, d, 180, 90);
-        path.AddArc(r.Right - d, r.Y, d, d, 270, 90);
-        path.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
-        path.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
-        path.CloseFigure();
-        return path;
-    }
-
-    // The surface is the margin: nothing of the classic gutter line.
-    protected override void OnRenderImageMargin(ToolStripRenderEventArgs e) { }
-
-    protected override void OnRenderMenuItemBackground(ToolStripItemRenderEventArgs e)
-    {
-        ToolStripItem item = e.Item;
-        if (!item.IsOnDropDown || !item.Enabled || !(item.Selected || item.Pressed))
-        {
-            base.OnRenderMenuItemBackground(e);
-            return;
-        }
-        float scale = ScaleOf(e.Graphics);
-        int inset = (int)Math.Round(2 * scale);
-        Rectangle row = new Rectangle(inset, 0, item.Width - 2 * inset - 1, item.Height - 1);
-        SmoothingMode previous = e.Graphics.SmoothingMode;
-        e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-        using (GraphicsPath path = Round(row, 5 * scale))
-        using (SolidBrush fill = new SolidBrush(ColorTable.MenuItemSelected))
-        using (Pen border = new Pen(ColorTable.MenuItemBorder))
-        {
-            e.Graphics.FillPath(fill, path);
-            e.Graphics.DrawPath(border, path);
-        }
-        e.Graphics.SmoothingMode = previous;
-    }
-
-    protected override void OnRenderSeparator(ToolStripSeparatorRenderEventArgs e)
-    {
-        if (!e.Item.IsOnDropDown) { base.OnRenderSeparator(e); return; }
-        float scale = ScaleOf(e.Graphics);
-        int inset = (int)Math.Round(8 * scale);
-        int y = e.Item.Height / 2;
-        using (Pen line = new Pen(ColorTable.SeparatorDark))
-            e.Graphics.DrawLine(line, inset, y, e.Item.Width - inset, y);
-    }
-
-    // A ticked item keeps its icon and gains a dim-cyan plate with a cyan edge.
-    protected override void OnRenderItemCheck(ToolStripItemImageRenderEventArgs e)
-    {
-        if (e.Item.Image == null) { base.OnRenderItemCheck(e); return; }
-        Rectangle plate = e.ImageRectangle;
-        plate.Inflate(2, 2);
-        SmoothingMode previous = e.Graphics.SmoothingMode;
-        e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-        using (GraphicsPath path = Round(plate, 4 * ScaleOf(e.Graphics)))
-        using (SolidBrush fill = new SolidBrush(ColorTable.CheckBackground))
-        using (Pen edge = new Pen(accent))
-        {
-            e.Graphics.FillPath(fill, path);
-            e.Graphics.DrawPath(edge, path);
-        }
-        e.Graphics.SmoothingMode = previous;
-    }
-
-    protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e)
-    {
-        ToolStripMenuItem item = e.Item as ToolStripMenuItem;
-        if (item != null && item.IsOnDropDown && item.Enabled &&
-            !string.IsNullOrEmpty(item.ShortcutKeyDisplayString) &&
-            e.Text == item.ShortcutKeyDisplayString)
-        {
-            e.TextColor = shortcutInk;
-        }
-        base.OnRenderItemText(e);
-    }
-
-    protected override void OnRenderArrow(ToolStripArrowRenderEventArgs e)
-    {
-        e.ArrowColor = iconInk;
-        base.OnRenderArrow(e);
-    }
-}
-
-// The menu's line icons: 16-unit grid, 1.5 stroke, round caps and joins, the
-// same drawing style as the editor's rail. Drawn at the menu's scale so they
-// stay crisp, never stretched from a smaller bitmap.
-public static class SnipTrayIcons
-{
-    private static GraphicsPath RoundRect(float x, float y, float w, float h, float r)
-    {
-        float d = r * 2f;
-        GraphicsPath p = new GraphicsPath();
-        p.AddArc(x, y, d, d, 180, 90);
-        p.AddArc(x + w - d, y, d, d, 270, 90);
-        p.AddArc(x + w - d, y + h - d, d, d, 0, 90);
-        p.AddArc(x, y + h - d, d, d, 90, 90);
-        p.CloseFigure();
-        return p;
-    }
-
-    public static Bitmap Draw(string name, int size, Color ink)
-    {
-        Bitmap bitmap = new Bitmap(size, size, PixelFormat.Format32bppArgb);
-        using (Graphics g = Graphics.FromImage(bitmap))
-        using (Pen pen = new Pen(ink, 1.5f))
-        using (SolidBrush dot = new SolidBrush(ink))
-        {
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            g.PixelOffsetMode = PixelOffsetMode.HighQuality;
-            g.ScaleTransform(size / 16f, size / 16f);
-            pen.StartCap = LineCap.Round; pen.EndCap = LineCap.Round;
-            pen.LineJoin = LineJoin.Round;
-            switch (name)
-            {
-                case "smart":
-                    g.DrawLines(pen, new PointF[] { new PointF(2.5f, 6f), new PointF(2.5f, 2.5f), new PointF(6f, 2.5f) });
-                    g.DrawLines(pen, new PointF[] { new PointF(10f, 2.5f), new PointF(13.5f, 2.5f), new PointF(13.5f, 6f) });
-                    g.DrawLines(pen, new PointF[] { new PointF(13.5f, 10f), new PointF(13.5f, 13.5f), new PointF(10f, 13.5f) });
-                    g.DrawLines(pen, new PointF[] { new PointF(6f, 13.5f), new PointF(2.5f, 13.5f), new PointF(2.5f, 10f) });
-                    g.FillEllipse(dot, 6.6f, 6.6f, 2.8f, 2.8f);
-                    break;
-                case "full":
-                case "display":
-                    using (GraphicsPath screen = RoundRect(1.75f, 2.5f, 12.5f, 8.75f, 1.5f)) g.DrawPath(pen, screen);
-                    g.DrawLine(pen, 8f, 11.25f, 8f, 13.5f);
-                    g.DrawLine(pen, 5f, 13.5f, 11f, 13.5f);
-                    if (name == "display") g.DrawLine(pen, 8f, 2.5f, 8f, 11.25f);
-                    break;
-                case "window":
-                    using (GraphicsPath frame = RoundRect(2f, 2.75f, 12f, 10.5f, 1.5f)) g.DrawPath(pen, frame);
-                    g.DrawLine(pen, 2f, 6.25f, 14f, 6.25f);
-                    break;
-                case "delay":
-                    g.DrawEllipse(pen, 2f, 2f, 12f, 12f);
-                    g.DrawLines(pen, new PointF[] { new PointF(8f, 4.75f), new PointF(8f, 8f), new PointF(10.25f, 9.5f) });
-                    break;
-                case "settings":
-                    PointF[] gear = new PointF[32];
-                    for (int i = 0; i < 8; i++)
-                    {
-                        double centre = i * Math.PI / 4.0;
-                        double[] offset = { -0.30, -0.17, 0.17, 0.30 };
-                        float[] radius = { 5.0f, 7.0f, 7.0f, 5.0f };
-                        for (int k = 0; k < 4; k++)
-                            gear[i * 4 + k] = new PointF(
-                                8f + radius[k] * (float)Math.Cos(centre + offset[k]),
-                                8f + radius[k] * (float)Math.Sin(centre + offset[k]));
-                    }
-                    g.DrawPolygon(pen, gear);
-                    g.DrawEllipse(pen, 6.25f, 6.25f, 3.5f, 3.5f);
-                    break;
-                case "widget":
-                    using (GraphicsPath bar = RoundRect(2f, 2.5f, 12f, 4.5f, 1.25f)) g.DrawPath(pen, bar);
-                    g.DrawLines(pen, new PointF[] { new PointF(5.5f, 10f), new PointF(8f, 12.5f), new PointF(10.5f, 10f) });
-                    break;
-                case "folder":
-                    g.DrawPolygon(pen, new PointF[] {
-                        new PointF(2f, 3.5f), new PointF(6f, 3.5f), new PointF(7.5f, 5.25f),
-                        new PointF(14f, 5.25f), new PointF(14f, 12.5f), new PointF(2f, 12.5f) });
-                    break;
-                case "about":
-                    g.DrawEllipse(pen, 2f, 2f, 12f, 12f);
-                    g.DrawLine(pen, 8f, 7.25f, 8f, 11f);
-                    g.FillEllipse(dot, 7.1f, 4.4f, 1.8f, 1.8f);
-                    break;
-                case "uninstall":
-                    g.DrawLine(pen, 2.5f, 4.5f, 13.5f, 4.5f);
-                    g.DrawLines(pen, new PointF[] { new PointF(6f, 4.5f), new PointF(6f, 2.5f), new PointF(10f, 2.5f), new PointF(10f, 4.5f) });
-                    g.DrawLines(pen, new PointF[] { new PointF(4f, 6.5f), new PointF(4.6f, 13.5f), new PointF(11.4f, 13.5f), new PointF(12f, 6.5f) });
-                    break;
-                case "exit":
-                    g.DrawLine(pen, 4f, 4f, 12f, 12f);
-                    g.DrawLine(pen, 12f, 4f, 4f, 12f);
-                    break;
-                default:
-                    bitmap.Dispose();
-                    return null;
-            }
-        }
-        return bitmap;
-    }
-}
-'@
-        # .NET 9 splits WinForms and System.Drawing across several assemblies;
-        # reference each by resolving a type that lives in it.
-        $refs = @(
-            [System.Windows.Forms.Form].Assembly.Location,
-            [System.Windows.Forms.ProfessionalColorTable].Assembly.Location,
-            [System.ComponentModel.Component].Assembly.Location,
-            [System.Drawing.Bitmap].Assembly.Location,
-            [System.Drawing.Color].Assembly.Location
-        )
-        # The icon painter draws with Graphics, whose implementation .NET 9+
-        # moved into the private GDI+ assemblies; the compiler needs them too.
-        foreach ($privateAssembly in 'System.Private.Windows.GdiPlus', 'System.Private.Windows.Core') {
-            try { $refs += [System.Reflection.Assembly]::Load($privateAssembly).Location } catch {}
-        }
-        $refs = $refs | Sort-Object -Unique
-        Add-Type -TypeDefinition $source -ReferencedAssemblies $refs
-    }
-
-    $toColor = {
-        param([string]$Hex)
-        $channels = Get-SnipColorChannels -Color $Hex
-        [System.Drawing.Color]::FromArgb(255, $channels.R, $channels.G, $channels.B)
-    }
-    New-Object SnipTrayColorTable (& $toColor $Palette.Surface), (& $toColor $Palette.Hover),
-        (& $toColor $Palette.HoverBorder), (& $toColor $Palette.Edge),
-        (& $toColor $Palette.Separator), (& $toColor $Palette.Check)
-}
-
-# The renderer that paints with the table above.
+# The tray menu's renderer, painting with a ProfessionalColorTable that answers
+# every menu colour from the palette above. The C# lives in the Native code
+# region (SnipTrayPaintingSource).
 function New-SnipTrayRenderer {
     [CmdletBinding()]
     param($Palette = (Get-SnipTrayMenuPalette))
 
-    $table = New-SnipTrayColorTable -Palette $Palette
     $toColor = {
         param([string]$Hex)
         $channels = Get-SnipColorChannels -Color $Hex
         [System.Drawing.Color]::FromArgb(255, $channels.R, $channels.G, $channels.B)
     }
+    $table = New-Object SnipTrayColorTable (& $toColor $Palette.Surface), (& $toColor $Palette.Hover),
+        (& $toColor $Palette.HoverBorder), (& $toColor $Palette.Edge),
+        (& $toColor $Palette.Separator), (& $toColor $Palette.Check)
     New-Object SnipTrayRenderer $table, (& $toColor $Palette.Icon), (& $toColor $Palette.Shortcut),
         (& $toColor (Get-SnipDarkroomPalette).Accent)
 }
@@ -17285,14 +17230,10 @@ function New-SnipTrayRenderer {
 # are 28 px, the shortcut sits right-aligned in tertiary ink, the icons are the
 # editor's 1.5 px line style drawn at the menu's own scale. High Contrast keeps
 # the stock renderer and the system colours, and draws no icons.
-# -ThemeMode is recorded on the menu's Tag for the suite (the tray rebuilds its
-# menu per open) but nothing is painted from it.
 function New-SnipTrayMenu {
     [CmdletBinding()]
     param(
-        [Parameter(Mandatory)] $Context,
-        [ValidateSet('Light','Dark')]
-        [string]$ThemeMode = 'Dark'
+        [Parameter(Mandatory)] $Context
     )
 
     foreach ($requiredService in 'SubmitRequest','OpenSettings','OpenAbout','Exit') {
@@ -17349,38 +17290,37 @@ function New-SnipTrayMenu {
         -not [string]::IsNullOrWhiteSpace([string]$activeShortcutProperty.Value)) {
         [string]$activeShortcutProperty.Value
     } else { 'Unavailable' }
+    # One row of the menu, named -Key; its click handler, when it has one, is
+    # also kept in the menu's Handlers.
+    $addItem = {
+        param([string]$Key, [string]$Text, [scriptblock]$OnClick)
+        $item = [System.Windows.Forms.ToolStripMenuItem]::new($Text)
+        $item.Name = $Key
+        if ($null -ne $OnClick) {
+            $handler = [EventHandler]$OnClick
+            $item.Add_Click($handler)
+            $handlerList.Add($handler)
+        }
+        $items[$Key] = $item
+        [void]$menu.Items.Add($item)
+    }
 
+    & $addItem Smart 'Smart capture' {
+        param($sender,$eventArgs) & $submitRequest 'Smart' ([timespan]::Zero) | Out-Null
+    }.GetNewClosure()
     # The shortcut is its own right-aligned column, not part of the label; the
     # accessible name still carries it.
-    $items.Smart = [System.Windows.Forms.ToolStripMenuItem]::new('Smart capture')
-    $items.Smart.Name = 'Smart'
     $items.Smart.AccessibleName = "Smart capture ($activeShortcut)"
     if ($activeShortcut -ne 'Unavailable') { $items.Smart.ShortcutKeyDisplayString = $activeShortcut }
-    $smartClick = [EventHandler]{ param($sender,$eventArgs) & $submitRequest 'Smart' ([timespan]::Zero) | Out-Null }.GetNewClosure()
-    $items.Smart.Add_Click($smartClick); $handlerList.Add($smartClick)
-    [void]$menu.Items.Add($items.Smart)
-
-    $items.Full = [System.Windows.Forms.ToolStripMenuItem]::new('Full desktop')
-    $items.Full.Name = 'Full'
-    $fullClick = [EventHandler]{ param($sender,$eventArgs) & $submitRequest 'Full' ([timespan]::Zero) | Out-Null }.GetNewClosure()
-    $items.Full.Add_Click($fullClick); $handlerList.Add($fullClick)
-    [void]$menu.Items.Add($items.Full)
-
-    $items.Window = [System.Windows.Forms.ToolStripMenuItem]::new('Active window')
-    $items.Window.Name = 'Window'
-    $windowClick = [EventHandler]{ param($sender,$eventArgs) & $submitRequest 'Window' ([timespan]::Zero) | Out-Null }.GetNewClosure()
-    $items.Window.Add_Click($windowClick); $handlerList.Add($windowClick)
-    [void]$menu.Items.Add($items.Window)
-
-    $items.Display = [System.Windows.Forms.ToolStripMenuItem]::new('Display')
-    $items.Display.Name = 'Display'
-    [void]$menu.Items.Add($items.Display)
-    $topologyProviderProperty = $Context.PSObject.Properties['GetDisplayTopology']
-    $displayTopologyProvider = if ($null -ne $topologyProviderProperty -and
-        $topologyProviderProperty.Value -is [scriptblock]) {
-        $topologyProviderProperty.Value
-    } else {
-        { New-SnipDisplayTopology -MonitorDescriptors @(Get-SnipMonitorDescriptors) }
+    & $addItem Full 'Full screen' {
+        param($sender,$eventArgs) & $submitRequest 'Full' ([timespan]::Zero) | Out-Null
+    }.GetNewClosure()
+    & $addItem Window 'Active window' {
+        param($sender,$eventArgs) & $submitRequest 'Window' ([timespan]::Zero) | Out-Null
+    }.GetNewClosure()
+    & $addItem Display 'Display'
+    $displayTopologyProvider = Get-SnipContextService -Context $Context -Name GetDisplayTopology -Default {
+        Get-SnipDisplayTopology
     }
     $displayChildHandlers = [System.Collections.Generic.List[object]]::new()
     $clearDisplayItems = {
@@ -17398,9 +17338,8 @@ function New-SnipTrayMenu {
     }.GetNewClosure()
     $rebuildDisplayItems = {
         & $clearDisplayItems
-        # Enumeration is hardware-facing and now runs during construction too, so
-        # a failing provider must degrade to the placeholder rather than take the
-        # whole tray menu down with it.
+        # Enumeration is hardware-facing, so a failing provider must degrade to
+        # the placeholder rather than take the whole tray menu down with it.
         $descriptors = @()
         try {
             $topology = & $displayTopologyProvider
@@ -17416,24 +17355,28 @@ function New-SnipTrayMenu {
             [void]$items.Display.DropDownItems.Add($displayItem)
         }
     }.GetNewClosure()
-    # Seed the submenu now. WinForms gates both the submenu arrow and the whole
-    # open path on HasDropDownItems, so a Display item added with an empty
-    # DropDownItems collection never raises DropDownOpening and can never open:
-    # populating it only from that event left the submenu permanently dead.
-    & $rebuildDisplayItems
+    # Seed the submenu with a disabled stand-in row. WinForms gates both the
+    # submenu arrow and the whole open path on HasDropDownItems, so a Display
+    # item with an empty DropDownItems collection never raises DropDownOpening
+    # and can never open. The real rows need the monitor topology, whose EDID
+    # name lookup is a WMI query of a few hundred milliseconds, so they are
+    # only built when the submenu opens -- before it is shown, so the stand-in
+    # is never seen -- and not every time the menu is constructed.
+    [void]$items.Display.DropDownItems.Add((New-SnipDisplayMenuItem -SubmitRequest $submitRequest `
+        -Model ([pscustomobject]@{ Name = 'Display_Pending'; Text = 'Finding displays'
+            MonitorId = ''; Enabled = $false; IsPlaceholder = $true })))
     $displayOpeningHandler = [EventHandler]{
         param($sender,$eventArgs)
         & $rebuildDisplayItems
     }.GetNewClosure()
-    # Still rebuilt on every open, so hot-plugged or removed monitors show up.
+    # Rebuilt on every open, so hot-plugged or removed monitors show up.
     $items.Display.Add_DropDownOpening($displayOpeningHandler)
 
     $items.Separator1 = [System.Windows.Forms.ToolStripSeparator]::new()
     $items.Separator1.Name = 'Separator1'
     [void]$menu.Items.Add($items.Separator1)
 
-    $items.Delay = [System.Windows.Forms.ToolStripMenuItem]::new('Delay capture')
-    $items.Delay.Name = 'Delay'
+    & $addItem Delay 'Delay capture'
     foreach ($delaySpec in @(
         [pscustomobject]@{ Text='Smart in 3 seconds'; Mode='Smart'; Seconds=3 },
         [pscustomobject]@{ Text='Smart in 5 seconds'; Mode='Smart'; Seconds=5 },
@@ -17450,70 +17393,41 @@ function New-SnipTrayMenu {
         $handlerList.Add($delayClick)
         [void]$items.Delay.DropDownItems.Add($delayItem)
     }
-    [void]$menu.Items.Add($items.Delay)
 
-    $items.Settings = [System.Windows.Forms.ToolStripMenuItem]::new('Settings')
-    $items.Settings.Name = 'Settings'
-    $settingsClick = [EventHandler]{ param($sender,$eventArgs) & $openSettings | Out-Null }.GetNewClosure()
-    $items.Settings.Add_Click($settingsClick); $handlerList.Add($settingsClick)
-    [void]$menu.Items.Add($items.Settings)
-
-    $items.Widget = [System.Windows.Forms.ToolStripMenuItem]::new('Edge-reveal widget')
-    $items.Widget.Name = 'Widget'
-    $items.Widget.CheckOnClick = $true
-    $items.Widget.Checked = [bool]$Context.Settings.WidgetVisible
-    $toggleWidgetProperty = $Context.PSObject.Properties['SetWidgetVisible']
-    $widgetClick = [EventHandler]{
+    & $addItem Settings 'Settings' {
+        param($sender,$eventArgs) & $openSettings | Out-Null
+    }.GetNewClosure()
+    $setWidgetVisible = Get-SnipContextService -Context $Context -Name SetWidgetVisible
+    & $addItem Widget 'Edge-reveal widget' {
         param($sender,$eventArgs)
         $visible = [bool]$sender.Checked
-        if ($null -ne $toggleWidgetProperty -and $toggleWidgetProperty.Value -is [scriptblock]) {
-            & $toggleWidgetProperty.Value $visible | Out-Null
+        if ($null -ne $setWidgetVisible) {
+            & $setWidgetVisible $visible | Out-Null
         } else {
             $Context.Settings.WidgetVisible = $visible
         }
     }.GetNewClosure()
-    $items.Widget.Add_Click($widgetClick); $handlerList.Add($widgetClick)
-    [void]$menu.Items.Add($items.Widget)
-
-    $items.OpenFolder = [System.Windows.Forms.ToolStripMenuItem]::new('Open snips folder')
-    $items.OpenFolder.Name = 'OpenFolder'
-    $openFolderProperty = $Context.PSObject.Properties['OpenFolder']
-    $openFolderClick = [EventHandler]{
-        param($sender,$eventArgs)
-        if ($null -ne $openFolderProperty -and $openFolderProperty.Value -is [scriptblock]) {
-            & $openFolderProperty.Value | Out-Null
-        }
+    $items.Widget.CheckOnClick = $true
+    $items.Widget.Checked = [bool]$Context.Settings.WidgetVisible
+    $openFolder = Get-SnipContextService -Context $Context -Name OpenFolder
+    & $addItem OpenFolder 'Open snips folder' {
+        param($sender,$eventArgs) if ($null -ne $openFolder) { & $openFolder | Out-Null }
     }.GetNewClosure()
-    $items.OpenFolder.Add_Click($openFolderClick); $handlerList.Add($openFolderClick)
-    [void]$menu.Items.Add($items.OpenFolder)
 
     $items.Separator2 = [System.Windows.Forms.ToolStripSeparator]::new()
     $items.Separator2.Name = 'Separator2'
     [void]$menu.Items.Add($items.Separator2)
 
-    $items.About = [System.Windows.Forms.ToolStripMenuItem]::new('About SnipIT')
-    $items.About.Name = 'About'
-    $aboutClick = [EventHandler]{ param($sender,$eventArgs) & $openAbout | Out-Null }.GetNewClosure()
-    $items.About.Add_Click($aboutClick); $handlerList.Add($aboutClick)
-    [void]$menu.Items.Add($items.About)
-
-    $items.Uninstall = [System.Windows.Forms.ToolStripMenuItem]::new('Uninstall')
-    $items.Uninstall.Name = 'Uninstall'
-    $uninstallProperty = $Context.PSObject.Properties['Uninstall']
-    $uninstallClick = [EventHandler]{
-        param($sender,$eventArgs)
-        if ($null -ne $uninstallProperty -and $uninstallProperty.Value -is [scriptblock]) {
-            & $uninstallProperty.Value | Out-Null
-        }
+    & $addItem About 'About SnipIT' {
+        param($sender,$eventArgs) & $openAbout | Out-Null
     }.GetNewClosure()
-    $items.Uninstall.Add_Click($uninstallClick); $handlerList.Add($uninstallClick)
-    [void]$menu.Items.Add($items.Uninstall)
-
-    $items.Exit = [System.Windows.Forms.ToolStripMenuItem]::new('Exit')
-    $items.Exit.Name = 'Exit'
-    $exitClick = [EventHandler]{ param($sender,$eventArgs) & $exitApplication | Out-Null }.GetNewClosure()
-    $items.Exit.Add_Click($exitClick); $handlerList.Add($exitClick)
-    [void]$menu.Items.Add($items.Exit)
+    $uninstall = Get-SnipContextService -Context $Context -Name Uninstall
+    & $addItem Uninstall 'Uninstall' {
+        param($sender,$eventArgs) if ($null -ne $uninstall) { & $uninstall | Out-Null }
+    }.GetNewClosure()
+    & $addItem Exit 'Exit' {
+        param($sender,$eventArgs) & $exitApplication | Out-Null
+    }.GetNewClosure()
 
     # Line icons and 28 px rows. The bitmaps belong to the menu and are released
     # with it (the Disposed handler below).
@@ -17539,12 +17453,8 @@ function New-SnipTrayMenu {
         }
     }
 
-    $registerWindowProperty = $Context.PSObject.Properties['RegisterWindow']
-    $unregisterWindowProperty = $Context.PSObject.Properties['UnregisterWindow']
-    $registerMenuWindow = if ($null -ne $registerWindowProperty -and
-        $registerWindowProperty.Value -is [scriptblock]) { $registerWindowProperty.Value } else { $null }
-    $unregisterMenuWindow = if ($null -ne $unregisterWindowProperty -and
-        $unregisterWindowProperty.Value -is [scriptblock]) { $unregisterWindowProperty.Value } else { $null }
+    $registerMenuWindow = Get-SnipContextService -Context $Context -Name RegisterWindow
+    $unregisterMenuWindow = Get-SnipContextService -Context $Context -Name UnregisterWindow
     $dropDownLifecycles = [System.Collections.Generic.List[object]]::new()
     $connectDropDownLifecycle = {
         param([Parameter(Mandatory)] [System.Windows.Forms.ToolStripDropDown]$DropDown)
@@ -17636,7 +17546,6 @@ function New-SnipTrayMenu {
     $rootWindowState = $dropDownLifecycles[0]
 
     $state = [pscustomobject]@{
-        ThemeMode = $ThemeMode
         OwnerDrawn = $false
         PrimaryOrder = [string[]]@('Smart','Full','Window','Display','Settings','About','Exit')
         Order = [string[]]@(
@@ -17672,9 +17581,11 @@ $hotkeyForm = $null
 
 $tray = $null
 
-$menu = $null
+$utilityState = $null
 
 $trayDoubleClickHandler = $null
+
+$trayMouseDownHandler = $null
 
 $hkWin = $null
 
@@ -17730,41 +17641,6 @@ $hotkeyForm.StartPosition = 'Manual'
 $hotkeyForm.Location = New-Object System.Drawing.Point -2000, -2000
 
 $HOTKEY_SMART = 1
-
-$WM_HOTKEY = 0x0312
-
-if (-not ('HotkeyWindow' -as [type])) {
-    $nativeWindowSrc = @'
-using System;
-using System.Windows.Forms;
-public class HotkeyWindow : NativeWindow {
-    public Action<int> Callback;
-    private Control sync;
-    public HotkeyWindow(Form host) {
-        sync = host;
-        AssignHandle(host.Handle);
-    }
-    protected override void WndProc(ref Message m) {
-        if (m.Msg == 0x0312 && Callback != null && sync != null && sync.IsHandleCreated) {
-            int id = (int)m.WParam;
-            Action<int> cb = Callback;
-            sync.BeginInvoke(new Action(delegate { cb(id); }));
-        }
-        base.WndProc(ref m);
-    }
-}
-'@
-    # .NET 9 splits WinForms across multiple assemblies. Reference each by
-    # resolving a type that lives in it.
-    $refs = @(
-        [System.Windows.Forms.Form].Assembly.Location,        # System.Windows.Forms
-        [System.Windows.Forms.Message].Assembly.Location,     # System.Windows.Forms.Primitives
-        [System.ComponentModel.Component].Assembly.Location,  # System.ComponentModel.Primitives
-        [System.Drawing.Bitmap].Assembly.Location,            # System.Drawing.Common
-        [System.Drawing.Color].Assembly.Location              # System.Drawing.Primitives
-    ) | Sort-Object -Unique
-    Add-Type -TypeDefinition $nativeWindowSrc -ReferencedAssemblies $refs
-}
 
 $hotkeyForm.CreateControl()
 
@@ -17869,7 +17745,7 @@ $submitUtilityRequest = {
 }.GetNewClosure()
 
 $getDisplayTopology = {
-    New-SnipDisplayTopology -MonitorDescriptors @(Get-SnipMonitorDescriptors)
+    Get-SnipDisplayTopology
 }.GetNewClosure()
 
 $getPointerPhysicalPosition = {
@@ -17977,7 +17853,7 @@ $exitApplication = {
 
 $uninstallApplication = {
     $response = [System.Windows.Forms.MessageBox]::Show(
-        'Remove SnipIT shortcuts and AppData folder?',
+        'Remove SnipIT shortcuts and its AppData folder? The script file itself is not deleted.',
         'Uninstall SnipIT', 'YesNo', 'Warning')
     if ($response -eq 'Yes') {
         Set-SnipShuttingDown
@@ -18036,11 +17912,29 @@ $script:UtilityContext = [pscustomobject][ordered]@{
 
 $utilityState.Context = $script:UtilityContext
 
-$menu = New-SnipTrayMenu -Context $script:UtilityContext
+# The tray menu is built once the message loop runs rather than before it, so
+# the icon and the hotkey are live a few hundred milliseconds sooner. Posted
+# here, the build is the first thing the loop does, ahead of any click on the
+# icon. A right-click that somehow comes first builds it on the spot: the
+# button-down arrives before the button-up that opens the menu.
+$ensureTrayMenu = {
+    if ($null -ne $utilityState.Menu) { return }
+    try {
+        $utilityState.Menu = New-SnipTrayMenu -Context $utilityState.Context
+        $utilityState.Tray.ContextMenuStrip = $utilityState.Menu
+    } catch {
+        Write-SnipDiag -Message 'Tray menu could not be built' -ErrorRecord $_
+    }
+}.GetNewClosure()
 
-$utilityState.Menu = $menu
+$trayMouseDownHandler = [System.Windows.Forms.MouseEventHandler]{
+    param($sender,$eventArgs)
+    if ($eventArgs.Button -eq [System.Windows.Forms.MouseButtons]::Right) { & $ensureTrayMenu }
+}.GetNewClosure()
 
-$tray.ContextMenuStrip = $menu
+$tray.Add_MouseDown($trayMouseDownHandler)
+
+[void]$hotkeyForm.BeginInvoke([Action]{ & $ensureTrayMenu }.GetNewClosure())
 
 $trayDoubleClickHandler = [EventHandler]{
     param($sender,$eventArgs)
@@ -18103,6 +17997,9 @@ $processExitHandler = [EventHandler]{
 [System.Windows.Forms.Application]::add_ApplicationExit($applicationExitHandler)
 [AppDomain]::CurrentDomain.add_ProcessExit($processExitHandler)
 
+try { Start-SnipIdleWarmup }
+catch { Write-SnipDiag -Message 'Idle warm-up could not start' -ErrorRecord $_ }
+
 [System.Windows.Forms.Application]::Run()
 }
 catch {
@@ -18154,9 +18051,13 @@ finally {
     if ($tray -and $trayDoubleClickHandler) {
         try { $tray.Remove_DoubleClick($trayDoubleClickHandler) } catch {}
     }
-    if ($menu)        { try { $menu.Dispose() }        catch {} }
+    if ($tray -and $trayMouseDownHandler) {
+        try { $tray.Remove_MouseDown($trayMouseDownHandler) } catch {}
+    }
+    if ($utilityState -and $utilityState.Menu) { try { $utilityState.Menu.Dispose() } catch {} }
     if ($tray)        { try { $tray.Dispose() }        catch {} }
     if ($hotkeyForm)  { try { $hotkeyForm.Dispose() }  catch {} }
+    Remove-SnipWpfAnchor
     if ($script:SingleInstanceMutex) {
         try { $script:SingleInstanceMutex.ReleaseMutex() } catch {}
         try { $script:SingleInstanceMutex.Dispose() }      catch {}

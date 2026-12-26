@@ -8,20 +8,17 @@ Thanks for considering a contribution. snipIT is a Windows WPF application deliv
 git clone https://github.com/RandomCodeSpace/snipIT.git
 cd snipIT
 
-# Run the app
+# Run the app in place (never copied; the shortcuts it writes point at this file)
 pwsh -NoProfile -Sta -File ./SnipIT.ps1
 
-# Cross-platform pure-logic tests
+# Cross-platform tests: pure logic, presentation and display topology
 pwsh -NoProfile -File ./Test-SnipIT.ps1
-
-# Cross-platform presentation and display-topology tests
-pwsh -NoProfile -File ./Test-SnipIT-Presentation.ps1
 
 # Windows STA integration suite
 pwsh -NoProfile -Sta -File ./Test-SnipIT-Interactive.ps1
 ```
 
-`SnipIT.ps1` is the single authoritative source — edit it directly. There is no build step, no code generation, and no companion source tree; every window's XAML is embedded in the script as a here-string. The first two test suites dot-source `SnipIT.ps1 -CoreOnly`, which loads the portable logic and returns before any Windows-only code loads.
+`SnipIT.ps1` runs from wherever it is stored: it is never copied, and `%LOCALAPPDATA%\SnipIT` holds only data (settings, logs, icon, shortcut stamps). `SnipIT.ps1` is the single authoritative source — edit it directly. There is no build step, no code generation, and no companion source tree; every window's XAML is embedded in the script as a here-string. The portable suite dot-sources `SnipIT.ps1 -CoreOnly`, which loads the portable logic and returns before any Windows-only code loads.
 
 ## Reporting
 
@@ -44,8 +41,7 @@ CI gates every PR on the following — please run them locally before requesting
 | Gate | Local command | Where it lives |
 |---|---|---|
 | Every tracked script parses cleanly | `pwsh -c "[Management.Automation.Language.Parser]::ParseFile((Resolve-Path ./SnipIT.ps1), [ref]$null, [ref]$null)"` | `.github/workflows/test.yml` |
-| Portable core tests | `pwsh -NoProfile -File ./Test-SnipIT.ps1` | `.github/workflows/test.yml` |
-| Presentation and topology tests | `pwsh -NoProfile -File ./Test-SnipIT-Presentation.ps1` | `.github/workflows/test.yml` |
+| Portable core and presentation tests | `pwsh -NoProfile -File ./Test-SnipIT.ps1` | `.github/workflows/test.yml` |
 | Complete Windows integration suite | `pwsh -NoProfile -Sta -File ./Test-SnipIT-Interactive.ps1` | `.github/workflows/test.yml` |
 | **PSScriptAnalyzer** (PowerShell lint) | `pwsh -c "Invoke-ScriptAnalyzer -Path ./SnipIT.ps1 -Severity Error"` (0 errors) | `.github/workflows/security.yml` |
 | Trivy filesystem scan | (CI only) | `.github/workflows/security.yml` |
@@ -58,6 +54,7 @@ CI gates every PR on the following — please run them locally before requesting
 
 The quality bar for this repo, in short: every commit on `main` is signed (run `scripts/setup-git-signed.sh` once per worktree) and follows [Conventional Commits](https://www.conventionalcommits.org/); code is PowerShell 7.5+ in `Verb-Noun` style with no PS5.1 fallbacks; new behaviour ships with at least one test where the logic is testable without a desktop session, and UI-only paths are called out in the PR; and the CI gates in the table above are hard gates with zero tolerance — a finding is fixed in the same PR or the merge is blocked. The most load-bearing rules:
 
+- **Update the `Last updated:` line** in the `SnipIT.ps1` header (UTC, `YYYY-MM-DD HH:MM`) in every change to `SnipIT.ps1`; the pull-request check in `.github/workflows/test.yml` fails when the script changes and that line does not.
 - **PowerShell 7.5+ only.** No PS5.1 fallbacks, no `Add-Type` shims that only compile on Windows PowerShell.
 - **Functions: `Verb-Noun` PascalCase**, [approved verbs](https://learn.microsoft.com/powershell/scripting/developer/cmdlet/approved-verbs-for-windows-powershell-commands), `[CmdletBinding()]` + `param()` for any function with > 1 parameter.
 - **`SnipIT.ps1` is the single authoritative source.** Edit it directly — there is no generator, no build step, and no split sources to keep in sync. The XAML for every window lives inline in the script as here-strings.
@@ -68,7 +65,7 @@ The quality bar for this repo, in short: every commit on `main` is signed (run `
 
 ## Platform test boundaries
 
-Linux with PowerShell 7.5.7 is the required portable development gate. Run the core suite and the presentation/topology suite shown above; both dot-source `SnipIT.ps1 -CoreOnly`, so a green run proves the portable region loads with no Windows runtime types. The Windows gate additionally AST-parses every tracked PowerShell script before running the suites.
+Linux with PowerShell 7.5.7 is the required portable development gate. Run the portable suite shown above; it dot-sources `SnipIT.ps1 -CoreOnly`, so a green run proves the portable region loads with no Windows runtime types. The Windows gate additionally AST-parses every tracked PowerShell script before running the suites.
 
 The application runtime remains Windows-only. WPF and Win32 integration, the complete unfiltered interactive suite, and physical multi-display and mixed-DPI certification require Windows. A green Linux gate does not certify desktop integration or real monitor placement.
 

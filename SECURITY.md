@@ -39,8 +39,8 @@ We do not currently run a paid bug bounty.
 
 In-scope:
 
-- `SnipIT.ps1` — the production script. Includes the capture pipeline (`Get-VirtualScreenBounds`, `New-ScreenBitmap`, the P/Invoke surface against `user32.dll` / `gdi32.dll`), the WPF Fluent preview window, the annotation editor, the system-tray widget, the global hotkey registration, and the install flow that copies the script into its install home.
-- The install home generated next to the script at runtime (writes to `%LOCALAPPDATA%`-adjacent paths) — including arbitrary-file-write, path-traversal, and TOCTOU classes.
+- `SnipIT.ps1` — the production script. Includes the capture pipeline (`Get-VirtualScreenBounds`, `New-ScreenBitmap`, the P/Invoke surface against `user32.dll` / `gdi32.dll`), the WPF Fluent preview window, the annotation editor, the system-tray widget, the global hotkey registration, and the install flow that writes the Desktop and Startup shortcuts. The script runs in place and is never copied.
+- The data folder created at runtime (`%LOCALAPPDATA%\SnipIT`: settings, logs, icon, shortcut stamps) — including arbitrary-file-write, path-traversal, and TOCTOU classes.
 - Output handling — clipboard, file-save dialog, default save location.
 - Hotkey registration — focus-stealing or input-injection abuse.
 
